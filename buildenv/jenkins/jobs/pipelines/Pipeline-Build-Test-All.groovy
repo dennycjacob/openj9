@@ -30,7 +30,7 @@
  * Parameters:
  *   PLATFORMS: String - Comma separated platforms to build, or `all`. For the list of platforms, see `id=` in the `.spec` files found in the buildspecs directory (the id should be the same as the spec file name without the `.spec`).
  *   OPENJ9_REPO: String - the OpenJ9 git repository URL: e.g. https://github.com/eclipse-openj9/openj9.git (default)
- *   OPENJ9_BRANCH: String - the OpenJ9 branch to clone from: e.g. master (default)
+ *   OPENJ9_BRANCH: String - the OpenJ9 branch to clone from: e.g. main (default)
  *   OPENJ9_SHA: String - the last commit SHA of the OpenJ9 repository
  *   OMR_REPO: String - the OMR git repository URL: e.g. https://github.com/eclipse-openj9/openj9-omr.git (default)
  *   OMR_BRANCH: String - the OMR branch to clone from: e.g. openj9 (default)
@@ -69,7 +69,7 @@
  *   ENABLE_SUMMARY_AUTO_REFRESH: Boolean - flag to enable the downstream summary auto-refresh, default: false
  */
 
-CURRENT_RELEASES = ['8', '11', '17', '21', '25', '26', 'next']
+CURRENT_RELEASES = ['8', '11', '17', '21', '25', '27', '28', 'next']
 
 SPECS = ['ppc64_aix' : CURRENT_RELEASES,
          'ppc64le_linux'  : CURRENT_RELEASES,
@@ -85,7 +85,6 @@ SPECS = ['ppc64_aix' : CURRENT_RELEASES,
          'x86-32_windows' : ['8'],
          'x86-64_windows' : CURRENT_RELEASES,
          'aarch64_linux' : CURRENT_RELEASES,
-         'aarch64_linux_gcc11' : CURRENT_RELEASES,
          'aarch64_linux_jit' : CURRENT_RELEASES,
          'aarch64_mac' : CURRENT_RELEASES - '8',
          'ppc64_aix_ojdk292' : ['8', '11'],
@@ -141,7 +140,6 @@ SHORT_NAMES = ['all' : ['ppc64le_linux', 's390x_linux', 'x86-64_linux', 'ppc64_a
             'xmac' : ['x86-64_mac'],
             'alinux' : ['aarch64_linux'],
             'alinux64' : ['aarch64_linux'],
-            'alinux64gcc11' : ['aarch64_linux_gcc11'],
             'alinux64jit' : ['aarch64_linux_jit'],
             'amac' : ['aarch64_mac'],
             'zos' : ['s390x_zos'],
@@ -233,13 +231,13 @@ echo "ghprbPullLink:'${ghprbPullLink}'"
 
 // If custom repo/branch/refspec is passed, use it,
 // elif build is OpenJ9 PR, use pr merge-ref/refspec,
-// else use eclipse/master/blank for defaults respectively.
+// else use eclipse/main/blank for defaults respectively.
 SCM_REPO = 'https://github.com/eclipse-openj9/openj9.git'
 if (params.SCM_REPO) {
     SCM_REPO = params.SCM_REPO
 }
 echo "SCM_REPO:'${SCM_REPO}'"
-SCM_BRANCH = 'refs/heads/master'
+SCM_BRANCH = 'refs/heads/main'
 if (params.SCM_BRANCH) {
     SCM_BRANCH = params.SCM_BRANCH
 } else if (ghprbPullId && ghprbGhRepository ==~ /.*\/openj9/) {
@@ -355,9 +353,14 @@ try {
 
                                 builds["${job_name}"] = {
                                     if (AUTOMATIC_GENERATION != 'false') {
+                                        // Use a lock to serialize jobDsl calls across parallel branches.
+                                        // Concurrent jobDsl invocations cause a ConcurrentModificationException
+                                        // in GeneratedJobsBuildAction#modifiedObjects during XStream serialization.
                                         node(SETUP_LABEL) {
                                             unstash 'DSL'
-                                            variableFile.create_job(job_name, SDK_VERSION, SPEC, 'pipeline', 'Pipeline')
+                                            lock('jobdsl-generate') {
+                                                variableFile.create_job(job_name, SDK_VERSION, SPEC, 'pipeline', 'Pipeline')
+                                            }
                                         }
                                     }
                                     pipelinesStatus[job_name] = 'RUNNING'
@@ -697,7 +700,8 @@ def draw_summary_table() {
             }
         }
 
-        manager.createSummary('plugin.png').appendText(table)
+        def summary = buildFile.createBadgeSummary("plugin.png")
+        buildFile.appendSummaryText(summary, table)
     }
 }
 

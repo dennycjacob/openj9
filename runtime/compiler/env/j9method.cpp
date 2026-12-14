@@ -36,7 +36,7 @@
 #include "env/KnownObjectTable.hpp"
 #include "compile/AOTClassInfo.hpp"
 #include "compile/Method.hpp"
-#include "compile/ResolvedMethod.hpp"
+#include "compile/TRResolvedMethod.hpp"
 #include "control/Recompilation.hpp"
 #include "control/RecompilationInfo.hpp"
 #include "env/CompilerEnv.hpp"
@@ -1811,15 +1811,6 @@ TR_J9Method::TR_J9Method() {}
 //
 /////////////////////////
 
-static bool supportsFastJNI(TR_FrontEnd *fe)
-{
-#if defined(TR_TARGET_S390) || defined(TR_TARGET_X86) || defined(TR_TARGET_POWER) || defined(TR_TARGET_ARM64)
-    return true;
-#else
-    return false;
-#endif
-}
-
 TR_ResolvedJ9Method::TR_ResolvedJ9Method(TR_OpaqueMethodBlock *aMethod, TR_FrontEnd *fe, TR_Memory *trMemory,
     TR_ResolvedMethod *owner, uint32_t vTableSlot)
     : TR_J9Method(fe, trMemory, aMethod)
@@ -1836,12 +1827,16 @@ TR_ResolvedJ9Method::TR_ResolvedJ9Method(TR_OpaqueMethodBlock *aMethod, TR_Front
     _romLiterals = (J9ROMConstantPoolItem *)((UDATA)romClassPtr() + sizeof(J9ROMClass));
     _vTableSlot = vTableSlot;
     _j9classForNewInstance = NULL;
-    if (supportsFastJNI(fe)) {
+    if (TR_J9VMBase::supportsFastJNI()) {
         TR_J9VMBase *j9fe = (TR_J9VMBase *)_fe;
         // a non-NULL target address is returned for both JNI natives and non-JNI natives with FastJNI replacements,
         // NULL otherwise properties will be non-zero IFF the target address points to a FastJNI replacement
         _jniTargetAddress = j9fe->getJ9JITConfig()->javaVM->internalVMFunctions->jniNativeMethodProperties(
             j9fe->vmThread(), _ramMethod, &_jniProperties);
+        // This assert ensures that the simplification made in classHasNativeMethods() (checking only J9AccNative)
+        // remains valid.
+        TR_ASSERT(!_jniTargetAddress || (_romMethod->modifiers & J9AccNative),
+            "Method has a non-NULL jniTargetAddress but is not declared native");
 
         // check for user specified FastJNI override
         if (TR::Options::getJniAccelerator() != NULL
@@ -1892,7 +1887,6 @@ void TR_ResolvedJ9Method::construct()
         { x(TR::java_lang_Class_isArray, "isArray", "()Z") },
         { x(TR::java_lang_Class_isPrimitive, "isPrimitive", "()Z") },
         { x(TR::java_lang_Class_isValue, "isValue", "()Z") },
-        { x(TR::java_lang_Class_isIdentity, "isIdentity", "()Z") },
         { x(TR::java_lang_Class_getComponentType, "getComponentType", "()Ljava/lang/Class;") },
         { x(TR::java_lang_Class_getModifiersImpl, "getModifiersImpl", "()I") },
         { x(TR::java_lang_Class_isAssignableFrom, "isAssignableFrom", "(Ljava/lang/Class;)Z") },
@@ -2407,6 +2401,13 @@ void TR_ResolvedJ9Method::construct()
               { x(TR::java_math_BigInteger_bitCount, "bitCount", "()I") },
               { x(TR::java_math_BigInteger_bitLength, "bitLength", "()I") }, { TR::unknownMethod } };
 
+    static X MutableBigIntegerMethods[] = {
+        { x(TR::java_math_MutableBigInteger_divideMagnitude, "divideMagnitude",
+            "(Ljava/math/MutableBigInteger;Ljava/math/MutableBigInteger;Z)Ljava/math/MutableBigInteger;") },
+        { x(TR::java_math_MutableBigInteger_divideOneWord, "divideOneWord", "(ILjava/math/MutableBigInteger;)I") },
+        { TR::unknownMethod }
+    };
+
     static X OSMemoryMethods[]
         = { { x(TR::org_apache_harmony_luni_platform_OSMemory_putByte_JB_V, "putByte", "(JB)V") },
               { x(TR::org_apache_harmony_luni_platform_OSMemory_putShort_JS_V, "putShort", "(JS)V") },
@@ -2462,78 +2463,82 @@ void TR_ResolvedJ9Method::construct()
         { TR::unknownMethod }
     };
 
+    // clang-format off
     static X StringMethods[] = {
-        { x(TR::java_lang_String_charAt, "charAt", "(I)C") },
-        { x(TR::java_lang_String_charAtInternal_I, "charAtInternal", "(I)C") },
-        { x(TR::java_lang_String_charAtInternal_IB, "charAtInternal", "(I[B)C") },
-        { x(TR::java_lang_String_charAtInternal_IB, "charAtInternal", "(I[C)C") },
-        { x(TR::java_lang_String_checkBoundsBeginEnd, "checkBoundsBeginEnd", "(III)V") },
-        { x(TR::java_lang_String_checkIndex, "checkIndex", "(II)V") },
-        { x(TR::java_lang_String_coder, "coder", "()B") },
-        { x(TR::java_lang_String_compareTo, "compareTo", "(Ljava/lang/String;)I") },
-        { x(TR::java_lang_String_compareToIgnoreCase, "compareToIgnoreCase", "(Ljava/lang/String;)I") },
-        { x(TR::java_lang_String_compressedArrayCopy_BIBII, "compressedArrayCopy", "([BI[BII)V") },
-        { x(TR::java_lang_String_compressedArrayCopy_BICII, "compressedArrayCopy", "([BI[CII)V") },
-        { x(TR::java_lang_String_compressedArrayCopy_CIBII, "compressedArrayCopy", "([CI[BII)V") },
-        { x(TR::java_lang_String_compressedArrayCopy_CICII, "compressedArrayCopy", "([CI[CII)V") },
-        { x(TR::java_lang_String_concat, "concat", "(Ljava/lang/String;)Ljava/lang/String;") },
-        { x(TR::java_lang_String_decodeUTF8_UTF16, "decodeUTF8_UTF16", "([BII[BIZ)I") },
-        { x(TR::java_lang_String_decompressedArrayCopy_BIBII, "decompressedArrayCopy", "([BI[BII)V") },
-        { x(TR::java_lang_String_decompressedArrayCopy_BICII, "decompressedArrayCopy", "([BI[CII)V") },
-        { x(TR::java_lang_String_decompressedArrayCopy_CIBII, "decompressedArrayCopy", "([CI[BII)V") },
-        { x(TR::java_lang_String_decompressedArrayCopy_CICII, "decompressedArrayCopy", "([CI[CII)V") },
-        { x(TR::java_lang_String_deduplicateStrings, "deduplicateStrings",
-         "(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/String;Ljava/lang/Object;)V") },
-        { x(TR::java_lang_String_encodeASCII, "encodeASCII", "(B[B)[B") },
-        { x(TR::java_lang_String_equals, "equals", "(Ljava/lang/Object;)Z") },
-        { x(TR::java_lang_String_equalsIgnoreCase, "equalsIgnoreCase", "(Ljava/lang/String;)Z") },
-        { x(TR::java_lang_String_getBytes, "getBytes", "([BIB)V") },
-        { x(TR::java_lang_String_getBytes_subString, "getBytes", "([BIIBI)V") },
-        { x(TR::java_lang_String_getChars_byteArray, "getChars", "(II[BI)V") },
-        { x(TR::java_lang_String_getChars_charArray, "getChars", "(II[CI)V") },
-        { x(TR::java_lang_String_hashCode, "hashCode", "()I") },
-        { x(TR::java_lang_String_hashCodeImplCompressed, "hashCodeImplCompressed", "([BII)I") },
-        { x(TR::java_lang_String_hashCodeImplCompressed, "hashCodeImplCompressed", "([CII)I") },
-        { x(TR::java_lang_String_hashCodeImplDecompressed, "hashCodeImplDecompressed", "([BII)I") },
-        { x(TR::java_lang_String_hashCodeImplDecompressed, "hashCodeImplDecompressed", "([CII)I") },
-        { x(TR::java_lang_String_indexOf_char, "indexOf", "(I)I") },
-        { x(TR::java_lang_String_indexOf_fast, "indexOf", "(Ljava/lang/String;Ljava/lang/String;IIC)I") },
-        { x(TR::java_lang_String_indexOf_native, "indexOf", "(II)I") },
-        { x(TR::java_lang_String_indexOf_String, "indexOf", "(Ljava/lang/String;)I") },
-        { x(TR::java_lang_String_indexOf_String_int, "indexOf", "(Ljava/lang/String;I)I") },
-        { x(TR::java_lang_String_init_AbstractStringBuilder_Void, "<init>",
-         "(Ljava/lang/AbstractStringBuilder;Ljava/lang/Void;)V") },
-        { x(TR::java_lang_String_init_int_int_char_boolean, "<init>", "(II[CZ)V") },
-        { x(TR::java_lang_String_init_int_String_int_String_String, "<init>",
-         "(ILjava/lang/String;ILjava/lang/String;Ljava/lang/String;)V") },
-        { x(TR::java_lang_String_init_String, "<init>", "(Ljava/lang/String;)V") },
-        { x(TR::java_lang_String_init_String_char, "<init>", "(Ljava/lang/String;C)V") },
-        { x(TR::java_lang_String_init_StringBuilder, "<init>", "(Ljava/lang/StringBuilder;)V") },
+        { x(TR::java_lang_String_charAt,                            "charAt",                   "(I)C") },
+        { x(TR::java_lang_String_charAtInternal_I,                  "charAtInternal",           "(I)C") },
+        { x(TR::java_lang_String_charAtInternal_IB,                 "charAtInternal",           "(I[B)C") },
+        { x(TR::java_lang_String_charAtInternal_IB,                 "charAtInternal",           "(I[C)C") },
+        { x(TR::java_lang_String_checkBoundsBeginEnd,               "checkBoundsBeginEnd",      "(III)V") },
+        { x(TR::java_lang_String_checkIndex,                        "checkIndex",               "(II)V") },
+        { x(TR::java_lang_String_coder,                             "coder",                    "()B") },
+        { x(TR::java_lang_String_compareTo,                         "compareTo",                "(Ljava/lang/String;)I") },
+        { x(TR::java_lang_String_compareToIgnoreCase,               "compareToIgnoreCase",      "(Ljava/lang/String;)I") },
+        { x(TR::java_lang_String_compressedArrayCopy_BIBII,         "compressedArrayCopy",      "([BI[BII)V") },
+        { x(TR::java_lang_String_compressedArrayCopy_BICII,         "compressedArrayCopy",      "([BI[CII)V") },
+        { x(TR::java_lang_String_compressedArrayCopy_CIBII,         "compressedArrayCopy",      "([CI[BII)V") },
+        { x(TR::java_lang_String_compressedArrayCopy_CICII,         "compressedArrayCopy",      "([CI[CII)V") },
+        { x(TR::java_lang_String_concat,                            "concat",                   "(Ljava/lang/String;)Ljava/lang/String;") },
+        { x(TR::java_lang_String_decodeUTF8_UTF16,                  "decodeUTF8_UTF16",         "([BII[BIZ)I") },
+        { x(TR::java_lang_String_decompressedArrayCopy_BIBII,       "decompressedArrayCopy",    "([BI[BII)V") },
+        { x(TR::java_lang_String_decompressedArrayCopy_BICII,       "decompressedArrayCopy",    "([BI[CII)V") },
+        { x(TR::java_lang_String_decompressedArrayCopy_CIBII,       "decompressedArrayCopy",    "([CI[BII)V") },
+        { x(TR::java_lang_String_decompressedArrayCopy_CICII,       "decompressedArrayCopy",    "([CI[CII)V") },
+        { x(TR::java_lang_String_deduplicateStrings,                "deduplicateStrings",       "(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/String;Ljava/lang/Object;)V") },
+        { x(TR::java_lang_String_encode8859_1,                      "encode8859_1",             "(B[BZ)[B") },
+        { x(TR::java_lang_String_encodeASCII,                       "encodeASCII",              "(B[B)[B") },
+        { x(TR::java_lang_String_encodeUTF8_UTF16,                  "encodeUTF8_UTF16",         "([BZ)[B") },
+        { x(TR::java_lang_String_equals,                            "equals",                   "(Ljava/lang/Object;)Z") },
+        { x(TR::java_lang_String_equalsIgnoreCase,                  "equalsIgnoreCase",         "(Ljava/lang/String;)Z") },
+        { x(TR::java_lang_String_getBytes,                          "getBytes",                 "([BIB)V") },
+        { x(TR::java_lang_String_getBytes_subString,                "getBytes",                 "([BIIBI)V") },
+        { x(TR::java_lang_String_getChars_byteArray,                "getChars",                 "(II[BI)V") },
+        { x(TR::java_lang_String_getChars_charArray,                "getChars",                 "(II[CI)V") },
+        { x(TR::java_lang_String_hashCode,                          "hashCode",                 "()I") },
+        { x(TR::java_lang_String_hashCodeImplCompressed,            "hashCodeImplCompressed",   "([BII)I") },
+        { x(TR::java_lang_String_hashCodeImplCompressed,            "hashCodeImplCompressed",   "([CII)I") },
+        { x(TR::java_lang_String_hashCodeImplDecompressed,          "hashCodeImplDecompressed", "([BII)I") },
+        { x(TR::java_lang_String_hashCodeImplDecompressed,          "hashCodeImplDecompressed", "([CII)I") },
+        { x(TR::java_lang_String_indexOf_char,                      "indexOf",                  "(I)I") },
+        { x(TR::java_lang_String_indexOf_fast,                      "indexOf",                  "(Ljava/lang/String;Ljava/lang/String;IIC)I") },
+        { x(TR::java_lang_String_indexOf_native,                    "indexOf",                  "(II)I") },
+        { x(TR::java_lang_String_indexOf_String,                    "indexOf",                  "(Ljava/lang/String;)I") },
+        { x(TR::java_lang_String_indexOf_String_int,                "indexOf",                  "(Ljava/lang/String;I)I") },
+        { x(TR::java_lang_String_init_AbstractStringBuilder_Void,   "<init>",                   "(Ljava/lang/AbstractStringBuilder;Ljava/lang/Void;)V") },
+        { x(TR::java_lang_String_init_int_int_char_boolean,         "<init>",                   "(II[CZ)V") },
+        { x(TR::java_lang_String_init_int_String_int_String_String, "<init>",                   "(ILjava/lang/String;ILjava/lang/String;Ljava/lang/String;)V") },
+        { x(TR::java_lang_String_init_String,                       "<init>",                   "(Ljava/lang/String;)V") },
+        { x(TR::java_lang_String_init_String_char,                  "<init>",                   "(Ljava/lang/String;C)V") },
+        { x(TR::java_lang_String_init_StringBuilder,                "<init>",                   "(Ljava/lang/StringBuilder;)V") },
         /* Matching is done top to bottom so the wildcard match for "<init>" must be last or it will override the more
            specialized matches. */
-        { TR::java_lang_String_init, 6, "<init>", (int16_t)-1, "*" },
-        { x(TR::java_lang_String_isCompressed, "isCompressed", "()Z") },
-        { x(TR::java_lang_String_isLatin1, "isLatin1", "()Z") },
-        { x(TR::java_lang_String_lastIndexOf, "lastIndexOf", "(Ljava/lang/String;I)I") },
-        { x(TR::java_lang_String_length, "length", "()I") },
-        { x(TR::java_lang_String_lengthInternal, "lengthInternal", "()I") },
-        { x(TR::java_lang_String_regionMatches, "regionMatches", "(ILjava/lang/String;II)Z") },
-        { x(TR::java_lang_String_regionMatches_bool, "regionMatches", "(ZILjava/lang/String;II)Z") },
-        { TR::java_lang_String_regionMatchesInternal, 21, "regionMatchesInternal", (int16_t)-1, "*" },
-        { x(TR::java_lang_String_replace, "replace", "(CC)Ljava/lang/String;") },
-        { x(TR::java_lang_String_split_str_int, "split", "(Ljava/lang/String;I)[Ljava/lang/String;") },
-        { x(TR::java_lang_String_startsWith, "startsWith", "(Ljava/lang/String;I)Z") },
-        { x(TR::java_lang_String_subString, "substring", "(II)Ljava/lang/String;") },
-        { x(TR::java_lang_String_toCharArray, "toCharArray", "()[C") },
-        { x(TR::java_lang_String_toLowerCase, "toLowerCase", "(Ljava/util/Locale;)Ljava/lang/String;") },
-        { x(TR::java_lang_String_toLowerCaseCore, "toLowerCaseCore", "(Ljava/lang/String;)Ljava/lang/String;") },
-        { x(TR::java_lang_String_toUpperCase, "toUpperCase", "(Ljava/util/Locale;)Ljava/lang/String;") },
-        { x(TR::java_lang_String_toUpperCaseCore, "toUpperCaseCore", "(Ljava/lang/String;)Ljava/lang/String;") },
-        { x(TR::java_lang_String_trim, "trim", "()Ljava/lang/String;") },
-        { x(TR::java_lang_String_unsafeCharAt, "unsafeCharAt", "(I)C") },
-        { x(TR::java_lang_String_valueOf_C, "valueOf", "(C)Ljava/lang/String;") },
+        {   TR::java_lang_String_init, 6,                           "<init>",                   (int16_t)-1, "*" },
+        { x(TR::java_lang_String_isCompressed,                      "isCompressed",             "()Z") },
+        { x(TR::java_lang_String_isLatin1,                          "isLatin1",                 "()Z") },
+        { x(TR::java_lang_String_lastIndexOf,                       "lastIndexOf",              "(Ljava/lang/String;I)I") },
+        { x(TR::java_lang_String_length,                            "length",                   "()I") },
+        { x(TR::java_lang_String_lengthInternal,                    "lengthInternal",           "()I") },
+        { x(TR::java_lang_String_newStringUTF8NoRepl,               "newStringUTF8NoRepl",      "([BIIZ)Ljava/lang/String;") },
+        { x(TR::java_lang_String_regionMatches,                     "regionMatches",            "(ILjava/lang/String;II)Z") },
+        { x(TR::java_lang_String_regionMatches_bool,                "regionMatches",            "(ZILjava/lang/String;II)Z") },
+        {   TR::java_lang_String_regionMatchesInternal, 21,         "regionMatchesInternal",    (int16_t)-1, "*" },
+        { x(TR::java_lang_String_repeat,                            "repeat",                   "(I)Ljava/lang/String;") },
+        { x(TR::java_lang_String_replace,                           "replace",                  "(CC)Ljava/lang/String;") },
+        { x(TR::java_lang_String_split_CIZ,                         "split",                    "(CIZ)[Ljava/lang/String;") },
+        { x(TR::java_lang_String_split_str_int,                     "split",                    "(Ljava/lang/String;I)[Ljava/lang/String;") },
+        { x(TR::java_lang_String_startsWith,                        "startsWith",               "(Ljava/lang/String;I)Z") },
+        { x(TR::java_lang_String_subString,                         "substring",                "(II)Ljava/lang/String;") },
+        { x(TR::java_lang_String_toCharArray,                       "toCharArray",              "()[C") },
+        { x(TR::java_lang_String_toLowerCase,                       "toLowerCase",              "(Ljava/util/Locale;)Ljava/lang/String;") },
+        { x(TR::java_lang_String_toLowerCaseCore,                   "toLowerCaseCore",          "(Ljava/lang/String;)Ljava/lang/String;") },
+        { x(TR::java_lang_String_toUpperCase,                       "toUpperCase",              "(Ljava/util/Locale;)Ljava/lang/String;") },
+        { x(TR::java_lang_String_toUpperCaseCore,                   "toUpperCaseCore",          "(Ljava/lang/String;)Ljava/lang/String;") },
+        { x(TR::java_lang_String_trim,                              "trim",                     "()Ljava/lang/String;") },
+        { x(TR::java_lang_String_unsafeCharAt,                      "unsafeCharAt",             "(I)C") },
+        { x(TR::java_lang_String_valueOf_C,                         "valueOf",                  "(C)Ljava/lang/String;") },
         { TR::unknownMethod }
     };
+    // clang-format on
 
     static X StringBufferMethods[]
         = { { x(TR::java_lang_StringBuffer_append, "append", "([C)Ljava/lang/StringBuffer;") },
@@ -2811,9 +2816,16 @@ void TR_ResolvedJ9Method::construct()
     };
 #endif /* JAVA_SPEC_VERSION >= 15 */
 
-    static X PreconditionsMethods[]
-        = { { x(TR::jdk_internal_util_Preconditions_checkIndex, "checkIndex", "(IILjava/util/function/BiFunction;)I") },
-              { TR::unknownMethod } };
+    static X PreconditionsMethods[] = { { x(TR::jdk_internal_util_Preconditions_checkIndex, "checkIndex",
+                                            "(IILjava/util/function/BiFunction;)I") },
+        { x(TR::jdk_internal_util_Preconditions_checkIndex, "checkIndex", "(JJLjava/util/function/BiFunction;)J") },
+        { TR::unknownMethod } };
+
+#if JAVA_SPEC_VERSION >= 27
+#define LANE_TYPE "I"
+#else /* JAVA_SPEC_VERSION >= 27 */
+#define LANE_TYPE "Ljava/lang/Class;"
+#endif /* JAVA_SPEC_VERSION >= 27 */
 
     static X VectorSupportMethods[] = {
 #if JAVA_SPEC_VERSION <= 21
@@ -2823,87 +2835,87 @@ void TR_ResolvedJ9Method::construct()
             "VectorSupport$VectorPayload;") },
 #else
         { x(TR::jdk_internal_vm_vector_VectorSupport_load, "load",
-            "(Ljava/lang/Class;Ljava/lang/Class;ILjava/lang/Object;JZLjava/lang/Object;JLjdk/internal/vm/vector/"
+            "(Ljava/lang/Class;" LANE_TYPE "ILjava/lang/Object;JZLjava/lang/Object;JLjdk/internal/vm/vector/"
             "VectorSupport$VectorSpecies;Ljdk/internal/vm/vector/VectorSupport$LoadOperation;)Ljdk/internal/vm/vector/"
             "VectorSupport$VectorPayload;") },
 #endif
         { x(TR::jdk_internal_vm_vector_VectorSupport_binaryOp, "binaryOp",
-            "(ILjava/lang/Class;Ljava/lang/Class;Ljava/lang/Class;ILjdk/internal/vm/vector/"
+            "(ILjava/lang/Class;Ljava/lang/Class;" LANE_TYPE "ILjdk/internal/vm/vector/"
             "VectorSupport$VectorPayload;Ljdk/internal/vm/vector/VectorSupport$VectorPayload;Ljdk/internal/vm/vector/"
             "VectorSupport$VectorMask;Ljdk/internal/vm/vector/VectorSupport$BinaryOperation;)Ljdk/internal/vm/vector/"
             "VectorSupport$VectorPayload;") },
         { x(TR::jdk_internal_vm_vector_VectorSupport_blend, "blend",
-            "(Ljava/lang/Class;Ljava/lang/Class;Ljava/lang/Class;ILjdk/internal/vm/vector/VectorSupport$Vector;Ljdk/"
+            "(Ljava/lang/Class;Ljava/lang/Class;" LANE_TYPE "ILjdk/internal/vm/vector/VectorSupport$Vector;Ljdk/"
             "internal/vm/vector/VectorSupport$Vector;Ljdk/internal/vm/vector/VectorSupport$VectorMask;Ljdk/internal/vm/"
             "vector/VectorSupport$VectorBlendOp;)Ljdk/internal/vm/vector/VectorSupport$Vector;") },
         { x(TR::jdk_internal_vm_vector_VectorSupport_broadcastInt, "broadcastInt",
-            "(ILjava/lang/Class;Ljava/lang/Class;Ljava/lang/Class;ILjdk/internal/vm/vector/VectorSupport$Vector;ILjdk/"
+            "(ILjava/lang/Class;Ljava/lang/Class;" LANE_TYPE "ILjdk/internal/vm/vector/VectorSupport$Vector;ILjdk/"
             "internal/vm/vector/VectorSupport$VectorMask;Ljdk/internal/vm/vector/"
             "VectorSupport$VectorBroadcastIntOp;)Ljdk/internal/vm/vector/VectorSupport$Vector;") },
         { x(TR::jdk_internal_vm_vector_VectorSupport_compare, "compare",
-            "(ILjava/lang/Class;Ljava/lang/Class;Ljava/lang/Class;ILjdk/internal/vm/vector/VectorSupport$Vector;Ljdk/"
+            "(ILjava/lang/Class;Ljava/lang/Class;" LANE_TYPE "ILjdk/internal/vm/vector/VectorSupport$Vector;Ljdk/"
             "internal/vm/vector/VectorSupport$Vector;Ljdk/internal/vm/vector/VectorSupport$VectorMask;Ljdk/internal/vm/"
             "vector/VectorSupport$VectorCompareOp;)Ljdk/internal/vm/vector/VectorSupport$VectorMask;") },
         { x(TR::jdk_internal_vm_vector_VectorSupport_compressExpandOp, "compressExpandOp",
-            "(ILjava/lang/Class;Ljava/lang/Class;Ljava/lang/Class;ILjdk/internal/vm/vector/VectorSupport$Vector;Ljdk/"
+            "(ILjava/lang/Class;Ljava/lang/Class;" LANE_TYPE "ILjdk/internal/vm/vector/VectorSupport$Vector;Ljdk/"
             "internal/vm/vector/VectorSupport$VectorMask;Ljdk/internal/vm/vector/"
             "VectorSupport$CompressExpandOperation;)Ljdk/internal/vm/vector/VectorSupport$VectorPayload;") },
         { x(TR::jdk_internal_vm_vector_VectorSupport_convert, "convert",
-            "(ILjava/lang/Class;Ljava/lang/Class;ILjava/lang/Class;Ljava/lang/Class;ILjdk/internal/vm/vector/"
+            "(ILjava/lang/Class;" LANE_TYPE "ILjava/lang/Class;" LANE_TYPE "ILjdk/internal/vm/vector/"
             "VectorSupport$VectorPayload;Ljdk/internal/vm/vector/VectorSupport$VectorSpecies;Ljdk/internal/vm/vector/"
             "VectorSupport$VectorConvertOp;)Ljdk/internal/vm/vector/VectorSupport$VectorPayload;") },
 
         { x(TR::jdk_internal_vm_vector_VectorSupport_extract, "extract",
-            "(Ljava/lang/Class;Ljava/lang/Class;ILjdk/internal/vm/vector/VectorSupport$VectorPayload;ILjdk/internal/vm/"
+            "(Ljava/lang/Class;" LANE_TYPE "ILjdk/internal/vm/vector/VectorSupport$VectorPayload;ILjdk/internal/vm/"
             "vector/VectorSupport$VecExtractOp;)J") },
 
         { x(TR::jdk_internal_vm_vector_VectorSupport_fromBitsCoerced, "fromBitsCoerced",
-            "(Ljava/lang/Class;Ljava/lang/Class;IJILjdk/internal/vm/vector/VectorSupport$VectorSpecies;Ljdk/internal/"
+            "(Ljava/lang/Class;" LANE_TYPE "IJILjdk/internal/vm/vector/VectorSupport$VectorSpecies;Ljdk/internal/"
             "vm/vector/VectorSupport$FromBitsCoercedOperation;)Ljdk/internal/vm/vector/VectorSupport$VectorPayload;") },
 
         { x(TR::jdk_internal_vm_vector_VectorSupport_indexPartiallyInUpperRange, "indexPartiallyInUpperRange",
-            "(Ljava/lang/Class;Ljava/lang/Class;IJJLjdk/internal/vm/vector/"
+            "(Ljava/lang/Class;" LANE_TYPE "IJJLjdk/internal/vm/vector/"
             "VectorSupport$IndexPartiallyInUpperRangeOperation;)Ljdk/internal/vm/vector/VectorSupport$VectorMask;") },
         { x(TR::jdk_internal_vm_vector_VectorSupport_indexVector, "indexVector",
-            "(Ljava/lang/Class;Ljava/lang/Class;ILjdk/internal/vm/vector/VectorSupport$Vector;ILjdk/internal/vm/vector/"
+            "(Ljava/lang/Class;" LANE_TYPE "ILjdk/internal/vm/vector/VectorSupport$Vector;ILjdk/internal/vm/vector/"
             "VectorSupport$VectorSpecies;Ljdk/internal/vm/vector/VectorSupport$IndexOperation;)Ljdk/internal/vm/vector/"
             "VectorSupport$Vector;") },
 
         { x(TR::jdk_internal_vm_vector_VectorSupport_insert, "insert",
-            "(Ljava/lang/Class;Ljava/lang/Class;ILjdk/internal/vm/vector/VectorSupport$Vector;IJLjdk/internal/vm/"
+            "(Ljava/lang/Class;" LANE_TYPE "ILjdk/internal/vm/vector/VectorSupport$Vector;IJLjdk/internal/vm/"
             "vector/VectorSupport$VecInsertOp;)Ljdk/internal/vm/vector/VectorSupport$Vector;") },
 
         { x(TR::jdk_internal_vm_vector_VectorSupport_loadMasked, "loadMasked",
-            "(Ljava/lang/Class;Ljava/lang/Class;Ljava/lang/Class;ILjava/lang/Object;JZLjdk/internal/vm/vector/"
+            "(Ljava/lang/Class;Ljava/lang/Class;" LANE_TYPE "ILjava/lang/Object;JZLjdk/internal/vm/vector/"
             "VectorSupport$VectorMask;ILjava/lang/Object;JLjdk/internal/vm/vector/VectorSupport$VectorSpecies;Ljdk/"
             "internal/vm/vector/VectorSupport$LoadVectorMaskedOperation;)Ljdk/internal/vm/vector/"
             "VectorSupport$Vector;") },
         { x(TR::jdk_internal_vm_vector_VectorSupport_loadWithMap, "loadWithMap",
-            "(Ljava/lang/Class;Ljava/lang/Class;Ljava/lang/Class;ILjava/lang/Class;Ljava/lang/Object;JLjdk/internal/vm/"
+            "(Ljava/lang/Class;Ljava/lang/Class;" LANE_TYPE "ILjava/lang/Class;Ljava/lang/Object;JLjdk/internal/vm/"
             "vector/VectorSupport$Vector;Ljdk/internal/vm/vector/VectorSupport$VectorMask;Ljava/lang/Object;I[IILjdk/"
             "internal/vm/vector/VectorSupport$VectorSpecies;Ljdk/internal/vm/vector/"
             "VectorSupport$LoadVectorOperationWithMap;)Ljdk/internal/vm/vector/VectorSupport$Vector;") },
 
         { x(TR::jdk_internal_vm_vector_VectorSupport_maskReductionCoerced, "maskReductionCoerced",
-            "(ILjava/lang/Class;Ljava/lang/Class;ILjdk/internal/vm/vector/VectorSupport$VectorMask;Ljdk/internal/vm/"
+            "(ILjava/lang/Class;" LANE_TYPE "ILjdk/internal/vm/vector/VectorSupport$VectorMask;Ljdk/internal/vm/"
             "vector/VectorSupport$VectorMaskOp;)J") },
 
         { x(TR::jdk_internal_vm_vector_VectorSupport_rearrangeOp, "rearrangeOp",
-            "(Ljava/lang/Class;Ljava/lang/Class;Ljava/lang/Class;Ljava/lang/Class;ILjdk/internal/vm/vector/"
+            "(Ljava/lang/Class;Ljava/lang/Class;Ljava/lang/Class;" LANE_TYPE "ILjdk/internal/vm/vector/"
             "VectorSupport$Vector;Ljdk/internal/vm/vector/VectorSupport$VectorShuffle;Ljdk/internal/vm/vector/"
             "VectorSupport$VectorMask;Ljdk/internal/vm/vector/VectorSupport$VectorRearrangeOp;)Ljdk/internal/vm/vector/"
             "VectorSupport$Vector;") },
         { x(TR::jdk_internal_vm_vector_VectorSupport_reductionCoerced, "reductionCoerced",
-            "(ILjava/lang/Class;Ljava/lang/Class;Ljava/lang/Class;ILjdk/internal/vm/vector/VectorSupport$Vector;Ljdk/"
+            "(ILjava/lang/Class;Ljava/lang/Class;" LANE_TYPE "ILjdk/internal/vm/vector/VectorSupport$Vector;Ljdk/"
             "internal/vm/vector/VectorSupport$VectorMask;Ljdk/internal/vm/vector/"
             "VectorSupport$ReductionOperation;)J") },
 
         { x(TR::jdk_internal_vm_vector_VectorSupport_selectFromOp, "selectFromOp",
-            "(Ljava/lang/Class;Ljava/lang/Class;Ljava/lang/Class;ILjdk/internal/vm/vector/VectorSupport$Vector;Ljdk/"
+            "(Ljava/lang/Class;Ljava/lang/Class;" LANE_TYPE "ILjdk/internal/vm/vector/VectorSupport$Vector;Ljdk/"
             "internal/vm/vector/VectorSupport$Vector;Ljdk/internal/vm/vector/VectorSupport$VectorMask;Ljdk/internal/vm/"
             "vector/VectorSupport$VectorSelectFromOp;)Ljdk/internal/vm/vector/VectorSupport$Vector;") },
         { x(TR::jdk_internal_vm_vector_VectorSupport_selectFromTwoVectorOp, "selectFromTwoVectorOp",
-            "(Ljava/lang/Class;Ljava/lang/Class;ILjdk/internal/vm/vector/VectorSupport$Vector;Ljdk/internal/vm/vector/"
+            "(Ljava/lang/Class;" LANE_TYPE "ILjdk/internal/vm/vector/VectorSupport$Vector;Ljdk/internal/vm/vector/"
             "VectorSupport$Vector;Ljdk/internal/vm/vector/VectorSupport$Vector;Ljdk/internal/vm/vector/"
             "VectorSupport$SelectFromTwoVector;)Ljdk/internal/vm/vector/VectorSupport$Vector;") },
 
@@ -2916,25 +2928,25 @@ void TR_ResolvedJ9Method::construct()
             "internal/vm/vector/VectorSupport$Vector;") },
 
         { x(TR::jdk_internal_vm_vector_VectorSupport_storeMasked, "storeMasked",
-            "(Ljava/lang/Class;Ljava/lang/Class;Ljava/lang/Class;ILjava/lang/Object;JZLjdk/internal/vm/vector/"
+            "(Ljava/lang/Class;Ljava/lang/Class;" LANE_TYPE "ILjava/lang/Object;JZLjdk/internal/vm/vector/"
             "VectorSupport$Vector;Ljdk/internal/vm/vector/VectorSupport$VectorMask;Ljava/lang/Object;JLjdk/internal/vm/"
             "vector/VectorSupport$StoreVectorMaskedOperation;)V") },
         { x(TR::jdk_internal_vm_vector_VectorSupport_storeWithMap, "storeWithMap",
-            "(Ljava/lang/Class;Ljava/lang/Class;Ljava/lang/Class;ILjava/lang/Class;Ljava/lang/Object;JLjdk/internal/vm/"
+            "(Ljava/lang/Class;Ljava/lang/Class;" LANE_TYPE "ILjava/lang/Class;Ljava/lang/Object;JLjdk/internal/vm/"
             "vector/VectorSupport$Vector;Ljdk/internal/vm/vector/VectorSupport$Vector;Ljdk/internal/vm/vector/"
             "VectorSupport$VectorMask;Ljava/lang/Object;I[IILjdk/internal/vm/vector/"
             "VectorSupport$StoreVectorOperationWithMap;)V") },
 
         { x(TR::jdk_internal_vm_vector_VectorSupport_ternaryOp, "ternaryOp",
-            "(ILjava/lang/Class;Ljava/lang/Class;Ljava/lang/Class;ILjdk/internal/vm/vector/VectorSupport$Vector;Ljdk/"
+            "(ILjava/lang/Class;Ljava/lang/Class;" LANE_TYPE "ILjdk/internal/vm/vector/VectorSupport$Vector;Ljdk/"
             "internal/vm/vector/VectorSupport$Vector;Ljdk/internal/vm/vector/VectorSupport$Vector;Ljdk/internal/vm/"
             "vector/VectorSupport$VectorMask;Ljdk/internal/vm/vector/VectorSupport$TernaryOperation;)Ljdk/internal/vm/"
             "vector/VectorSupport$Vector;") },
         { x(TR::jdk_internal_vm_vector_VectorSupport_test, "test",
-            "(ILjava/lang/Class;Ljava/lang/Class;ILjdk/internal/vm/vector/VectorSupport$VectorMask;Ljdk/internal/vm/"
+            "(ILjava/lang/Class;" LANE_TYPE "ILjdk/internal/vm/vector/VectorSupport$VectorMask;Ljdk/internal/vm/"
             "vector/VectorSupport$VectorMask;Ljava/util/function/BiFunction;)Z") },
         { x(TR::jdk_internal_vm_vector_VectorSupport_unaryOp, "unaryOp",
-            "(ILjava/lang/Class;Ljava/lang/Class;Ljava/lang/Class;ILjdk/internal/vm/vector/VectorSupport$Vector;Ljdk/"
+            "(ILjava/lang/Class;Ljava/lang/Class;" LANE_TYPE "ILjdk/internal/vm/vector/VectorSupport$Vector;Ljdk/"
             "internal/vm/vector/VectorSupport$VectorMask;Ljdk/internal/vm/vector/VectorSupport$UnaryOperation;)Ljdk/"
             "internal/vm/vector/VectorSupport$Vector;") },
         { x(TR::jdk_internal_vm_vector_VectorSupport_wrapShuffleIndexes, "wrapShuffleIndexes",
@@ -2948,15 +2960,21 @@ void TR_ResolvedJ9Method::construct()
             "VectorSupport$StoreVectorOperation;)V") },
 #else
         { x(TR::jdk_internal_vm_vector_VectorSupport_store, "store",
-            "(Ljava/lang/Class;Ljava/lang/Class;ILjava/lang/Object;JZLjdk/internal/vm/vector/"
+            "(Ljava/lang/Class;" LANE_TYPE "ILjava/lang/Object;JZLjdk/internal/vm/vector/"
             "VectorSupport$VectorPayload;Ljava/lang/Object;JLjdk/internal/vm/vector/"
             "VectorSupport$StoreVectorOperation;)V") },
 #endif
         { TR::unknownMethod }
     };
 
+#undef LANE_TYPE
+
     static X ArrayMethods[]
         = { { x(TR::java_lang_reflect_Array_getLength, "getLength", "(Ljava/lang/Object;)I") }, { TR::unknownMethod } };
+
+    static X FieldMethods[] = { { x(TR::java_lang_reflect_Field_getFieldAccessor, "getFieldAccessor",
+                                    "()Ljdk/internal/reflect/FieldAccessor;") },
+        { TR::unknownMethod } };
 
     static X MethodMethods[] = {
         { TR::java_lang_reflect_Method_invoke, 6, "invoke", (int16_t)-1, "*" },
@@ -3125,48 +3143,60 @@ void TR_ResolvedJ9Method::construct()
         { x(TR::com_ibm_jit_JITHelpers_dispatchComputedStaticCall, "dispatchComputedStaticCall", "()V") },
         { x(TR::com_ibm_jit_JITHelpers_dispatchVirtual, "dispatchVirtual", "()V") }, { TR::unknownMethod } };
 
-    static X StringLatin1Methods[] = { { x(TR::java_lang_StringLatin1_charAt, "charAt", "([BI)C") },
-        { x(TR::java_lang_StringLatin1_indexOf, "indexOf", "([BI[BII)I") },
-        { x(TR::java_lang_StringLatin1_indexOf_BB, "indexOf", "([B[B)I") },
-        { x(TR::java_lang_StringLatin1_indexOf_BIII, "indexOf", "([BIII)I") },
-        { x(TR::java_lang_StringLatin1_indexOfChar, "indexOfChar", "([BIII)I") },
-        { x(TR::java_lang_StringLatin1_inflate_BIBII, "inflate", "([BI[BII)V") },
-        { x(TR::java_lang_StringLatin1_inflate_BICII, "inflate", "([BI[CII)V") },
-        { x(TR::java_lang_StringLatin1_lastIndexOf, "lastIndexOf", "([BII)I") },
-        { x(TR::java_lang_StringLatin1_newString, "newString", "([BII)Ljava/lang/String;") },
-        { x(TR::java_lang_StringLatin1_replace_char, "replace", "([BCC)Ljava/lang/String;") },
-        { x(TR::java_lang_StringLatin1_replace_CharSequence, "replace", "([BI[BI[BI)Ljava/lang/String;") },
-        { x(TR::java_lang_StringLatin1_toBytes, "toBytes", "(C)[B") },
-        { x(TR::java_lang_StringLatin1_toChars, "toChars", "([B)[C") },
-        { x(TR::java_lang_StringLatin1_toLowerCase, "toLowerCase",
-            "(Ljava/lang/String;[BLjava/util/Locale;)Ljava/lang/String;") },
-        { x(TR::java_lang_StringLatin1_toUpperCase, "toUpperCase",
-            "(Ljava/lang/String;[BLjava/util/Locale;)Ljava/lang/String;") },
-        { x(TR::java_lang_StringLatin1_trim, "trim", "([B)Ljava/lang/String;") }, { TR::unknownMethod } };
+    // clang-format off
+    static X StringLatin1Methods[] = {
+        { x(TR::java_lang_StringLatin1_charAt,               "charAt",      "([BI)C") },
+        { x(TR::java_lang_StringLatin1_compareTo_BBII,       "compareTo",   "([B[BII)I") },
+        { x(TR::java_lang_StringLatin1_indexOf,              "indexOf",     "([BI[BII)I") },
+        { x(TR::java_lang_StringLatin1_indexOf_BB,           "indexOf",     "([B[B)I") },
+        { x(TR::java_lang_StringLatin1_indexOf_BIII,         "indexOf",     "([BIII)I") },
+        { x(TR::java_lang_StringLatin1_indexOfChar,          "indexOfChar", "([BIII)I") },
+        { x(TR::java_lang_StringLatin1_inflate_BIBII,        "inflate",     "([BI[BII)V") },
+        { x(TR::java_lang_StringLatin1_inflate_BICII,        "inflate",     "([BI[CII)V") },
+        { x(TR::java_lang_StringLatin1_lastIndexOf,          "lastIndexOf", "([BII)I") },
+        { x(TR::java_lang_StringLatin1_newString,            "newString",   "([BII)Ljava/lang/String;") },
+        { x(TR::java_lang_StringLatin1_replace_char,         "replace",     "([BCC)Ljava/lang/String;") },
+        { x(TR::java_lang_StringLatin1_replace_CharSequence, "replace",     "([BI[BI[BI)Ljava/lang/String;") },
+        { x(TR::java_lang_StringLatin1_toBytes,              "toBytes",     "(C)[B") },
+        { x(TR::java_lang_StringLatin1_toBytes_III,          "toBytes",     "([III)[B") },
+        { x(TR::java_lang_StringLatin1_toChars,              "toChars",     "([B)[C") },
+        { x(TR::java_lang_StringLatin1_toLowerCase,          "toLowerCase", "(Ljava/lang/String;[BLjava/util/Locale;)Ljava/lang/String;") },
+        { x(TR::java_lang_StringLatin1_toUpperCase,          "toUpperCase", "(Ljava/lang/String;[BLjava/util/Locale;)Ljava/lang/String;") },
+        { x(TR::java_lang_StringLatin1_trim,                 "trim",        "([B)Ljava/lang/String;") },
+        { TR::unknownMethod } };
 
-    static X StringUTF16Methods[] = { { x(TR::java_lang_StringUTF16_charAt, "charAt", "([BI)C") },
-        { x(TR::java_lang_StringUTF16_checkIndex, "checkIndex", "(I[B)V") },
-        { x(TR::java_lang_StringUTF16_compareCodePointCI, "compareCodePointCI", "(II)I") },
-        { x(TR::java_lang_StringUTF16_compareToCIImpl, "compareToCIImpl", "([BII[BII)I") },
-        { x(TR::java_lang_StringUTF16_compareValues, "compareValues", "([B[BII)I") },
-        { x(TR::java_lang_StringUTF16_getChar, "getChar", "([BI)C") },
-        { x(TR::java_lang_StringUTF16_getChars_ByteArray, "getChars", "([BII[CI)V") },
-        { x(TR::java_lang_StringUTF16_getChars_Integer, "getChars", "(II[B)I") },
-        { x(TR::java_lang_StringUTF16_getChars_Long, "getChars", "(JI[B)I") },
-        { x(TR::java_lang_StringUTF16_indexOf, "indexOf", "([BI[BII)I") },
-        { x(TR::java_lang_StringUTF16_indexOfCharUnsafe, "indexOfCharUnsafe", "([BIII)I") },
-        { x(TR::java_lang_StringUTF16_indexOfUnsafe, "indexOfUnsafe", "([BI[BII)I") },
-        { x(TR::java_lang_StringUTF16_length, "length", "([B)I") },
-        { x(TR::java_lang_StringUTF16_newBytesFor, "newBytesFor", "(I)[B") },
-        { x(TR::java_lang_StringUTF16_putChar, "putChar", "([BII)V") },
-        { x(TR::java_lang_StringUTF16_replace_char, "replace", "([BCC)Ljava/lang/String;") },
-        { x(TR::java_lang_StringUTF16_replace_CharSequence, "replace", "([BIZ[BIZ[BIZ)Ljava/lang/String;") },
-        { x(TR::java_lang_StringUTF16_toBytes, "toBytes", "([CII)[B") },
-        { x(TR::java_lang_StringUTF16_toLowerCase, "toLowerCase",
-            "(Ljava/lang/String;[BLjava/util/Locale;)Ljava/lang/String;") },
-        { x(TR::java_lang_StringUTF16_toUpperCase, "toUpperCase",
-            "(Ljava/lang/String;[BLjava/util/Locale;)Ljava/lang/String;") },
-        { x(TR::java_lang_StringUTF16_trim, "trim", "([B)Ljava/lang/String;") }, { TR::unknownMethod } };
+    static X StringUTF16Methods[] = {
+        { x(TR::java_lang_StringUTF16_charAt,               "charAt",               "([BI)C") },
+        { x(TR::java_lang_StringUTF16_checkIndex,           "checkIndex",           "(I[B)V") },
+        { x(TR::java_lang_StringUTF16_compareCodePointCI,   "compareCodePointCI",   "(II)I") },
+        { x(TR::java_lang_StringUTF16_compareToCIImpl,      "compareToCIImpl",      "([BII[BII)I") },
+        { x(TR::java_lang_StringUTF16_compareValues,        "compareValues",        "([B[BII)I") },
+        { x(TR::java_lang_StringUTF16_compress_BII,         "compress",             "([BII)[B") },
+        { x(TR::java_lang_StringUTF16_compress_CIBII,       "compress",             "([CI[BII)I") },
+        { x(TR::java_lang_StringUTF16_compress_CII,         "compress",             "([CII)[B") },
+        { x(TR::java_lang_StringUTF16_compress_III,         "compress",             "([III)[B") },
+        { x(TR::java_lang_StringUTF16_compress0_CIBII,      "compress0",            "([CI[BII)I") },
+        { x(TR::java_lang_StringUTF16_getChar,              "getChar",              "([BI)C") },
+        { x(TR::java_lang_StringUTF16_getChars_ByteArray,   "getChars",             "([BII[CI)V") },
+        { x(TR::java_lang_StringUTF16_getChars_Integer,     "getChars",             "(II[B)I") },
+        { x(TR::java_lang_StringUTF16_getChars_Long,        "getChars",             "(JI[B)I") },
+        { x(TR::java_lang_StringUTF16_indexOf,              "indexOf",              "([BI[BII)I") },
+        { x(TR::java_lang_StringUTF16_indexOfCharUnsafe,    "indexOfCharUnsafe",    "([BIII)I") },
+        { x(TR::java_lang_StringUTF16_indexOfUnsafe,        "indexOfUnsafe",        "([BI[BII)I") },
+        { x(TR::java_lang_StringUTF16_length,               "length",               "([B)I") },
+        { x(TR::java_lang_StringUTF16_newBytesFor,          "newBytesFor",          "(I)[B") },
+        { x(TR::java_lang_StringUTF16_putChar,              "putChar",              "([BII)V") },
+        { x(TR::java_lang_StringUTF16_replace_char,         "replace",              "([BCC)Ljava/lang/String;") },
+        { x(TR::java_lang_StringUTF16_replace_CharSequence, "replace",              "([BIZ[BIZ[BIZ)Ljava/lang/String;") },
+        { x(TR::java_lang_StringUTF16_toBytes,              "toBytes",              "([CII)[B") },
+        { x(TR::java_lang_StringUTF16_toBytes_C,            "toBytes",              "(C)[B") },
+        { x(TR::java_lang_StringUTF16_toBytesSup,           "toBytesSupplementary", "(I)[B") },
+        { x(TR::java_lang_StringUTF16_toChars,              "toChars",              "([B)[C") },
+        { x(TR::java_lang_StringUTF16_toLowerCase,          "toLowerCase",          "(Ljava/lang/String;[BLjava/util/Locale;)Ljava/lang/String;") },
+        { x(TR::java_lang_StringUTF16_toUpperCase,          "toUpperCase",          "(Ljava/lang/String;[BLjava/util/Locale;)Ljava/lang/String;") },
+        { x(TR::java_lang_StringUTF16_trim,                 "trim",                 "([B)Ljava/lang/String;") },
+        { TR::unknownMethod } };
+    // clang-format on
 
     static X DecimalFormatHelperMethods[]
         = { { x(TR::com_ibm_jit_DecimalFormatHelper_formatAsDouble, "formatAsDouble",
@@ -3202,6 +3232,7 @@ void TR_ResolvedJ9Method::construct()
         { x(TR::java_lang_Integer_toString, "toString", "(I)Ljava/lang/String;") },
         { x(TR::java_lang_Integer_getChars, "getChars", "(II[B)I") },
         { x(TR::java_lang_Integer_getChars_charBuffer, "getChars", "(II[C)V") },
+        { x(TR::java_lang_Integer_compareUnsigned, "compareUnsigned", "(II)I") },
         { TR::unknownMethod }
     };
 
@@ -3222,6 +3253,7 @@ void TR_ResolvedJ9Method::construct()
         { x(TR::java_lang_Long_toString, "toString", "(J)Ljava/lang/String;") },
         { x(TR::java_lang_Long_getChars, "getChars", "(JI[B)I") },
         { x(TR::java_lang_Long_getChars_charBuffer, "getChars", "(JI[C)V") },
+        { x(TR::java_lang_Long_compareUnsigned, "compareUnsigned", "(JJ)I") },
         { TR::unknownMethod }
     };
 
@@ -3641,6 +3673,8 @@ void TR_ResolvedJ9Method::construct()
         { TR::java_lang_invoke_Invokers_checkCustomized, 15, "checkCustomized", (int16_t)-1, "*" },
         { TR::java_lang_invoke_Invokers_checkExactType, 14, "checkExactType", (int16_t)-1, "*" },
         { TR::java_lang_invoke_Invokers_getCallSiteTarget, 17, "getCallSiteTarget", (int16_t)-1, "*" },
+        { x(TR::java_lang_invoke_Invokers_checkGenericType, "checkGenericType",
+         "(Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;") },
         { x(TR::java_lang_invoke_Invokers_checkVarHandleGenericType, "checkVarHandleGenericType",
          "(Ljava/lang/invoke/VarHandle;Ljava/lang/invoke/VarHandle$AccessDescriptor;)Ljava/lang/invoke/"
             "MethodHandle;") },
@@ -3978,19 +4012,20 @@ void TR_ResolvedJ9Method::construct()
     };
 
     static Y class23[] = {
-#if defined(ENABLE_SPMD_SIMD)
-        { "com/ibm/simt/SPMDKernel", SPMDKernelBaseMethods }, // 23
-#endif
         { "x10/runtime/VMInterface", X10Methods },
-         { "java/lang/J9VMInternals", VMInternalsMethods },
+        { "java/lang/J9VMInternals", VMInternalsMethods },
         { "java/lang/ref/Reference", ReferenceMethods },
-         { "java/lang/StringBuilder", StringBuilderMethods },
+        { "java/lang/StringBuilder", StringBuilderMethods },
         { "java/lang/reflect/Array", ArrayMethods },
-         { "java/nio/HeapByteBuffer", HeapByteBufferMethods },
+        { "java/lang/reflect/Field", FieldMethods },
+        { "java/nio/HeapByteBuffer", HeapByteBufferMethods },
         { "sun/nio/ch/NativeThread", NativeThreadMethods },
-         { "java/util/regex/Matcher", JavaUtilRegexMatcherMethods },
+        { "java/util/regex/Matcher", JavaUtilRegexMatcherMethods },
         { "java/lang/VirtualThread", VirtualThreadMethods },
-         { 0 }
+#if defined(ENABLE_SPMD_SIMD)
+        { "com/ibm/simt/SPMDKernel", SPMDKernelBaseMethods },
+#endif
+        { 0 }
     };
 
     static Y class24[] = {
@@ -4017,6 +4052,7 @@ void TR_ResolvedJ9Method::construct()
         { "sun/nio/cs/ext/SBCS_Decoder", EncodeMethods },
         { "java/lang/invoke/FoldHandle", FoldHandleMethods },
         { "java/lang/ref/SoftReference", JavaLangRefSoftReferenceMethods },
+        { "java/math/MutableBigInteger", MutableBigIntegerMethods },
         { 0 }
     };
 
@@ -4529,10 +4565,63 @@ void TR_ResolvedJ9Method::construct()
                                && !strncmp(className, "java/lang/invoke/VarHandleByteArrayAsShorts$ByteBufferHandle",
                                    60))) {
                     setRecognizedMethodInfo(TR::java_lang_invoke_VarHandleByteArrayAsX_ByteBufferHandle_method);
+                } else if (classNameLen >= 39 && classNameLen <= 42
+                    && !strncmp(className, "java/lang/invoke/VarHandleSegmentAs", 35)) {
+                    // The memory segment view VarHandle operation classes
+                    // VarHandleSegmentAsBytes/Chars/Shorts/Ints/Longs/Floats/Doubles
+                    setRecognizedMethodInfo(TR::java_lang_invoke_VarHandleSegmentAsX_method);
                 }
             } else if ((classNameLen == 31) && !strncmp(className, "java/lang/foreign/MemorySegment", 31)) {
-                if (nameLen >= 3 && (!strncmp(name, "get", 3) || !strncmp(name, "set", 3)))
+                // Use a fine-grained recognizer for primitive data-type MemorySegment get/set signature matches.
+                // Otherwise, fallback to using the umbrella recognizer for MemorySegment accessors.
+                TR::RecognizedMethod specific = TR::unknownMethod;
+                if (nameLen == 3 && !strncmp(name, "get", 3)) {
+                    if (sigLen == 42 && !strncmp(sig, "(Ljava/lang/foreign/ValueLayout$OfByte;J)B", sigLen))
+                        specific = TR::java_lang_foreign_MemorySegment_get_OfByte;
+                    else if (sigLen == 43 && !strncmp(sig, "(Ljava/lang/foreign/ValueLayout$OfShort;J)S", sigLen))
+                        specific = TR::java_lang_foreign_MemorySegment_get_OfShort;
+                    else if (sigLen == 42 && !strncmp(sig, "(Ljava/lang/foreign/ValueLayout$OfChar;J)C", sigLen))
+                        specific = TR::java_lang_foreign_MemorySegment_get_OfChar;
+                    else if (sigLen == 41 && !strncmp(sig, "(Ljava/lang/foreign/ValueLayout$OfInt;J)I", sigLen))
+                        specific = TR::java_lang_foreign_MemorySegment_get_OfInt;
+                    else if (sigLen == 42 && !strncmp(sig, "(Ljava/lang/foreign/ValueLayout$OfLong;J)J", sigLen))
+                        specific = TR::java_lang_foreign_MemorySegment_get_OfLong;
+                    else if (sigLen == 43 && !strncmp(sig, "(Ljava/lang/foreign/ValueLayout$OfFloat;J)F", sigLen))
+                        specific = TR::java_lang_foreign_MemorySegment_get_OfFloat;
+                    else if (sigLen == 44 && !strncmp(sig, "(Ljava/lang/foreign/ValueLayout$OfDouble;J)D", sigLen))
+                        specific = TR::java_lang_foreign_MemorySegment_get_OfDouble;
+                    else if (sigLen == 45 && !strncmp(sig, "(Ljava/lang/foreign/ValueLayout$OfBoolean;J)Z", sigLen))
+                        specific = TR::java_lang_foreign_MemorySegment_get_OfBoolean;
+                } else if (nameLen == 3 && !strncmp(name, "set", 3)) {
+                    if (sigLen == 43 && !strncmp(sig, "(Ljava/lang/foreign/ValueLayout$OfByte;JB)V", sigLen))
+                        specific = TR::java_lang_foreign_MemorySegment_set_OfByte;
+                    else if (sigLen == 44 && !strncmp(sig, "(Ljava/lang/foreign/ValueLayout$OfShort;JS)V", sigLen))
+                        specific = TR::java_lang_foreign_MemorySegment_set_OfShort;
+                    else if (sigLen == 43 && !strncmp(sig, "(Ljava/lang/foreign/ValueLayout$OfChar;JC)V", sigLen))
+                        specific = TR::java_lang_foreign_MemorySegment_set_OfChar;
+                    else if (sigLen == 42 && !strncmp(sig, "(Ljava/lang/foreign/ValueLayout$OfInt;JI)V", sigLen))
+                        specific = TR::java_lang_foreign_MemorySegment_set_OfInt;
+                    else if (sigLen == 43 && !strncmp(sig, "(Ljava/lang/foreign/ValueLayout$OfLong;JJ)V", sigLen))
+                        specific = TR::java_lang_foreign_MemorySegment_set_OfLong;
+                    else if (sigLen == 44 && !strncmp(sig, "(Ljava/lang/foreign/ValueLayout$OfFloat;JF)V", sigLen))
+                        specific = TR::java_lang_foreign_MemorySegment_set_OfFloat;
+                    else if (sigLen == 45 && !strncmp(sig, "(Ljava/lang/foreign/ValueLayout$OfDouble;JD)V", sigLen))
+                        specific = TR::java_lang_foreign_MemorySegment_set_OfDouble;
+                    else if (sigLen == 46 && !strncmp(sig, "(Ljava/lang/foreign/ValueLayout$OfBoolean;JZ)V", sigLen))
+                        specific = TR::java_lang_foreign_MemorySegment_set_OfBoolean;
+                }
+                if (specific != TR::unknownMethod)
+                    setRecognizedMethodInfo(specific);
+                else if (nameLen >= 3 && (!strncmp(name, "get", 3) || !strncmp(name, "set", 3)))
                     setRecognizedMethodInfo(TR::java_lang_foreign_MemorySegment_method);
+            } else if (((classNameLen == 44) && !strncmp(className, "jdk/internal/foreign/NativeMemorySegmentImpl", 44))
+                || ((classNameLen >= 42) && !strncmp(className, "jdk/internal/foreign/HeapMemorySegmentImpl", 42))) {
+                if (nameLen == 13 && !strncmp(name, "unsafeGetBase", 13))
+                    setRecognizedMethodInfo(TR::jdk_internal_foreign_MemorySegmentImpl_unsafeGetBase);
+                else if (nameLen == 15 && !strncmp(name, "unsafeGetOffset", 15))
+                    setRecognizedMethodInfo(TR::jdk_internal_foreign_MemorySegmentImpl_unsafeGetOffset);
+                else if (nameLen == 12 && !strncmp(name, "maxAlignMask", 12))
+                    setRecognizedMethodInfo(TR::jdk_internal_foreign_MemorySegmentImpl_maxAlignMask);
             }
 #endif
             else if ((classNameLen >= 59 + 3 && classNameLen <= 59 + 7)
@@ -4646,7 +4735,7 @@ void TR_ResolvedJ9Method::setRecognizedMethodInfo(TR::RecognizedMethod rm)
                 case TR::sun_misc_Unsafe_compareAndSwapInt_jlObjectJII_Z:
                 case TR::sun_misc_Unsafe_compareAndSwapLong_jlObjectJJJ_Z:
                 case TR::sun_misc_Unsafe_compareAndSwapObject_jlObjectJjlObjectjlObject_Z:
-                case TR::java_lang_Class_isAssignableFrom: // worked
+                case TR::java_lang_Class_isAssignableFrom:
                 case TR::java_lang_ref_Reference_getImpl:
                 case TR::java_lang_Object_getClass:
                 case TR::sun_misc_Unsafe_copyMemory:
@@ -4745,7 +4834,7 @@ void TR_ResolvedJ9Method::setRecognizedMethodInfo(TR::RecognizedMethod rm)
                 case TR::org_apache_harmony_luni_platform_OSMemory_putShort_JS_V:
                 case TR::sun_misc_Unsafe_putInt_JI_V:
                 case TR::org_apache_harmony_luni_platform_OSMemory_putInt_JI_V:
-                case TR::sun_misc_Unsafe_putLong_JJ_V: ///////////////////////////
+                case TR::sun_misc_Unsafe_putLong_JJ_V:
                 case TR::org_apache_harmony_luni_platform_OSMemory_putLong_JJ_V:
                 case TR::sun_misc_Unsafe_putFloat_JF_V:
                 case TR::org_apache_harmony_luni_platform_OSMemory_putFloat_JF_V:
@@ -4861,6 +4950,7 @@ void TR_ResolvedJ9Method::setRecognizedMethodInfo(TR::RecognizedMethod rm)
                 case TR::java_lang_System_nanoTime:
                 case TR::java_lang_String_hashCodeImplCompressed:
                 case TR::java_lang_String_hashCodeImplDecompressed:
+                case TR::java_lang_StringLatin1_compareTo_BBII:
                 case TR::java_lang_StringLatin1_inflate_BICII:
                 case TR::java_lang_StringLatin1_inflate_BIBII:
                 case TR::java_lang_StringCoding_hasNegatives:
@@ -4868,26 +4958,10 @@ void TR_ResolvedJ9Method::setRecognizedMethodInfo(TR::RecognizedMethod rm)
                 case TR::sun_nio_ch_NativeThread_current:
                 case TR::com_ibm_crypto_provider_AEScryptInHardware_cbcDecrypt:
                 case TR::com_ibm_crypto_provider_AEScryptInHardware_cbcEncrypt:
-                    // case TR::java_lang_Class_isAssignableFrom: done
-
-                    // SYM    6746  0.24    TR::java_lang_J9VMInternals_identityHashCode --> used in VPhandlers
-                    // SYM    5455  0.19    TR::java_lang_J9VMInternals_primitiveClone
-                    // SYM    4567  0.16    TR::java_lang_Class_isAssignableFrom  DONE
-                    // SYM    2832  0.10    TR::java_lang_ref_Reference_getImpl   DONE
-                    // SYM    2812  0.10    TR::java_lang_Class_getModifiersImpl  --> not found
-                    // SYM    2365  0.08    TR::java_lang_Object_getClass         DONE
-                    // SYM    2301  0.08    JVM_GetClassAccessFlags_Impl
-                    // SYM    1680  0.06    TR::java_lang_Class_isInstance
-                    // SYM    1398  0.05    TR::sun_misc_Unsafe_putObject
-                    // SYM    1391  0.05    TR::sun_misc_Unsafe_copyMemory__      DONE
-                    // SYM     936  0.03    TR::sun_misc_Unsafe_putOrderedObject --> not found
-                    // SYM     627  0.02    Java_sun_reflect_Reflection_getClassAccessFlags
-                    // SYM     596  0.02    TR::java_lang_Class_isPrimitive
-                    // SYM     564  0.02    TR::sun_misc_Unsafe_putLong(__complex __complex)
                     setRecognizedMethod(rm);
                 default:
                     break;
-            } // ens case
+            }
         } else {
             setRecognizedMethod(rm);
         }
@@ -5104,10 +5178,7 @@ U_16 TR_ResolvedJ9Method::numberOfPendingPushes()
 
 U_8 *TR_ResolvedJ9Method::bytecodeStart() { return J9_BYTECODE_START_FROM_ROM_METHOD(romMethod()); }
 
-U_32 TR_ResolvedJ9Method::maxBytecodeIndex()
-{
-    return (U_32)(J9_BYTECODE_END_FROM_ROM_METHOD(romMethod()) - bytecodeStart());
-}
+U_32 TR_ResolvedJ9Method::maxBytecodeIndex() { return (U_32)J9_BYTECODE_SIZE_FROM_ROM_METHOD(romMethod()); }
 
 void *TR_ResolvedJ9Method::ramConstantPool() { return literals(); }
 
@@ -5234,7 +5305,7 @@ void *TR_ResolvedJ9Method::addressContainingIsOverriddenBit() { return &ramMetho
 
 bool TR_ResolvedJ9Method::isJNINative()
 {
-    if (!supportsFastJNI(_fe)) {
+    if (!TR_J9VMBase::supportsFastJNI()) {
         return (((UDATA)ramMethod()->constantPool) & J9_STARTPC_JNI_NATIVE) != 0;
     }
     return _jniTargetAddress != NULL;
@@ -5783,6 +5854,7 @@ bool TR_J9MethodBase::isVarHandleOperationMethod(TR::RecognizedMethod rm)
         case TR::java_lang_invoke_VarHandleX_FieldStaticReadOnlyOrReadWrite_method:
         case TR::java_lang_invoke_VarHandleByteArrayAsX_ArrayHandle_method:
         case TR::java_lang_invoke_VarHandleByteArrayAsX_ByteBufferHandle_method:
+        case TR::java_lang_invoke_VarHandleSegmentAsX_method:
 #else
         case TR::java_lang_invoke_ArrayVarHandle_ArrayVarHandleOperations_OpMethod:
         case TR::java_lang_invoke_StaticFieldVarHandle_StaticFieldVarHandleOperations_OpMethod:
@@ -7414,13 +7486,48 @@ TR_OpaqueMethodBlock *TR_J9VMBase::getResolvedVirtualMethod(TR_OpaqueClassBlock 
     if (isInterfaceClass(classObject))
         return 0;
 
-    J9Method *ramMethod = *(J9Method **)((char *)TR::Compiler->cls.convertClassOffsetToClassPtr(classObject)
-        + virtualCallOffsetToVTableSlot(virtualCallOffset));
+    J9Class *j9class = (J9Class *)TR::Compiler->cls.convertClassOffsetToClassPtr(classObject);
+    UDATA vTableSlot = (UDATA)virtualCallOffsetToVTableSlot(virtualCallOffset);
+
+    TR::Compilation *comp = _compInfoPT->getCompilation();
+
+    // It is possible to end up attempting to look up the vtable of an obsolete class in some scenarios,
+    // such as during peeking ILGen. Under fast HCR, the obsolete class vtable would be empty. However,
+    // under extended HCR, it is possible for obsolete classes to have a non-empty vtable, so the check
+    // below that would terminate when vftHeader size is 0 is not sufficient on its own.
+    if (J9_IS_CLASS_OBSOLETE(j9class)) {
+        OMR::Logger *log = comp->log();
+        logprintf(comp->getOption(TR_TraceOptDetails), log,
+            "getResolvedVirtualMethod: class %p is obsolete; failing query for virtualCallOffset=%d\n", (void *)j9class,
+            virtualCallOffset);
+        return 0;
+    }
+
+    // virtualCallOffset is a vtable slot computed against the class the call was resolved
+    // against, while classObject is the receiver's (possibly refined) type.  When those
+    // differ, such as when an interface accessor whose vtable slot was taken from one
+    // implementor which was then refined to a narrower implementor of the same interface,
+    // the slot can be out of range of the classObject's vtable, holding an arbitrary
+    // non-J9Method value (e.g. a heap object reference).
+    J9VTableHeader *vftHeader = J9VTABLE_HEADER_FROM_RAM_CLASS(j9class);
+    UDATA vTableNumMethods = vftHeader->size;
+    UDATA firstSlot = sizeof(J9Class) + sizeof(J9VTableHeader);
+    UDATA lastSlot = firstSlot + (0 == vTableNumMethods ? 0 : (vTableNumMethods - 1)) * sizeof(UDATA);
+    if ((0 == vTableNumMethods) || (vTableSlot < firstSlot) || (vTableSlot > lastSlot)) {
+        OMR::Logger *log = comp->log();
+        logprintf(comp->getOption(TR_TraceOptDetails), log,
+            "getResolvedVirtualMethod: vtable slot %d out of bounds for class %p (vtable holds %d methods, "
+            "valid byte range [%d..%d], virtualCallOffset=%d); failing query\n",
+            (int32_t)vTableSlot, (void *)j9class, (int32_t)vTableNumMethods, (int32_t)firstSlot, (int32_t)lastSlot,
+            virtualCallOffset);
+        return 0;
+    }
+
+    J9Method *ramMethod = *(J9Method **)((char *)j9class + vTableSlot);
 
     TR_ASSERT(ramMethod, "getResolvedVirtualMethod should always find a ramMethod in the vtable slot");
 
     // ramMethod might have been inherited from a superclass
-    TR::Compilation *comp = _compInfoPT->getCompilation();
     comp->constProvenanceGraph()->addEdge(classObject, ramMethod);
 
     if (ramMethod && (!(_jitConfig->runtimeFlags & J9JIT_RUNTIME_RESOLVE) || ignoreRtResolve)
@@ -7438,12 +7545,22 @@ TR_OpaqueMethodBlock *TR_J9VMBase::getResolvedInterfaceMethod(J9ConstantPool *ow
 
     // the classObject is the fixed type of the this pointer.  The result of this method is going to be
     // used to call the interface function directly.
-    //
-    J9Method *ramMethod = jitGetInterfaceMethodFromCP(vmThread(), ownerCP, cpIndex,
-        TR::Compiler->cls.convertClassOffsetToClassPtr(classObject));
+
+    TR::Compilation *comp = _compInfoPT->getCompilation();
+    J9Class *j9class = (J9Class *)TR::Compiler->cls.convertClassOffsetToClassPtr(classObject);
+
+    // A redefined class is never a valid target for a direct interface dispatch.
+    if (J9_IS_CLASS_OBSOLETE(j9class)) {
+        OMR::Logger *log = comp->log();
+        logprintf(comp->getOption(TR_TraceOptDetails), log,
+            "getResolvedInterfaceMethod: class %p is obsolete; failing query for cpIndex=%d\n", (void *)j9class,
+            cpIndex);
+        return 0;
+    }
+
+    J9Method *ramMethod = jitGetInterfaceMethodFromCP(vmThread(), ownerCP, cpIndex, j9class);
 
     // ramMethod might have been inherited from a superclass
-    TR::Compilation *comp = _compInfoPT->getCompilation();
     comp->constProvenanceGraph()->addEdge(classObject, ramMethod);
 
     return (TR_OpaqueMethodBlock *)ramMethod;
@@ -9427,8 +9544,8 @@ bool TR_ResolvedJ9Method::isFieldFlattened(TR::Compilation *comp, int32_t cpInde
 
     // No lock is required here. Entries in J9Class::flattenedClassCache are only written during classload.
     // They are effectively read only when being exposed to the JIT.
-    return vmThread->javaVM->internalVMFunctions->isFlattenableFieldFlattened(
-        reinterpret_cast<J9Class *>(containingClass), fieldShape);
+    return vmThread->javaVM->internalVMFunctions->isFieldFlattened(reinterpret_cast<J9Class *>(containingClass),
+        fieldShape);
 }
 
 bool TR_ResolvedJ9Method::isDAAExternalDecimalWrapperMethod()

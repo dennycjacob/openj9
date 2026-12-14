@@ -24,7 +24,7 @@
 
 #include "j9nonbuilder.h"
 #include "compile/Compilation.hpp"
-#include "compile/ResolvedMethod.hpp"
+#include "compile/TRResolvedMethod.hpp"
 #include "env/ClassLoaderTable.hpp"
 #include "env/ClassTableCriticalSection.hpp"
 #include "env/J9ConstProvenanceGraph.hpp"
@@ -583,6 +583,8 @@ void J9::RepeatRetainedMethodsAnalysis::getDataForClient(TR::Compilation *comp,
     }
 
     TR_ResolvedMethod *keepaliveMethod = NULL;
+    // retainedMethods is guaranteed to exist, so no messages
+    // will be sent to the server. See issue #23845
     auto keepaliveMethodsIter = comp->retainedMethods()->keepaliveMethods();
     while (keepaliveMethodsIter.next(&keepaliveMethod)) {
         keepaliveMethods.push_back(static_cast<TR_ResolvedJ9JITServerMethod *>(keepaliveMethod)->getRemoteMirror());

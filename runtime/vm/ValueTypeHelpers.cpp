@@ -88,6 +88,15 @@ isFieldNullRestricted(J9ROMFieldShape *field)
 	return VM_ValueTypeHelpers::isFieldNullRestricted(field);
 }
 
+BOOLEAN
+isFieldFlattened(J9Class *fieldOwner, J9ROMFieldShape *field)
+{
+	if (isFieldNullRestricted(field)) {
+		return isFlattenableFieldFlattened(fieldOwner, field);
+	}
+	return FALSE;
+}
+
 UDATA
 findIndexInFlattenedClassCache(J9FlattenedClassCache *flattenedClassCache, J9ROMNameAndSignature *nameAndSignature)
 {
@@ -226,7 +235,7 @@ BOOLEAN
 areValueTypesEnabled(J9JavaVM *vm)
 {
 #if defined(J9VM_OPT_VALHALLA_VALUE_TYPES)
-	return TRUE;
+	return J9_ARE_ANY_BITS_SET(vm->extendedRuntimeFlags2, J9_EXTENDED_RUNTIME2_ENABLE_PREVIEW);
 #else /* defined(J9VM_OPT_VALHALLA_VALUE_TYPES) */
 	return FALSE;
 #endif /* defined(J9VM_OPT_VALHALLA_VALUE_TYPES) */
@@ -236,7 +245,7 @@ BOOLEAN
 areFlattenableValueTypesEnabled(J9JavaVM *vm)
 {
 #if defined(J9VM_OPT_VALHALLA_FLATTENABLE_VALUE_TYPES)
-	return TRUE;
+	return J9_ARE_ANY_BITS_SET(vm->extendedRuntimeFlags2, J9_EXTENDED_RUNTIME2_ENABLE_PREVIEW);
 #else /* defined(J9VM_OPT_VALHALLA_FLATTENABLE_VALUE_TYPES) */
 	return FALSE;
 #endif /* defined(J9VM_OPT_VALHALLA_FLATTENABLE_VALUE_TYPES) */

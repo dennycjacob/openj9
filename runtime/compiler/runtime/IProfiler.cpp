@@ -3154,8 +3154,7 @@ void TR_IProfiler::checkMethodHashTable()
                     J9UTF8_LENGTH(nameUTF8), J9UTF8_DATA(nameUTF8), J9UTF8_LENGTH(signatureUTF8),
                     J9UTF8_DATA(signatureUTF8));
                 fprintf(fout, "\t is %" OMR_PRIdPTR " bytecode long",
-                    J9_BYTECODE_END_FROM_ROM_METHOD(getOriginalROMMethod(method))
-                        - J9_BYTECODE_START_FROM_ROM_METHOD(getOriginalROMMethod(method)));
+                    J9_BYTECODE_SIZE_FROM_ROM_METHOD(getOriginalROMMethod(method)));
             }
             fprintf(fout, "\n");
             fflush(fout);
@@ -4269,12 +4268,12 @@ J9ROMMethod *TR_IProfiler::findROMMethodFromPC(J9VMThread *vmThread, uintptr_t m
     J9JavaVM *javaVM = vmThread->javaVM;
     J9InternalVMFunctions *vmFunctions = javaVM->internalVMFunctions;
 
-    J9ClassLoader *loader;
+    J9ClassLoader *loader = NULL;
     romClass = vmFunctions->findROMClassFromPC(vmThread, (UDATA)methodPC, &loader);
 
-    J9ROMMethod *currentMethod = J9ROMCLASS_ROMMETHODS(romClass);
     J9ROMMethod *desiredMethod = NULL;
     if (romClass) {
+        J9ROMMethod *currentMethod = J9ROMCLASS_ROMMETHODS(romClass);
         // Find the method with the corresponding PC
         for (U_32 i = 0; i < romClass->romMethodCount; i++) {
             if (((UDATA)methodPC >= (UDATA)currentMethod)

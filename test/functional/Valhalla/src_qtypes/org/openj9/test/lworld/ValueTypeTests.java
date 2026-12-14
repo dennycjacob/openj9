@@ -32,6 +32,8 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
+import java.lang.management.ManagementFactory;
 import jdk.internal.value.ValueClass;
 import org.testng.Assert;
 import static org.testng.Assert.*;
@@ -57,7 +59,17 @@ import static org.openj9.test.lworld.ValueTypeTestClasses.*;
 
 @Test(groups = { "level.sanity" })
 public class ValueTypeTests {
+	static boolean isFlatteningEnabled = false;
 	static Lookup lookup = MethodHandles.lookup();
+
+	@BeforeClass
+	static public void testSetUp() throws Throwable {
+		List<String> arguments = ManagementFactory.getRuntimeMXBean().getInputArguments();
+		boolean enableFlatOptionFound = arguments.contains("-XX:+EnableFlattening");
+		/* Check whether a ValueTypeFlatteningThreshold option is specified, with any configured threshold value. */
+		isFlatteningEnabled = enableFlatOptionFound && arguments.stream().anyMatch(arg -> arg.startsWith("-XX:ValueTypeFlatteningThreshold="));
+	}
+
 	/* point2D */
 	static Class<?> point2DClass = null;
 	static MethodHandle makePoint2D = null;
@@ -97,6 +109,22 @@ public class ValueTypeTests {
 	static Class<?> valueObjectClass = null;
 	static MethodHandle makeValueObject = null;
 	static MethodHandle getObject = null;
+	/* valueByte */
+	static Class<?> valueByteClass = null;
+	static MethodHandle makeValueByte = null;
+	static MethodHandle getByte = null;
+	/* valueShort */
+	static Class<?> valueShortClass = null;
+	static MethodHandle makeValueShort = null;
+	static MethodHandle getShort = null;
+	/* valueChar */
+	static Class<?> valueCharClass = null;
+	static MethodHandle makeValueChar = null;
+	static MethodHandle getChar = null;
+	/* valueBoolean */
+	static Class<?> valueBooleanClass = null;
+	static MethodHandle makeValueBoolean = null;
+	static MethodHandle getBoolean = null;
 	/* largeObject */
 	static Class<?> largeObjectValueClass = null;
 	static MethodHandle makeLargeObjectValue = null;
@@ -144,6 +172,33 @@ public class ValueTypeTests {
 	static MethodHandle makeObjectBackfillClass = null;
 	static MethodHandle getObjectO = null;
 	static MethodHandle getObjectL = null;
+	/* LayoutsWithPrimitivesAndSmallTypes classes */
+	static Class<?> compactSingleBackfillClass = null;
+	static MethodHandle makeCompactSingleBackfill = null;
+	static MethodHandle getCompactSingleI = null;
+	static MethodHandle getCompactSingleO = null;
+	static MethodHandle getCompactSingleL = null;
+	static MethodHandle getCompactSingleB = null;
+	static MethodHandle getCompactSingleS = null;
+	static Class<?> compactObjectBackfillClass = null;
+	static MethodHandle makeCompactObjectBackfill = null;
+	static MethodHandle getCompactObjectO = null;
+	static MethodHandle getCompactObjectL = null;
+	static MethodHandle getCompactObjectC = null;
+	static MethodHandle getCompactObjectZ = null;
+	/* Compact layout test classes for the four new scenarios */
+	static Class<?> compactByteClass = null;
+	static MethodHandle makeCompactByte = null;
+	static MethodHandle[] getCompactBytes = null;
+	static Class<?> compactShortClass = null;
+	static MethodHandle makeCompactShort = null;
+	static MethodHandle[] getCompactShorts = null;
+	static Class<?> compactByteShortClass = null;
+	static MethodHandle makeCompactByteShort = null;
+	static MethodHandle[] getCompactByteShortFields = null;
+	static Class<?> compactAssortedClass = null;
+	static MethodHandle makeCompactAssorted = null;
+	static MethodHandle[] getCompactAssortedFields = null;
 	/* LayoutsWithValueTypes classes */
 	static Class<?> flatSingleBackfillClass = null;
 	static MethodHandle makeFlatSingleBackfillClass = null;
@@ -190,6 +245,10 @@ public class ValueTypeTests {
 		"line:LFlattenedLine2D;:NR",
 		"i:LValueInt;:NR",
 		"f:LValueFloat;:NR",
+		"b:LValueByte;:NR",
+		"s:LValueShort;:NR",
+		"c:LValueChar;:NR",
+		"z:LValueBoolean;:NR",
 		"tri2:LTriangle2D;:NR"
 	};
 	static String[] typeWithObjectAlignmentFields = {
@@ -199,6 +258,10 @@ public class ValueTypeTests {
 		"o:LValueObject;:NR",
 		"i:LValueInt;:NR",
 		"f:LValueFloat;:NR",
+		"b:LValueByte;:NR",
+		"s:LValueShort;:NR",
+		"c:LValueChar;:NR",
+		"z:LValueBoolean;:NR",
 		"tri2:LTriangle2D;:NR"
 	};
 	static String[] typeWithLongAlignmentFields = {
@@ -208,6 +271,10 @@ public class ValueTypeTests {
 		"l:LValueLong;:NR",
 		"d:LValueDouble;:NR",
 		"i:LValueInt;:NR",
+		"b:LValueByte;:NR",
+		"s:LValueShort;:NR",
+		"c:LValueChar;:NR",
+		"z:LValueBoolean;:NR",
 		"tri:LTriangle2D;:NR"
 	};
 	
@@ -239,6 +306,15 @@ public class ValueTypeTests {
 	static double defaultDoubleNew = -123412341.21341234d;
 	static float defaultFloatNew = -123423.12341234f;
 	static Object defaultObjectNew = (Object)0xFFEEFFEE;
+	/* compact layout default values */
+	static byte defaultByte = (byte)0x7F;
+	static short defaultShort = (short)0x7FFF;
+	static char defaultChar = 'Z';
+	static boolean defaultBoolean = true;
+	static byte defaultByteNew = (byte)0x42;
+	static short defaultShortNew = (short)0x1234;
+	static char defaultCharNew = 'A';
+	static boolean defaultBooleanNew = false;
 	/* miscellaneous constants */
 	static final int genericArraySize = 10;
 	static final int objectGCScanningIterationCount = 1000;
@@ -294,6 +370,66 @@ public class ValueTypeTests {
 		assertEquals(getY.invoke(point2D_1_check), getY.invoke(point2D_1));
 		assertEquals(getX.invoke(point2D_2_check), getX.invoke(point2D_2));
 		assertEquals(getY.invoke(point2D_2_check), getY.invoke(point2D_2));
+	}
+
+	@Test(priority=2)
+	static public void testCreateArrayCompactByte() throws Throwable {
+		byte b1_1 = (byte)0x11;
+		byte b1_2 = (byte)0x22;
+		byte b1_3 = (byte)0x33;
+		byte b1_4 = (byte)0x44;
+		byte b2_1 = (byte)0x55;
+		byte b2_2 = (byte)0x66;
+		byte b2_3 = (byte)0x77;
+		byte b2_4 = (byte)0x88;
+
+		Object compactByte_1 = makeCompactByte.invoke(b1_1, b1_2, b1_3, b1_4);
+		Object compactByte_2 = makeCompactByte.invoke(b2_1, b2_2, b2_3, b2_4);
+
+		Object arrayObject = Array.newInstance(compactByteClass, 3);
+		Array.set(arrayObject, 1, compactByte_1);
+		Array.set(arrayObject, 2, compactByte_2);
+
+		Object compactByte_1_check = Array.get(arrayObject, 1);
+		Object compactByte_2_check = Array.get(arrayObject, 2);
+		assertEquals(getCompactBytes[0].invoke(compactByte_1_check), getCompactBytes[0].invoke(compactByte_1));
+		assertEquals(getCompactBytes[1].invoke(compactByte_1_check), getCompactBytes[1].invoke(compactByte_1));
+		assertEquals(getCompactBytes[2].invoke(compactByte_1_check), getCompactBytes[2].invoke(compactByte_1));
+		assertEquals(getCompactBytes[3].invoke(compactByte_1_check), getCompactBytes[3].invoke(compactByte_1));
+		assertEquals(getCompactBytes[0].invoke(compactByte_2_check), getCompactBytes[0].invoke(compactByte_2));
+		assertEquals(getCompactBytes[1].invoke(compactByte_2_check), getCompactBytes[1].invoke(compactByte_2));
+		assertEquals(getCompactBytes[2].invoke(compactByte_2_check), getCompactBytes[2].invoke(compactByte_2));
+		assertEquals(getCompactBytes[3].invoke(compactByte_2_check), getCompactBytes[3].invoke(compactByte_2));
+	}
+
+	@Test(priority=2)
+	static public void testCreateArrayCompactShort() throws Throwable {
+		short s1_1 = (short)0x1111;
+		short s1_2 = (short)0x2222;
+		short s1_3 = (short)0x3333;
+		short s1_4 = (short)0x4444;
+		short s2_1 = (short)0x5555;
+		short s2_2 = (short)0x6666;
+		short s2_3 = (short)0x7777;
+		short s2_4 = (short)0x8888;
+
+		Object compactShort_1 = makeCompactShort.invoke(s1_1, s1_2, s1_3, s1_4);
+		Object compactShort_2 = makeCompactShort.invoke(s2_1, s2_2, s2_3, s2_4);
+
+		Object arrayObject = Array.newInstance(compactShortClass, 3);
+		Array.set(arrayObject, 1, compactShort_1);
+		Array.set(arrayObject, 2, compactShort_2);
+
+		Object compactShort_1_check = Array.get(arrayObject, 1);
+		Object compactShort_2_check = Array.get(arrayObject, 2);
+		assertEquals(getCompactShorts[0].invoke(compactShort_1_check), getCompactShorts[0].invoke(compactShort_1));
+		assertEquals(getCompactShorts[1].invoke(compactShort_1_check), getCompactShorts[1].invoke(compactShort_1));
+		assertEquals(getCompactShorts[2].invoke(compactShort_1_check), getCompactShorts[2].invoke(compactShort_1));
+		assertEquals(getCompactShorts[3].invoke(compactShort_1_check), getCompactShorts[3].invoke(compactShort_1));
+		assertEquals(getCompactShorts[0].invoke(compactShort_2_check), getCompactShorts[0].invoke(compactShort_2));
+		assertEquals(getCompactShorts[1].invoke(compactShort_2_check), getCompactShorts[1].invoke(compactShort_2));
+		assertEquals(getCompactShorts[2].invoke(compactShort_2_check), getCompactShorts[2].invoke(compactShort_2));
+		assertEquals(getCompactShorts[3].invoke(compactShort_2_check), getCompactShorts[3].invoke(compactShort_2));
 	}
 
 	@Test(priority=5)
@@ -842,6 +978,10 @@ public class ValueTypeTests {
 			defaultLongNew,
 			defaultDoubleNew,
 			defaultIntNew,
+			defaultByteNew,
+			defaultShortNew,
+			defaultCharNew,
+			defaultBooleanNew,
 			defaultTrianglePositionsNew
 		};
 		Object[] newObjectFields = {
@@ -851,6 +991,10 @@ public class ValueTypeTests {
 			defaultObjectNew,
 			defaultIntNew,
 			defaultFloatNew,
+			defaultByteNew,
+			defaultShortNew,
+			defaultCharNew,
+			defaultBooleanNew,
 			defaultTrianglePositionsNew
 		};
 
@@ -1205,30 +1349,122 @@ public class ValueTypeTests {
 
 		assertEquals(getObject.invoke(valueObject), val);
 	}
+
+	/*
+	 * Create a value type with a byte primitive member
+	 *
+	 * value ValueByte {
+	 * 	byte b;
+	 * }
+	 */
+	@Test(priority=1)
+	static public void testCreateValueByte() throws Throwable {
+		String[] fields = {"b:B"};
+		valueByteClass = ValueTypeGenerator.generateValueClass("ValueByte", fields);
+
+		makeValueByte = lookup.findStatic(valueByteClass, "makeObjectGeneric",
+				MethodType.methodType(Object.class, Object.class));
+
+		getByte = generateGenericGetter(valueByteClass, "b");
+
+		byte b = Byte.MAX_VALUE;
+		Object valueByte = makeValueByte.invoke(b);
+
+		assertEquals(getByte.invoke(valueByte), b);
+	}
+
+	/*
+	 * Create a value type with a short primitive member
+	 *
+	 * value ValueShort {
+	 * 	short s;
+	 * }
+	 */
+	@Test(priority=1)
+	static public void testCreateValueShort() throws Throwable {
+		String[] fields = {"s:S"};
+		valueShortClass = ValueTypeGenerator.generateValueClass("ValueShort", fields);
+
+		makeValueShort = lookup.findStatic(valueShortClass, "makeObjectGeneric",
+				MethodType.methodType(Object.class, Object.class));
+
+		getShort = generateGenericGetter(valueShortClass, "s");
+
+		short s = Short.MAX_VALUE;
+		Object valueShort = makeValueShort.invoke(s);
+
+		assertEquals(getShort.invoke(valueShort), s);
+	}
+
+	/*
+	 * Create a value type with a char primitive member
+	 *
+	 * value ValueChar {
+	 * 	char c;
+	 * }
+	 */
+	@Test(priority=1)
+	static public void testCreateValueChar() throws Throwable {
+		String[] fields = {"c:C"};
+		valueCharClass = ValueTypeGenerator.generateValueClass("ValueChar", fields);
+
+		makeValueChar = lookup.findStatic(valueCharClass, "makeObjectGeneric",
+				MethodType.methodType(Object.class, Object.class));
+
+		getChar = generateGenericGetter(valueCharClass, "c");
+
+		char c = Character.MAX_VALUE;
+		Object valueChar = makeValueChar.invoke(c);
+
+		assertEquals(getChar.invoke(valueChar), c);
+	}
+
+	/*
+	 * Create a value type with a boolean primitive member
+	 *
+	 * value ValueBoolean {
+	 * 	boolean z;
+	 * }
+	 */
+	@Test(priority=1)
+	static public void testCreateValueBoolean() throws Throwable {
+		String[] fields = {"z:Z"};
+		valueBooleanClass = ValueTypeGenerator.generateValueClass("ValueBoolean", fields);
+
+		makeValueBoolean = lookup.findStatic(valueBooleanClass, "makeObjectGeneric",
+				MethodType.methodType(Object.class, Object.class));
+
+		getBoolean = generateGenericGetter(valueBooleanClass, "z");
+
+		boolean z = true;
+		Object valueBoolean = makeValueBoolean.invoke(z);
+
+		assertEquals(getBoolean.invoke(valueBoolean), z);
+	}
 	
 	/*	
-	 * Create a valueType with four valueType members including 2 volatile.
+	 * Create a class with four valueType members including 2 volatile.
 	 *
-	 * value valueWithVolatile {
+	 * class refWithVolatile {
 	 *  flattened ValueInt i;
 	 *  flattened ValueInt i2;
 	 *  flattened Point2D point;   <--- 8 bytes, will be flattened.
 	 *  volatile Point2D vpoint;   <--- volatile 8 bytes, will be flattened.
-	 *  flattened Line2D 1ine;     <--- 16 bytes, will be flattened.
+	 *  flattened Line2D line;     <--- 16 bytes, will be flattened.
 	 *  volatile Line2D vline;     <--- volatile 16 bytes, will not be flattened.
 	 * }
 	 */
 	@Test(priority=3)
-	static public Object createValueTypeWithVolatileFields() throws Throwable {
+	static public Object createIdentityClassWithVolatileValueTypeFields() throws Throwable {
 		String[] fields = {"i:LValueInt;:NR", "i2:LValueInt;:NR", "point:LPoint2D;:NR", "vpoint:LPoint2D;:NR:volatile",
 				"line:LFlattenedLine2D;:NR", "vline:LFlattenedLine2D;:NR:volatile"};
-		Class<?> ValueTypeWithVolatileFieldsClass = ValueTypeGenerator.generateValueClass("ValueTypeWithVolatileFields", fields);
-		MethodHandle valueWithVolatile = lookup.findStatic(ValueTypeWithVolatileFieldsClass, "makeObjectGeneric", MethodType.methodType(Object.class, Object.class, Object.class, Object.class,
+		Class<?> IdentityClassWithVolatileValueTypeFieldsClass = ValueTypeGenerator.generateRefClass("IdentityClassWithVolatileValueTypeFields", fields);
+		MethodHandle refWithVolatile = lookup.findStatic(IdentityClassWithVolatileValueTypeFieldsClass, "makeObjectGeneric", MethodType.methodType(Object.class, Object.class, Object.class, Object.class,
 				Object.class, Object.class, Object.class));
-		MethodHandle[][] getterList = generateGenericGetterList(ValueTypeWithVolatileFieldsClass, fields);
-		Object valueWithVolatileObj = createAssorted(valueWithVolatile, fields);
-		checkFieldAccessMHOfAssortedType(getterList, valueWithVolatileObj, fields, true);
-		return valueWithVolatileObj;
+		MethodHandle[][] getterList = generateGenericGetterList(IdentityClassWithVolatileValueTypeFieldsClass, fields);
+		Object refWithVolatileObj = createAssorted(refWithVolatile, fields);
+		checkFieldAccessMHOfAssortedType(getterList, refWithVolatileObj, fields, true);
+		return refWithVolatileObj;
 	}
 
 	/*
@@ -1241,6 +1477,10 @@ public class ValueTypeTests {
 	 *	flattened ValueLong l;
 	 *	flattened ValueDouble d;
 	 *	flattened ValueInt i;
+	 *	flattened ValueByte b;
+	 *	flattened ValueShort s;
+	 *	flattened ValueChar c;
+	 *	flattened ValueBoolean z;
 	 *	flattened Triangle2D tri;
 	 * }
 	 */
@@ -1250,7 +1490,8 @@ public class ValueTypeTests {
 
 		makeAssortedValueWithLongAlignment = lookup.findStatic(assortedValueWithLongAlignmentClass,
 				"makeObjectGeneric", MethodType.methodType(Object.class, Object.class,
-						Object.class, Object.class, Object.class, Object.class, Object.class, Object.class));
+						Object.class, Object.class, Object.class, Object.class, Object.class, Object.class,
+						Object.class, Object.class, Object.class, Object.class));
 		/*
 		 * Getters are created in array getterList[i][0] according to the order of fields i
 		 */
@@ -1266,13 +1507,17 @@ public class ValueTypeTests {
 	/*
 	 * Create an assorted refType with long alignment
 	 *
-	 * class AssortedReftWithLongAlignment {
+	 * class AssortedRefWithLongAlignment {
 	 *	flattened Point2D point;
 	 *	flattened Line2D line;
 	 *	flattened ValueObject o;
 	 *	flattened ValueLong l;
 	 *	flattened ValueDouble d;
 	 *	flattened ValueInt i;
+	 *	flattened ValueByte b;
+	 *	flattened ValueShort s;
+	 *	flattened ValueChar c;
+	 *	flattened ValueBoolean z;
 	 *	flattened Triangle2D tri;
 	 * }
 	 */
@@ -1281,9 +1526,9 @@ public class ValueTypeTests {
 		assortedRefWithLongAlignmentClass = ValueTypeGenerator.generateRefClass("AssortedRefWithLongAlignment", typeWithLongAlignmentFields);
 
 		makeAssortedRefWithLongAlignment = lookup.findStatic(assortedRefWithLongAlignmentClass,
-				"makeObjectGeneric", MethodType.methodType(Object.class, Object.class, Object.class,
-						Object.class, Object.class, Object.class, Object.class, Object.class));
-
+				"makeObjectGeneric", MethodType.methodType(Object.class, Object.class,
+						Object.class, Object.class, Object.class, Object.class, Object.class, Object.class,
+						Object.class, Object.class, Object.class, Object.class));
 		/*
 		 * Getters are created in array getterAndSetter[i][0] according to the order of fields i
 		 * Setters are created in array getterAndSetter[i][1] according to the order of fields i
@@ -1325,6 +1570,129 @@ public class ValueTypeTests {
 		Object objectBackfillInstance = makeObjectBackfillClass.invoke(defaultLong, defaultObject);
 		assertEquals(getObjectO.invoke(objectBackfillInstance), defaultObject);
 		assertEquals(getObjectL.invoke(objectBackfillInstance), defaultLong);
+	}
+
+	static public MethodHandle createObjectOfCompactLayoutScenarios() throws Throwable {
+		String[] fields = {"compactByte:LCompactByte;:NR", "compactShort:LCompactShort;:NR",
+		"compactByteShort:LCompactByteShort;:NR", "compactAssorted:LCompactAssorted;:NR"};
+
+		Class<?> clazz = ValueTypeGenerator.generateValueClass("CompactLayoutScenarios", fields);
+		MethodHandle make = lookup.findStatic(clazz, "makeObjectGeneric",
+			MethodType.methodType(Object.class, Object.class, Object.class, Object.class, Object.class));
+		return make;
+	}
+
+	@Test(priority=1)
+	static public void testCreateLayoutsWithPrimitivesAndSmallTypes() throws Throwable {
+		String[] compactByteFields = {"b0:B", "b1:B", "b2:B", "b3:B"};
+		String[] compactShortFields = {"s0:S", "s1:S", "s2:S", "s3:S"};
+		String[] compactByteShortFields = {"b0:B", "s0:S", "b1:B", "s1:S"};
+		String[] compactAssortedFields = {"i0:I", "i1:I", "s:S", "b:B"};
+
+		compactByteClass = ValueTypeGenerator.generateValueClass("CompactByte", compactByteFields);
+		makeCompactByte = lookup.findStatic(compactByteClass, "makeObjectGeneric",
+			MethodType.methodType(Object.class, Object.class, Object.class, Object.class, Object.class));
+		getCompactBytes = new MethodHandle[4];
+		for (int i = 0; i < 4; i++) {
+			getCompactBytes[i] = generateGenericGetter(compactByteClass, "b" + i);
+		}
+
+		compactShortClass = ValueTypeGenerator.generateValueClass("CompactShort", compactShortFields);
+		makeCompactShort = lookup.findStatic(compactShortClass, "makeObjectGeneric",
+			MethodType.methodType(Object.class, Object.class, Object.class, Object.class, Object.class));
+		getCompactShorts = new MethodHandle[4];
+		for (int i = 0; i < 4; i++) {
+			getCompactShorts[i] = generateGenericGetter(compactShortClass, "s" + i);
+		}
+
+		compactByteShortClass = ValueTypeGenerator.generateValueClass("CompactByteShort", compactByteShortFields);
+		makeCompactByteShort = lookup.findStatic(compactByteShortClass, "makeObjectGeneric",
+			MethodType.methodType(Object.class, Object.class, Object.class, Object.class, Object.class));
+		getCompactByteShortFields = new MethodHandle[4];
+		getCompactByteShortFields[0] = generateGenericGetter(compactByteShortClass, "b0");
+		getCompactByteShortFields[1] = generateGenericGetter(compactByteShortClass, "s0");
+		getCompactByteShortFields[2] = generateGenericGetter(compactByteShortClass, "b1");
+		getCompactByteShortFields[3] = generateGenericGetter(compactByteShortClass, "s1");
+
+		compactAssortedClass = ValueTypeGenerator.generateValueClass("CompactAssorted", compactAssortedFields);
+		makeCompactAssorted = lookup.findStatic(compactAssortedClass, "makeObjectGeneric",
+			MethodType.methodType(Object.class, Object.class, Object.class, Object.class, Object.class));
+		getCompactAssortedFields = new MethodHandle[4];
+		getCompactAssortedFields[0] = generateGenericGetter(compactAssortedClass, "i0");
+		getCompactAssortedFields[1] = generateGenericGetter(compactAssortedClass, "i1");
+		getCompactAssortedFields[2] = generateGenericGetter(compactAssortedClass, "s");
+		getCompactAssortedFields[3] = generateGenericGetter(compactAssortedClass, "b");
+
+		/* 8-bit and 16-bit fields are not eligible for backfill. */
+		String[] compactSingleBackfill = {"l:J", "o:Ljava/lang/Object;", "i:I", "b:B", "s:S"};
+		compactSingleBackfillClass = ValueTypeGenerator.generateValueClass("CompactSingleBackfill", compactSingleBackfill);
+		makeCompactSingleBackfill = lookup.findStatic(compactSingleBackfillClass, "makeObjectGeneric",
+			MethodType.methodType(Object.class, Object.class, Object.class, Object.class, Object.class, Object.class));
+		getCompactSingleI = generateGenericGetter(compactSingleBackfillClass, "i");
+		getCompactSingleO = generateGenericGetter(compactSingleBackfillClass, "o");
+		getCompactSingleL = generateGenericGetter(compactSingleBackfillClass, "l");
+		getCompactSingleB = generateGenericGetter(compactSingleBackfillClass, "b");
+		getCompactSingleS = generateGenericGetter(compactSingleBackfillClass, "s");
+
+		String[] compactObjectBackfill = {"l:J", "o:Ljava/lang/Object;", "c:C", "z:Z"};
+		compactObjectBackfillClass = ValueTypeGenerator.generateValueClass("CompactObjectBackfill", compactObjectBackfill);
+		makeCompactObjectBackfill = lookup.findStatic(compactObjectBackfillClass, "makeObjectGeneric",
+			MethodType.methodType(Object.class, Object.class, Object.class, Object.class, Object.class));
+		getCompactObjectO = generateGenericGetter(compactObjectBackfillClass, "o");
+		getCompactObjectL = generateGenericGetter(compactObjectBackfillClass, "l");
+		getCompactObjectC = generateGenericGetter(compactObjectBackfillClass, "c");
+		getCompactObjectZ = generateGenericGetter(compactObjectBackfillClass, "z");
+	}
+
+	@Test(priority=3, invocationCount=2)
+	static public void testCompactLayoutScenarios() throws Throwable {
+		/* Test Scenario 1: Four byte fields */
+		byte b1 = (byte)0x11, b2 = (byte)0x22, b3 = (byte)0x33, b4 = (byte)0x44;
+		Object compactByteInstance = makeCompactByte.invoke(b1, b2, b3, b4);
+		assertEquals(getCompactBytes[0].invoke(compactByteInstance), b1);
+		assertEquals(getCompactBytes[1].invoke(compactByteInstance), b2);
+		assertEquals(getCompactBytes[2].invoke(compactByteInstance), b3);
+		assertEquals(getCompactBytes[3].invoke(compactByteInstance), b4);
+
+		/* Test Scenario 2: Four short fields */
+		short s1 = (short)0x1111, s2 = (short)0x2222, s3 = (short)0x3333, s4 = (short)0x4444;
+		Object compactShortInstance = makeCompactShort.invoke(s1, s2, s3, s4);
+		assertEquals(getCompactShorts[0].invoke(compactShortInstance), s1);
+		assertEquals(getCompactShorts[1].invoke(compactShortInstance), s2);
+		assertEquals(getCompactShorts[2].invoke(compactShortInstance), s3);
+		assertEquals(getCompactShorts[3].invoke(compactShortInstance), s4);
+
+		/* Test Scenario 3: Mixed byte and short fields */
+		byte bs1 = (byte)0x55, bs2 = (byte)0x66;
+		short ss1 = (short)0x5555, ss2 = (short)0x6666;
+		Object compactByteShortInstance = makeCompactByteShort.invoke(bs1, ss1, bs2, ss2);
+		assertEquals(getCompactByteShortFields[0].invoke(compactByteShortInstance), bs1);
+		assertEquals(getCompactByteShortFields[1].invoke(compactByteShortInstance), ss1);
+		assertEquals(getCompactByteShortFields[2].invoke(compactByteShortInstance), bs2);
+		assertEquals(getCompactByteShortFields[3].invoke(compactByteShortInstance), ss2);
+
+		/* Test Scenario 4: Assorted fields (int, int, short, byte) */
+		int i1 = 0x11111111, i2 = 0x22222222;
+		short as = (short)0x7777;
+		byte ab = (byte)0x88;
+		Object compactAssortedInstance = makeCompactAssorted.invoke(i1, i2, as, ab);
+		assertEquals(getCompactAssortedFields[0].invoke(compactAssortedInstance), i1);
+		assertEquals(getCompactAssortedFields[1].invoke(compactAssortedInstance), i2);
+		assertEquals(getCompactAssortedFields[2].invoke(compactAssortedInstance), as);
+		assertEquals(getCompactAssortedFields[3].invoke(compactAssortedInstance), ab);
+
+		Object compactSingleBackfillInstance = makeCompactSingleBackfill.invoke(defaultLong, defaultObject, defaultInt, defaultByte, defaultShort);
+		assertEquals(getCompactSingleI.invoke(compactSingleBackfillInstance), defaultInt);
+		assertEquals(getCompactSingleO.invoke(compactSingleBackfillInstance), defaultObject);
+		assertEquals(getCompactSingleL.invoke(compactSingleBackfillInstance), defaultLong);
+		assertEquals(getCompactSingleB.invoke(compactSingleBackfillInstance), defaultByte);
+		assertEquals(getCompactSingleS.invoke(compactSingleBackfillInstance), defaultShort);
+
+		Object compactObjectBackfillInstance = makeCompactObjectBackfill.invoke(defaultLong, defaultObject, defaultChar, defaultBoolean);
+		assertEquals(getCompactObjectO.invoke(compactObjectBackfillInstance), defaultObject);
+		assertEquals(getCompactObjectL.invoke(compactObjectBackfillInstance), defaultLong);
+		assertEquals(getCompactObjectC.invoke(compactObjectBackfillInstance), defaultChar);
+		assertEquals(getCompactObjectZ.invoke(compactObjectBackfillInstance), defaultBoolean);
 	}
 	
 	@Test(priority=4)
@@ -1455,6 +1823,10 @@ public class ValueTypeTests {
 	 * 	flattened ValueObject o;
 	 * 	flattened ValueInt i;
 	 * 	flattened ValueFloat f;
+	 * 	flattened ValueByte b;
+	 * 	flattened ValueShort s;
+	 * 	flattened ValueChar c;
+	 * 	flattened ValueBoolean z;
 	 * 	flattened Triangle2D tri2;
 	 * }
 	 */
@@ -1465,7 +1837,8 @@ public class ValueTypeTests {
 
 		makeAssortedValueWithObjectAlignment = lookup.findStatic(assortedValueWithObjectAlignmentClass,
 			"makeObjectGeneric", MethodType.methodType(Object.class, Object.class,
-					Object.class, Object.class, Object.class, Object.class, Object.class, Object.class));
+					Object.class, Object.class, Object.class, Object.class, Object.class, Object.class,
+					Object.class, Object.class, Object.class, Object.class));
 		/*
 		 * Getters are created in array getterAndSetter[i][0] according to the order of fields i
 		 * Setters are created in array getterAndSetter[i][1] according to the order of fields i
@@ -1489,6 +1862,10 @@ public class ValueTypeTests {
 	 * 	flattened ValueObject o;
 	 * 	flattened ValueInt i;
 	 * 	flattened ValueFloat f;
+	 * 	flattened ValueByte b;
+	 * 	flattened ValueShort s;
+	 * 	flattened ValueChar c;
+	 * 	flattened ValueBoolean z;
 	 * 	flattened Triangle2D tri2;
 	 * }
 	 */
@@ -1498,7 +1875,8 @@ public class ValueTypeTests {
 
 		makeAssortedRefWithObjectAlignment = lookup.findStatic(assortedRefWithObjectAlignmentClass,
 				"makeObjectGeneric", MethodType.methodType(Object.class, Object.class, Object.class,
-						Object.class, Object.class, Object.class, Object.class, Object.class));
+						Object.class, Object.class, Object.class, Object.class, Object.class,
+						Object.class, Object.class, Object.class, Object.class));
 		/*
 		 * Getters are created in array getterAndSetter[i][0] according to the order of fields i
 		 * Setters are created in array getterAndSetter[i][1] according to the order of fields i
@@ -1521,6 +1899,10 @@ public class ValueTypeTests {
 	 * 	flattened Line2D line;
 	 * 	flattened ValueInt i;
 	 * 	flattened ValueFloat f;
+	 * 	flattened ValueByte b;
+	 * 	flattened ValueShort s;
+	 * 	flattened ValueChar c;
+	 * 	flattened ValueBoolean z;
 	 * 	flattened Triangle2D tri2;
 	 * }
 	 */
@@ -1530,7 +1912,8 @@ public class ValueTypeTests {
 
 		makeAssortedValueWithSingleAlignment = lookup.findStatic(assortedValueWithSingleAlignmentClass,
 			"makeObjectGeneric", MethodType.methodType(Object.class, Object.class,
-					Object.class, Object.class, Object.class, Object.class, Object.class));
+					Object.class, Object.class, Object.class, Object.class, Object.class,
+					Object.class, Object.class, Object.class, Object.class));
 		/*
 		 * Getters are created in array getterAndSetter[i][0] according to the order of fields i
 		 * Setters are created in array getterAndSetter[i][1] according to the order of fields i
@@ -1553,6 +1936,10 @@ public class ValueTypeTests {
 	 * 	flattened Line2D line;
 	 * 	flattened ValueInt i;
 	 * 	flattened ValueFloat f;
+	 * 	flattened ValueByte b;
+	 * 	flattened ValueShort s;
+	 * 	flattened ValueChar c;
+	 * 	flattened ValueBoolean z;
 	 * 	flattened Triangle2D tri2;
 	 * }
 	 */
@@ -1562,7 +1949,8 @@ public class ValueTypeTests {
 
 		makeAssortedRefWithSingleAlignment = lookup.findStatic(assortedRefWithSingleAlignmentClass,
 				"makeObjectGeneric", MethodType.methodType(Object.class, Object.class, Object.class,
-						Object.class, Object.class, Object.class, Object.class));
+						Object.class, Object.class, Object.class, Object.class, Object.class,
+						Object.class, Object.class, Object.class));
 		/*
 		 * Getters are created in array getterAndSetter[i][0] according to the order of fields i
 		 * Setters are created in array getterAndSetter[i][1] according to the order of fields i
@@ -2453,13 +2841,11 @@ public class ValueTypeTests {
 		String[] fields = {"longField:J"};
 		Class<?> valueClass = ValueTypeGenerator.generateValueClass("testIdentityObjectOnValueType", fields);
 		assertTrue(valueClass.isValue());
-		assertFalse(valueClass.isIdentity());
 	}
 
 	@Test(priority=1)
 	static public void testIdentityObjectOnAbstractClass() throws Throwable {
 		assertFalse(AbstractClass.class.isValue());
-		assertTrue(AbstractClass.class.isIdentity());
 	}
 	public static abstract class AbstractClass {
 		/* Abstract class that has fields */
@@ -2496,7 +2882,7 @@ public class ValueTypeTests {
 		
 	}
 
-	private static abstract class InvisibleAbstractClass {
+	private static abstract value class InvisibleAbstractClass {
 		
 	}
 	
@@ -2566,7 +2952,6 @@ public class ValueTypeTests {
 	@Test(priority = 1)
 	static public void testIdentityObjectOnJLObject() throws Throwable {
 		assertFalse(Object.class.isValue());
-		assertTrue(Object.class.isIdentity());
 	}
 
 	@Test(priority = 1)
@@ -2574,13 +2959,11 @@ public class ValueTypeTests {
 		String[] fields = {"longField:J"};
 		Class<?> refClass = ValueTypeGenerator.generateRefClass("testIdentityObjectOnRef", fields);
 		assertFalse(refClass.isValue());
-		assertTrue(refClass.isIdentity());
 	}
 
 	@Test(priority=1)
 	static public void testIsValueClassOnInterface() throws Throwable {
 		assertFalse(TestInterface.class.isValue());
-		assertFalse(TestInterface.class.isIdentity());
 	}
 
 	private interface TestInterface {
@@ -2597,7 +2980,6 @@ public class ValueTypeTests {
 		String[] fields = {"longField:J"};
 		Class<?> valueClass = ValueTypeGenerator.generateValueClass("testIsPrimitiveOnValueArrayClass", fields);
 		assertFalse(valueClass.arrayType().isValue());
-		assertTrue(valueClass.arrayType().isIdentity());
 	}
 
 	@Test(priority=1)
@@ -2605,7 +2987,6 @@ public class ValueTypeTests {
 		String[] fields = {"longField:J"};
 		Class<?> refClass = ValueTypeGenerator.generateRefClass("testIsPrimitiveOnRefArrayClass", fields);
 		assertFalse(refClass.arrayType().isValue());
-		assertTrue(refClass.arrayType().isIdentity());
 	}
 
 	@Test(priority=1)
@@ -2624,8 +3005,7 @@ public class ValueTypeTests {
 		assertEquals(valueClass.descriptorString(), "LtestMethodTypeDescriptorValue;");
 	}
 
-	/* https://github.com/eclipse-openj9/openj9/issues/15768 */
-	@Test(priority=1, enabled = false)
+	@Test(priority=1)
 	static public void testValueClassHashCode() throws Throwable {
 		Object p1 = new ValueClassPoint2D(new ValueClassInt(1), new ValueClassInt(2));
 		Object p2 = new ValueClassPoint2D(new ValueClassInt(1), new ValueClassInt(2));
@@ -2659,8 +3039,7 @@ public class ValueTypeTests {
 		assertEquals(h5, h5_afterGC);
 	}
 
-	/* https://github.com/eclipse-openj9/openj9/issues/15768 */
-	@Test(priority=1, enabled = false)
+	@Test(priority=1)
 	static public void testValueTypeHashCodeWithNullRestrictedFields() throws Throwable {
 		Object p1 = new ValueTypePoint2D(new ValueTypeInt(1), new ValueTypeInt(2));
 		Object p2 = new ValueTypePoint2D(new ValueTypeInt(1), new ValueTypeInt(2));
@@ -2683,8 +3062,7 @@ public class ValueTypeTests {
 		assertEquals(h3, h3_afterGC);
 	}
 
-	/* https://github.com/eclipse-openj9/openj9/issues/15768 */
-	@Test(priority=1, enabled = false)
+	@Test(priority=1)
 	static public void testValueTypeHashCodeWithIdentityField() throws Throwable {
 		Object p1 = new ValueClassWithIdentityField(1);
 		Object p2 = new ValueClassWithIdentityField(1);
@@ -2707,8 +3085,7 @@ public class ValueTypeTests {
 		assertEquals(h3, h3_afterGC);
 	}
 
-	/* https://github.com/eclipse-openj9/openj9/issues/15768 */
-	@Test(priority=1, enabled = false)
+	@Test(priority=1)
 	static public void testValueTypeHashCodeWithNullReference() throws Throwable {
 		Object p1 = new ValueClassPoint2D(new ValueClassInt(1), null);
 		Object p2 = new ValueClassPoint2D(new ValueClassInt(1), null);
@@ -2726,8 +3103,7 @@ public class ValueTypeTests {
 		assertEquals(h2, h2_afterGC);
 	}
 
-	/* https://github.com/eclipse-openj9/openj9/issues/15768 */
-	@Test(priority=1, enabled = false)
+	@Test(priority=1)
 	static public void testValueTypeHashCodeWithSameIdentityField() throws Throwable {
 		Object p1 = new ValueClassSubArray(0, 5);
 		Object p2 = new ValueClassSubArray(1, 4);
@@ -2744,6 +3120,109 @@ public class ValueTypeTests {
 		assertEquals(h1, h1_afterGC);
 		assertEquals(h2, h2_afterGC);
 	}
+
+	@Test(priority=1)
+	static public void testHashCodeOfEmptyValueClasses() throws Throwable {
+		Object p1 = new V1();
+		Object p2 = new V2();
+
+		int h1 = p1.hashCode();
+		int h2 = p2.hashCode();
+
+		System.gc();
+
+		int h1_afterGC = p1.hashCode();
+		int h2_afterGC = p2.hashCode();
+
+		assertEquals(h1, h1_afterGC);
+		assertEquals(h2, h2_afterGC);
+	}
+
+	/* Hash code of similar value objects with the same fields values is not equal. */
+	@Test(priority=1)
+	static public void testHashCodeOfSimilarValueClasses() throws Throwable {
+		Object p1 = new Point(0, 0);
+		Object p2 = new Velocity(0, 0);
+
+		int h1 = p1.hashCode();
+		int h2 = p2.hashCode();
+
+		System.gc();
+
+		int h1_afterGC = p1.hashCode();
+		int h2_afterGC = p2.hashCode();
+
+		assertEquals(h1, h1_afterGC);
+		assertEquals(h2, h2_afterGC);
+	}
+
+	/* Hash code of value object with nested fields. */
+	@Test(priority=1)
+	static public void testValueTypeHashCodeWithNestedFields() throws Throwable {
+		ValueTypePoint2D p2d = new ValueTypePoint2D(new ValueTypeInt(1), new ValueTypeInt(2));
+		ValueTypePoint3D pt1 = new ValueTypePoint3D(p2d, new ValueTypeInt(3));
+		ValueTypePoint3D pt2 = new ValueTypePoint3D(p2d, new ValueTypeInt(4));
+		Object l1 = new ValueTypeLine3D(pt1, pt2);
+		Object l2 = new ValueTypeLine3D(pt1, pt2);
+		Object l3 = new ValueTypeLine3D(new ValueTypePoint3D(new ValueTypePoint2D(new ValueTypeInt(9), new ValueTypeInt(9)), new ValueTypeInt(9)),
+				pt2);
+		int h1 = l1.hashCode();
+		int h2 = l2.hashCode();
+		int h3 = l3.hashCode();
+
+		System.gc();
+
+		int h1_afterGC = l1.hashCode();
+		int h2_afterGC = l2.hashCode();
+		int h3_afterGC = l3.hashCode();
+
+		assertEquals(h1, h2);
+		assertNotEquals(h1, h3);
+		assertEquals(h1, h1_afterGC);
+		assertEquals(h2, h2_afterGC);
+		assertEquals(h3, h3_afterGC);
+	}
+	/* Test hash code and substitutability of value objects with inherited fields from the superclass. */
+	@Test(priority=1)
+	static public void testValueTypeHashCodeWithInheritedFields() throws Throwable {
+		Object p1 = new Derived(1, 2);
+		Object p2 = new Derived(1, 2);
+		/* p3 differs from p1 and p2 only in the inherited field (baseInt). */
+		Object p3 = new Derived(3, 2);
+
+		int h1 = p1.hashCode();
+		int h2 = p2.hashCode();
+		int h3 = p3.hashCode();
+
+		assertEquals(h1, h2);
+		assertNotEquals(h1, h3);
+
+		assertEquals(p1, p2);
+		assertNotEquals(p1, p3);
+	}
+
+
+
+	/* Test hash of large flattened array allocated in the sparse heap with Balanced GC. */
+	@Test(priority=1)
+	static public void testHashCodeOfFlattenedArray() throws Throwable {
+		ValueTypePoint2D defaultVal = new ValueTypePoint2D(new ValueTypeInt(1), new ValueTypeInt(2));
+		Object arr1 = ValueClass.newNullRestrictedAtomicArray(ValueTypePoint2D.class, 200000, defaultVal);
+		Object arr2 = ValueClass.newNullRestrictedAtomicArray(ValueTypePoint2D.class, 200000, defaultVal);
+
+		int h1 = arr1.hashCode();
+		int h2 = arr2.hashCode();
+
+		System.gc();
+
+		int h1_afterGC = arr1.hashCode();
+		int h2_afterGC = arr2.hashCode();
+
+		assertNotEquals(h1, h2);
+		assertEquals(h1, h1_afterGC);
+		assertEquals(h2, h2_afterGC);
+	}
+
 
 	@Test(priority = 1, expectedExceptions = ClassFormatError.class,
 		expectedExceptionsMessageRegExp = ".*A non-interface class must have at least one of ACC_FINAL, ACC_IDENTITY, or ACC_ABSTRACT flags set.*")
@@ -2906,6 +3385,18 @@ public class ValueTypeTests {
 			case "LValueLong;":
 				args[i] = makeValueLong.invoke(useInitFields ? (long)initFields[i] : defaultLong);
 				break;
+			case "LValueByte;":
+				args[i] = makeValueByte.invoke(useInitFields ? (byte)initFields[i] : defaultByte);
+				break;
+			case "LValueShort;":
+				args[i] = makeValueShort.invoke(useInitFields ? (short)initFields[i] : defaultShort);
+				break;
+			case "LValueChar;":
+				args[i] = makeValueChar.invoke(useInitFields ? (char)initFields[i] : defaultChar);
+				break;
+			case "LValueBoolean;":
+				args[i] = makeValueBoolean.invoke(useInitFields ? (boolean)initFields[i] : defaultBoolean);
+				break;
 			case "LLargeObject;":
 				args[i] = createLargeObject(useInitFields ? (Object)initFields[i] : defaultObject);
 				break;
@@ -3034,6 +3525,38 @@ public class ValueTypeTests {
 					assertEquals(getLong.invoke(fieldAccessMHs[i][0].invoke(instance)), defaultLongNew);
 				}
 				break;
+			case "LValueByte;":
+				assertEquals(getByte.invoke(fieldAccessMHs[i][0].invoke(instance)), defaultByte);
+				Object bNew = makeValueByte.invoke(defaultByteNew);
+				if (!isValue) {
+					fieldAccessMHs[i][1].invoke(instance, bNew);
+					assertEquals(getByte.invoke(fieldAccessMHs[i][0].invoke(instance)), defaultByteNew);
+				}
+				break;
+			case "LValueShort;":
+				assertEquals(getShort.invoke(fieldAccessMHs[i][0].invoke(instance)), defaultShort);
+				Object sNew = makeValueShort.invoke(defaultShortNew);
+				if (!isValue) {
+					fieldAccessMHs[i][1].invoke(instance, sNew);
+					assertEquals(getShort.invoke(fieldAccessMHs[i][0].invoke(instance)), defaultShortNew);
+				}
+				break;
+			case "LValueChar;":
+				assertEquals(getChar.invoke(fieldAccessMHs[i][0].invoke(instance)), defaultChar);
+				Object cNew = makeValueChar.invoke(defaultCharNew);
+				if (!isValue) {
+					fieldAccessMHs[i][1].invoke(instance, cNew);
+					assertEquals(getChar.invoke(fieldAccessMHs[i][0].invoke(instance)), defaultCharNew);
+				}
+				break;
+			case "LValueBoolean;":
+				assertEquals(getBoolean.invoke(fieldAccessMHs[i][0].invoke(instance)), defaultBoolean);
+				Object zNew = makeValueBoolean.invoke(defaultBooleanNew);
+				if (!isValue) {
+					fieldAccessMHs[i][1].invoke(instance, zNew);
+					assertEquals(getBoolean.invoke(fieldAccessMHs[i][0].invoke(instance)), defaultBooleanNew);
+				}
+				break;
 			case "LLargeObject;":
 				checkEqualLargeObject(fieldAccessMHs[i][0].invoke(instance), defaultObject);
 				Object largeNew = createLargeObject(defaultObjectNew);
@@ -3139,5 +3662,35 @@ public class ValueTypeTests {
 	
 	static void checkObject(Object ...objects) {
 		com.ibm.jvm.Dump.SystemDump();
+	}
+
+	@Test(priority=1)
+	static public void testHasBinaryPayload() throws Throwable {
+		/* Primitive type. */
+		assertTrue(ValueClass.hasBinaryPayload(int.class));
+
+		/* Value types with primitive fields. */
+		assertTrue(ValueClass.hasBinaryPayload(ValueTypeInt.class));
+
+		/* Value type with nullable value-class fields. */
+		assertFalse(ValueClass.hasBinaryPayload(ValueClassPoint2D.class));
+
+		/* Value type with an identity-class field. */
+		assertFalse(ValueClass.hasBinaryPayload(ValueClassWithIdentityField.class));
+
+		/* Value type with an object reference field. */
+		assertFalse(ValueClass.hasBinaryPayload(ValueTypeFastSubVT.class));
+
+		/* Identity types and arrays. */
+		assertFalse(ValueClass.hasBinaryPayload(Object.class));
+		assertFalse(ValueClass.hasBinaryPayload(String.class));
+		assertFalse(ValueClass.hasBinaryPayload(int[].class));
+
+		/* Value type with @NullRestricted fields. */
+		if (isFlatteningEnabled) {
+			assertTrue(ValueClass.hasBinaryPayload(ValueTypePoint2D.class));
+		} else {
+			assertFalse(ValueClass.hasBinaryPayload(ValueTypePoint2D.class));
+		}
 	}
 }

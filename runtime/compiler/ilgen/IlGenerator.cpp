@@ -23,7 +23,7 @@
 #include "codegen/CodeGenerator.hpp"
 #include "compile/InlineBlock.hpp"
 #include "compile/Method.hpp"
-#include "compile/ResolvedMethod.hpp"
+#include "compile/TRResolvedMethod.hpp"
 #include "control/Recompilation.hpp"
 #include "control/RecompilationInfo.hpp"
 #include "env/PersistentCHTable.hpp"
@@ -329,8 +329,8 @@ bool TR_J9ByteCodeIlGenerator::internalGenIL()
                 TR_OpaqueClassBlock *callerClass = caller ? caller->classOfMethod() : 0;
                 TR_OpaqueClassBlock *callerClass1 = caller1 ? caller1->classOfMethod() : 0;
 
-                bool doIt = !(fej9()->stackWalkerMaySkipFrames(caller->getPersistentIdentifier(), callerClass)
-                    || fej9()->stackWalkerMaySkipFrames(caller1->getPersistentIdentifier(), callerClass1));
+                bool doIt = (fej9()->stackWalkerMaySkipFrames(caller->getPersistentIdentifier(), callerClass) == TR_no)
+                    && (fej9()->stackWalkerMaySkipFrames(caller1->getPersistentIdentifier(), callerClass1) == TR_no);
 
                 if (doIt && !comp()->compileRelocatableCode()) {
                     if (recognizedMethod == TR::java_lang_ClassLoader_callerClassLoader) {
@@ -368,7 +368,7 @@ bool TR_J9ByteCodeIlGenerator::genILFromByteCodes()
     if (isThisChanged())
         _thisChanged = true;
 
-    initialize();
+    this->TR_J9ByteCodeIteratorWithState::initialize();
 
     // don't go peeking into massive methods
     if (comp()->isPeekingMethod() && _maxByteCodeIndex >= USHRT_MAX / 8)
@@ -1356,7 +1356,7 @@ bool TR_J9ByteCodeIlGenerator::genJNIIL()
 void TR_J9ByteCodeIlGenerator::genHWOptimizedStrProcessingAvailable()
 {
     static int32_t constToLoad = -1;
-    initialize();
+    this->TR_J9ByteCodeIteratorWithState::initialize();
     int32_t firstIndex = _bcIndex;
     setIsGenerated(_bcIndex);
     if (constToLoad == -1) {
@@ -1389,7 +1389,7 @@ void TR_J9ByteCodeIlGenerator::genJITIntrinsicsEnabled()
     static int32_t constToLoad
         = (comp()->target().isZOS() || isZLinux) && !comp()->getOption(TR_DisablePackedDecimalIntrinsics) ? 1 : 0;
 
-    initialize();
+    this->TR_J9ByteCodeIteratorWithState::initialize();
     int32_t firstIndex = _bcIndex;
     setIsGenerated(_bcIndex);
 
@@ -1412,7 +1412,7 @@ void TR_J9ByteCodeIlGenerator::genJITIntrinsicsEnabled()
 void TR_J9ByteCodeIlGenerator::genIsORBDeepCopyAvailable()
 {
     static int32_t constToLoad = 1;
-    initialize();
+    this->TR_J9ByteCodeIteratorWithState::initialize();
     int32_t firstIndex = _bcIndex;
     setIsGenerated(_bcIndex);
 

@@ -171,6 +171,7 @@ enum MessageType : uint16_t {
     VM_createMethodHandleArchetypeSpecimen,
     VM_instanceOfOrCheckCast,
     VM_getResolvedMethodsAndMirror,
+    VM_getResolvedMethodsForNameAndMirror,
     VM_getVMInfo,
     VM_dereferenceStaticAddress,
     VM_getClassFromCP,
@@ -192,6 +193,7 @@ enum MessageType : uint16_t {
     VM_getMemberNameMethodInfo,
     VM_getMemberNameFieldKnotIndexFromMethodHandleKnotIndex,
     VM_isMethodHandleExpectedType,
+    VM_getConvertedMethodHandle,
     VM_isStable,
     VM_delegatingMethodHandleTarget,
     VM_getVMTargetOffset,
@@ -202,9 +204,12 @@ enum MessageType : uint16_t {
     VM_getMethodHandleTableEntryIndex,
     VM_getLayoutVarHandle,
     VM_getMethodAccessorIndex,
+    VM_getFieldAccessorIndex,
     VM_mutableCallSiteEpoch,
     VM_numInterfacesImplemented,
     VM_getObjectClassInfoFromKnotIndex,
+    VM_getLayoutByteOrder,
+    VM_getLayoutByteAlignment,
 
     // For static TR::CompilationInfo methods
     CompInfo_isCompiled,

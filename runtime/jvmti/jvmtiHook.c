@@ -2421,7 +2421,11 @@ jvmtiHookGCEnd(J9HookInterface** hook, UDATA eventNum, void* eventData, void* us
 	taggedObject = hashTableStartDo(j9env->objectTagTable, &hashState);
 	while (taggedObject != NULL) {
 		if (taggedObject->ref == NULL) {
+#if defined(J9VM_OPT_VALHALLA_VALUE_TYPES)
+			taggedObject->ref = (j9object_t)((UDATA)deletedHead | J9JVMTI_OBJECT_TAG_DEAD_ENTRY_BIT);
+#else /* defined(J9VM_OPT_VALHALLA_VALUE_TYPES) */
 			taggedObject->ref = (j9object_t) deletedHead;
+#endif /* defined(J9VM_OPT_VALHALLA_VALUE_TYPES) */
 			deletedHead = (J9JVMTIObjectTag *) taggedObject;
 		}
 		taggedObject = hashTableNextDo(&hashState);
@@ -2458,7 +2462,11 @@ jvmtiHookGCEnd(J9HookInterface** hook, UDATA eventNum, void* eventData, void* us
 				}
 #endif /* J9VM_OPT_JAVA_OFFLOAD_SUPPORT */
 			}
+#if defined(J9VM_OPT_VALHALLA_VALUE_TYPES)
+			deletedHead = J9JVMTI_OBJECT_TAG_REF_NEXT(taggedObject->ref);
+#else /* defined(J9VM_OPT_VALHALLA_VALUE_TYPES) */
 			deletedHead = (J9JVMTIObjectTag *) taggedObject->ref;
+#endif /* defined(J9VM_OPT_VALHALLA_VALUE_TYPES) */
 			hashTableRemove(j9env->objectTagTable, taggedObject);
 		} while (deletedHead != NULL);
 	}
@@ -3255,16 +3263,46 @@ jvmtiHookSampledObjectAlloc(J9HookInterface** hook, UDATA eventNum, void* eventD
 		jthread threadRef = NULL;
 		UDATA hadVMAccess = 0;
 		UDATA javaOffloadOldState = 0;
+		J9Class *clazz = data->clazz;
+
+#if defined(J9VM_OPT_VALHALLA_VALUE_TYPES)
+		BOOLEAN previewEnabled =
+			J9_ARE_ANY_BITS_SET(currentThread->javaVM->extendedRuntimeFlags2,
+				J9_EXTENDED_RUNTIME2_ENABLE_PREVIEW);
+
+		if (previewEnabled
+			&& J9_IS_J9CLASS_VALUETYPE(clazz)
+			&& !j9env->capabilities.can_support_value_objects
+		) {
+			return;
+		}
+#endif  /* defined(J9VM_OPT_VALHALLA_VALUE_TYPES) */
 
 		if (prepareForEvent(j9env, currentThread, currentThread, JVMTI_EVENT_SAMPLED_OBJECT_ALLOC, &threadRef, &hadVMAccess, TRUE, 2, &javaOffloadOldState)) {
 			j9object_t *objectRef = (j9object_t*) currentThread->arg0EA;
 			j9object_t *classRef = (j9object_t*) (currentThread->arg0EA - 1);
 			J9InternalVMFunctions const * const vmFuncs = currentThread->javaVM->internalVMFunctions;
+			jobject jvmtiObject = NULL;
 
 			*objectRef = data->object;
-			*classRef = J9VM_J9CLASS_TO_HEAPCLASS(data->clazz);
+			*classRef = J9VM_J9CLASS_TO_HEAPCLASS(clazz);
 			vmFuncs->internalExitVMToJNI(currentThread);
-			callback((jvmtiEnv *) j9env, (JNIEnv *) currentThread, threadRef, (jobject) objectRef, (jclass) classRef, (jlong) data->objectSize);
+#if defined(J9VM_OPT_VALHALLA_VALUE_TYPES)
+			if (previewEnabled && J9_IS_J9CLASS_VALUETYPE(clazz)) {
+				Assert_JVMTI_true(j9env->capabilities.can_support_value_objects);
+				/*
+				 * Value type allocations without the can_support_value_objects
+				 * capability are filtered out earlier, so reaching this point
+				 * implies the capability is enabled.
+				 */
+				jvmtiObject = NULL;
+			} else {
+				jvmtiObject = (jobject)objectRef;
+			}
+#else /* defined(J9VM_OPT_VALHALLA_VALUE_TYPES) */
+			jvmtiObject = (jobject)objectRef;
+#endif /* defined(J9VM_OPT_VALHALLA_VALUE_TYPES) */
+			callback((jvmtiEnv *) j9env, (JNIEnv *) currentThread, threadRef, jvmtiObject, (jclass) classRef, (jlong) data->objectSize);
 			vmFuncs->internalEnterVMFromJNI(currentThread);
 			data->object = *objectRef;
 			finishedEvent(currentThread, JVMTI_EVENT_SAMPLED_OBJECT_ALLOC, hadVMAccess, javaOffloadOldState);
@@ -3321,18 +3359,44 @@ jvmtiHookObjectAllocate(J9HookInterface** hook, UDATA eventNum, void* eventData,
 			jthread threadRef;
 			UDATA hadVMAccess;
 			UDATA javaOffloadOldState = 0;
+			J9Class *clazz = J9OBJECT_CLAZZ(currentThread, data->object);
+#if defined(J9VM_OPT_VALHALLA_VALUE_TYPES)
+			BOOLEAN previewEnabled =
+				J9_ARE_ANY_BITS_SET(currentThread->javaVM->extendedRuntimeFlags2,
+					J9_EXTENDED_RUNTIME2_ENABLE_PREVIEW);
+
+			if (previewEnabled
+				&& J9_IS_J9CLASS_VALUETYPE(clazz)
+				&& !j9env->capabilities.can_support_value_objects
+			) {
+				return;
+			}
+#endif  /* defined(J9VM_OPT_VALHALLA_VALUE_TYPES) */
 
 			if (prepareForEvent(j9env, currentThread, currentThread, JVMTI_EVENT_VM_OBJECT_ALLOC, &threadRef, &hadVMAccess, TRUE, 2, &javaOffloadOldState)) {
 				j9object_t * objectRef = (j9object_t*) currentThread->arg0EA;
 				j9object_t * classRef = (j9object_t*) (objectRef - 1);
-				J9Class* clazz;
 				J9JavaVM * vm = currentThread->javaVM;
-
+				jobject jvmtiObject = NULL;
 				*objectRef = data->object;
-				clazz = J9OBJECT_CLAZZ(currentThread, data->object);
 				*classRef = J9VM_J9CLASS_TO_HEAPCLASS(clazz);
 				vm->internalVMFunctions->internalExitVMToJNI(currentThread);
-				callback((jvmtiEnv *) j9env, (JNIEnv *) currentThread, threadRef, (jobject) objectRef, (jclass) classRef, (jlong) data->size);
+#if defined(J9VM_OPT_VALHALLA_VALUE_TYPES)
+				if (previewEnabled && J9_IS_J9CLASS_VALUETYPE(clazz)) {
+					Assert_JVMTI_true(j9env->capabilities.can_support_value_objects);
+					/*
+					 * Value type allocations without the can_support_value_objects
+					 * capability are filtered out earlier, so reaching this point
+					 * implies the capability is enabled.
+					 */
+					jvmtiObject = NULL;
+				} else {
+					jvmtiObject = (jobject)objectRef;
+				}
+#else /* defined(J9VM_OPT_VALHALLA_VALUE_TYPES) */
+				jvmtiObject = (jobject)objectRef;
+#endif /* defined(J9VM_OPT_VALHALLA_VALUE_TYPES) */
+				callback((jvmtiEnv *) j9env, (JNIEnv *) currentThread, threadRef, jvmtiObject, (jclass) classRef, (jlong) data->size);
 				currentThread->javaVM->internalVMFunctions->internalEnterVMFromJNI(currentThread);
 				data->object = J9_JNI_UNWRAP_REDIRECTED_REFERENCE(objectRef);
 				finishedEvent(currentThread, JVMTI_EVENT_VM_OBJECT_ALLOC, hadVMAccess, javaOffloadOldState);

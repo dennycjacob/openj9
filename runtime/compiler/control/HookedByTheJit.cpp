@@ -48,7 +48,7 @@
 #include "codegen/CodeGenerator.hpp"
 #include "compile/CompilationTypes.hpp"
 #include "compile/Method.hpp"
-#include "compile/ResolvedMethod.hpp"
+#include "compile/TRResolvedMethod.hpp"
 #include "control/OptimizationPlan.hpp"
 #include "control/OptionsUtil.hpp"
 #include "control/Recompilation.hpp"
@@ -90,6 +90,7 @@
 #include "ilgen/J9ByteCodeIterator.hpp"
 #include "runtime/IProfiler.hpp"
 #include "runtime/HWProfiler.hpp"
+#include "env/RuntimeAssumptionTable.hpp"
 #include "env/SystemSegmentProvider.hpp"
 #if defined(J9VM_OPT_JITSERVER)
 #include "control/JITServerHelpers.hpp"
@@ -102,6 +103,7 @@
 #if defined(J9VM_OPT_CRIU_SUPPORT)
 #include "runtime/CRRuntime.hpp"
 #endif /* if defined(J9VM_OPT_CRIU_SUPPORT) */
+#include "omrport.h"
 
 extern "C" {
 struct J9JavaVM;
@@ -775,8 +777,8 @@ static void turnOnInterpreterProfiling(J9JavaVM *javaVM, TR::CompilationInfo *co
             return;
         } else {
             if (TR::Options::getCmdLineOptions()->getOption(TR_VerboseInterpreterProfiling)) {
-                TR_VerboseLog::writeLineLocked(TR_Vlog_IPROFILER, "t=%6u IProfiler reactivated...",
-                    (uint32_t)compInfo->getPersistentInfo()->getElapsedTime());
+                TR_VerboseLog::writeLineLocked(TR_Vlog_IPROFILER, "t=%6llu IProfiler reactivated...",
+                    (unsigned long long)compInfo->getPersistentInfo()->getElapsedTime());
             }
         }
     }
@@ -1036,8 +1038,7 @@ void DLTLogic(J9VMThread *vmThread, TR::CompilationInfo *compInfo)
                 if (enableDLTidx != -1) {
                     J9ROMMethod *romMethod = J9_ROM_METHOD_FROM_RAM_METHOD(walkState.method);
                     bcIndex = enableDLTidx;
-                    if (enableDLTidx >= (J9_BYTECODE_END_FROM_ROM_METHOD(romMethod))
-                            - (J9_BYTECODE_START_FROM_ROM_METHOD(romMethod)))
+                    if (enableDLTidx >= J9_BYTECODE_SIZE_FROM_ROM_METHOD(romMethod))
                         return;
                     dltBlock->bcIndex[idx] = enableDLTidx;
                 }
@@ -1907,8 +1908,9 @@ static void jitHookClassesUnload(J9HookInterface **hookInterface, UDATA eventNum
     if (TR::Options::getCmdLineOptions()->getVerboseOption(TR_VerboseClassUnloading)) {
         static int32_t numLoadedClassesOld = 0;
         TR_VerboseLog::writeLineLocked(TR_Vlog_GC,
-            "t=%lu classLoaderID=%d. Unloaded classes=%u (Total=%d). Loaded classes since last unload op=%d (Total=%d)",
-            (unsigned long)compInfo->getPersistentInfo()->getElapsedTime(),
+            "t=%llu classLoaderID=%d. Unloaded classes=%u (Total=%d). Loaded classes since last unload op=%d "
+            "(Total=%d)",
+            (unsigned long long)compInfo->getPersistentInfo()->getElapsedTime(),
             (int)persistentInfo->getGlobalClassUnloadID(), (unsigned int)classUnloadCount,
             (int)persistentInfo->getNumUnloadedClasses(),
             (int)(persistentInfo->getNumLoadedClasses() - numLoadedClassesOld),
@@ -3077,8 +3079,7 @@ static void updateOverriddenFlag(J9VMThread *vm, J9Class *cl)
                 if (traceIt) {
                     printf("For submethod %p, j9methods don't match.  Setting overridden bit. endbc - startbc = "
                            "%" OMR_PRIdPTR "\n",
-                        subMethod,
-                        (J9_BYTECODE_END_FROM_ROM_METHOD(subROM) - J9_BYTECODE_START_FROM_ROM_METHOD(subROM)));
+                        subMethod, J9_BYTECODE_SIZE_FROM_ROM_METHOD(subROM));
                     fflush(stdout);
                 }
 
@@ -3458,8 +3459,7 @@ void lowerCompilationLimitsOnLowVirtualMemory(TR::CompilationInfo *compInfo, J9V
     if ((availableVirtualMemoryMB < (uint32_t)TR::Options::getLowVirtualMemoryMBThreshold() / 2)
         || (availableVirtualMemoryMB < (uint32_t)TR::Options::getLowVirtualMemoryMBThreshold()
             && compInfo->getPersistentInfo()->getNumLoadedClasses() >= TR::Options::_bigAppThreshold)) {
-        uint32_t crtTime
-            = (uint32_t)compInfo->getPersistentInfo()->getElapsedTime(); // 49 days resolution through casting
+        uint64_t crtTime = compInfo->getPersistentInfo()->getElapsedTime();
         static bool traceSent = false;
         // Generate a trace point
         if (TrcEnabled_Trc_JIT_LowUserVirtualMemory && !traceSent) {
@@ -3476,8 +3476,8 @@ void lowerCompilationLimitsOnLowVirtualMemory(TR::CompilationInfo *compInfo, J9V
             TR::Options::setScratchSpaceLimit(TR::Options::getScratchSpaceLimitKBWhenLowVirtualMemory() * 1024);
             if (TR::Options::getCmdLineOptions()->getVerboseOption(TR_VerbosePerformance)) {
                 TR_VerboseLog::writeLineLocked(TR_Vlog_PERF,
-                    "t=%6u WARNING: changed scratchSpaceLimit to %d KB because VMemAv=%u MB", crtTime,
-                    TR::Options::getScratchSpaceLimit() / 1024, availableVirtualMemoryMB);
+                    "t=%6llu WARNING: changed scratchSpaceLimit to %d KB because VMemAv=%u MB",
+                    (unsigned long long)crtTime, TR::Options::getScratchSpaceLimit() / 1024, availableVirtualMemoryMB);
             }
         }
 
@@ -3485,8 +3485,8 @@ void lowerCompilationLimitsOnLowVirtualMemory(TR::CompilationInfo *compInfo, J9V
         if (!compInfo->getRampDownMCT()) {
             compInfo->setRampDownMCT();
             if (TR::Options::getCmdLineOptions()->getVerboseOption(TR_VerboseCompilationThreads)) {
-                TR_VerboseLog::writeLineLocked(TR_Vlog_INFO, "t=%u setRampDownMCT because VMemAv=%u MB", crtTime,
-                    availableVirtualMemoryMB);
+                TR_VerboseLog::writeLineLocked(TR_Vlog_INFO, "t=%llu setRampDownMCT because VMemAv=%u MB",
+                    (unsigned long long)crtTime, availableVirtualMemoryMB);
             }
         }
 
@@ -3500,8 +3500,8 @@ void lowerCompilationLimitsOnLowVirtualMemory(TR::CompilationInfo *compInfo, J9V
             doDisableGCR = true;
         }
         if (doDisableGCR && TR::Options::getCmdLineOptions()->getVerboseOption(TR_VerbosePerformance)) {
-            TR_VerboseLog::writeLineLocked(TR_Vlog_PERF, "t=%6u WARNING: GCR disabled because VMemAv=%u MB", crtTime,
-                availableVirtualMemoryMB);
+            TR_VerboseLog::writeLineLocked(TR_Vlog_PERF, "t=%6llu WARNING: GCR disabled because VMemAv=%u MB",
+                (unsigned long long)crtTime, availableVirtualMemoryMB);
         }
 
         // Disable server mode
@@ -3515,8 +3515,8 @@ void lowerCompilationLimitsOnLowVirtualMemory(TR::CompilationInfo *compInfo, J9V
             doDisableServerMode = true;
         }
         if (doDisableServerMode && TR::Options::getCmdLineOptions()->getVerboseOption(TR_VerbosePerformance)) {
-            TR_VerboseLog::writeLineLocked(TR_Vlog_PERF, "t=%6u WARNING: server mode disabled because VMemAv=%u MB",
-                crtTime, availableVirtualMemoryMB);
+            TR_VerboseLog::writeLineLocked(TR_Vlog_PERF, "t=%6llu WARNING: server mode disabled because VMemAv=%u MB",
+                (unsigned long long)crtTime, availableVirtualMemoryMB);
         }
 
         // Turn off interpreter profiling
@@ -3527,8 +3527,8 @@ void lowerCompilationLimitsOnLowVirtualMemory(TR::CompilationInfo *compInfo, J9V
             compInfo->getPersistentInfo()->setDisableFurtherCompilation(true);
             if (TR::Options::getCmdLineOptions()->getVerboseOption(TR_VerbosePerformance)) {
                 TR_VerboseLog::writeLineLocked(TR_Vlog_PERF,
-                    "t=%6u WARNING: Disable non-essential compilations because VMemAv=%u MB", crtTime,
-                    availableVirtualMemoryMB);
+                    "t=%6llu WARNING: Disable non-essential compilations because VMemAv=%u MB",
+                    (unsigned long long)crtTime, availableVirtualMemoryMB);
             }
         }
     }
@@ -3669,8 +3669,8 @@ void jitHookClassLoadHelper(J9VMThread *vmThread, J9JITConfig *jitConfig, J9Clas
             TR::Options::_sampleThreshold /= 3; // divide by 3 to become more conservative (3% instead of 1%)
             TR::Options::_resetCountThreshold /= 3;
             if (TR::Options::getCmdLineOptions()->getVerboseOption(TR_VerbosePerformance)) {
-                TR_VerboseLog::writeLineLocked(TR_Vlog_PERF, "t=%6u INFO: Changed sampleThreshold to %d",
-                    (uint32_t)compInfo->getPersistentInfo()->getElapsedTime(), TR::Options::_sampleThreshold);
+                TR_VerboseLog::writeLineLocked(TR_Vlog_PERF, "t=%6llu INFO: Changed sampleThreshold to %d",
+                    (unsigned long long)compInfo->getPersistentInfo()->getElapsedTime(), TR::Options::_sampleThreshold);
             }
         }
     }
@@ -3997,11 +3997,11 @@ static void jitHookBytecodeProfiling(J9HookInterface **hook, UDATA eventNum, voi
                 // TODO: try to induce compilations for methods on the Java stack
             } else {
                 if (TR::Options::getCmdLineOptions()->getOption(TR_VerboseInterpreterProfiling)) {
-                    uint32_t t = (uint32_t)(crtTime - compInfo->getPersistentInfo()->getStartTime());
+                    uint64_t t = crtTime - compInfo->getPersistentInfo()->getStartTime();
                     TR_VerboseLog::writeLineLocked(TR_Vlog_PERF,
-                        "t=%u\tSampling thread avoided an interruption in DEEP_IDLE due to IProfiler buffer being "
+                        "t=%llu\tSampling thread avoided an interruption in DEEP_IDLE due to IProfiler buffer being "
                         "received",
-                        t);
+                        (unsigned long long)t);
                 }
             }
         }
@@ -4031,8 +4031,9 @@ static void jitHookBytecodeProfiling(J9HookInterface **hook, UDATA eventNum, voi
     checkAndTurnOffProfilingHook(compInfo);
     if (iProfiler->getProfilerMemoryFootprint() >= TR::Options::_iProfilerMemoryConsumptionLimit) {
         if (TR::Options::getCmdLineOptions()->getOption(TR_VerboseInterpreterProfiling)) {
-            TR_VerboseLog::writeLineLocked(TR_Vlog_IPROFILER, "t=%6u IProfiler exceeded memory limit %d",
-                (uint32_t)compInfo->getPersistentInfo()->getElapsedTime(), iProfiler->getProfilerMemoryFootprint());
+            TR_VerboseLog::writeLineLocked(TR_Vlog_IPROFILER, "t=%6llu IProfiler exceeded memory limit %d",
+                (unsigned long long)compInfo->getPersistentInfo()->getElapsedTime(),
+                iProfiler->getProfilerMemoryFootprint());
         }
         turnOffInterpreterProfiling(jitConfig);
         // Generate a trace point
@@ -4046,8 +4047,8 @@ static void jitHookBytecodeProfiling(J9HookInterface **hook, UDATA eventNum, voi
         if (interpreterProfilingRecordsCount >= TR::Options::_iprofilerSamplesBeforeTurningOff) {
             (*hook)->J9HookUnregister(hook, J9HOOK_VM_PROFILING_BYTECODE_BUFFER_FULL, jitHookBytecodeProfiling, NULL);
             if (TR::Options::getCmdLineOptions()->getOption(TR_VerboseInterpreterProfiling)) {
-                TR_VerboseLog::writeLineLocked(TR_Vlog_IPROFILER, "t=%6u IProfiler stopped after %d records",
-                    (uint32_t)compInfo->getPersistentInfo()->getElapsedTime(), TEST_records + records);
+                TR_VerboseLog::writeLineLocked(TR_Vlog_IPROFILER, "t=%6llu IProfiler stopped after %d records",
+                    (unsigned long long)compInfo->getPersistentInfo()->getElapsedTime(), TEST_records + records);
             }
             interpreterProfilingState = IPROFILING_STATE_OFF;
         }
@@ -4415,8 +4416,8 @@ void disclaimSharedClassCache(TR_J9SharedCache *sharedCache, uint64_t crtElapsed
     size_t rssAfter = getRSS_Kb();
     if (TR::Options::getCmdLineOptions()->getVerboseOption(TR_VerbosePerformance))
         TR_VerboseLog::writeLineLocked(TR_Vlog_PERF,
-            "t=%u JIT disclaimed %d SCC segments  RSS before=%zu KB, RSS after=%zu KB, delta=%zd KB = %5.2f%%",
-            (uint32_t)crtElapsedTime, numDisclaimed, rssBefore, rssAfter, rssBefore - rssAfter,
+            "t=%llu JIT disclaimed %d SCC segments  RSS before=%zu KB, RSS after=%zu KB, delta=%zd KB = %5.2f%%",
+            (unsigned long long)crtElapsedTime, numDisclaimed, rssBefore, rssAfter, rssBefore - rssAfter,
             ((long)(rssAfter - rssBefore) * 100.0 / rssBefore));
 }
 #endif // defined(J9VM_OPT_SHARED_CLASSES) && defined(LINUX)
@@ -4428,8 +4429,8 @@ void disclaimDataCaches(uint64_t crtElapsedTime)
     size_t rssAfter = getRSS_Kb();
     if (TR::Options::getCmdLineOptions()->getVerboseOption(TR_VerbosePerformance))
         TR_VerboseLog::writeLineLocked(TR_Vlog_PERF,
-            "t=%u JIT disclaimed %d Data Cache segments  RSS before=%zu KB, RSS after=%zu KB, delta=%zd KB = %5.2f%%",
-            (uint32_t)crtElapsedTime, numDisclaimed, rssBefore, rssAfter, rssBefore - rssAfter,
+            "t=%llu JIT disclaimed %d Data Cache segments  RSS before=%zu KB, RSS after=%zu KB, delta=%zd KB = %5.2f%%",
+            (unsigned long long)crtElapsedTime, numDisclaimed, rssBefore, rssAfter, rssBefore - rssAfter,
             ((long)(rssAfter - rssBefore) * 100.0 / rssBefore));
 }
 
@@ -4443,10 +4444,27 @@ void disclaimIProfilerSegments(uint64_t crtElapsedTime)
         size_t rssAfter = getRSS_Kb();
         if (TR::Options::getCmdLineOptions()->getVerboseOption(TR_VerbosePerformance))
             TR_VerboseLog::writeLineLocked(TR_Vlog_PERF,
-                "t=%u JIT disclaimed %d IProfiler segments out of %d. RSS before=%zu KB, RSS after=%zu KB, delta=%zd "
+                "t=%llu JIT disclaimed %d IProfiler segments out of %d. RSS before=%zu KB, RSS after=%zu KB, delta=%zd "
                 "KB = %5.2f%%",
-                (uint32_t)crtElapsedTime, numSegDisclaimed, iprofilerAllocator->getNumSegments(), rssBefore, rssAfter,
-                rssBefore - rssAfter, ((long)(rssAfter - rssBefore) * 100.0 / rssBefore));
+                (unsigned long long)crtElapsedTime, numSegDisclaimed, iprofilerAllocator->getNumSegments(), rssBefore,
+                rssAfter, rssBefore - rssAfter, ((long)(rssAfter - rssBefore) * 100.0 / rssBefore));
+    }
+}
+
+void disclaimRuntimeAssumptionSegments(uint64_t crtElapsedTime)
+{
+    // Find the RuntimeAssumption allocator and traverse all its segments
+    TR::PersistentAllocator *raAllocator = TR_RuntimeAssumptionTable::getRAPersistentAllocator();
+    if (raAllocator) {
+        size_t rssBefore = getRSS_Kb();
+        int numSegDisclaimed = raAllocator->disclaimAllSegments();
+        size_t rssAfter = getRSS_Kb();
+        if (TR::Options::getCmdLineOptions()->getVerboseOption(TR_VerbosePerformance))
+            TR_VerboseLog::writeLineLocked(TR_Vlog_PERF,
+                "t=%llu JIT disclaimed %d RuntimeAssumption segments out of %d. RSS before=%zu KB, RSS after=%zu KB, "
+                "delta=%zd KB = %5.2f%%",
+                (unsigned long long)crtElapsedTime, numSegDisclaimed, raAllocator->getNumSegments(), rssBefore,
+                rssAfter, rssBefore - rssAfter, ((long)(rssAfter - rssBefore) * 100.0 / rssBefore));
     }
 }
 
@@ -4457,8 +4475,20 @@ void disclaimCodeCaches(uint64_t crtElapsedTime)
     size_t rssAfter = getRSS_Kb();
     if (TR::Options::getCmdLineOptions()->getVerboseOption(TR_VerbosePerformance))
         TR_VerboseLog::writeLineLocked(TR_Vlog_PERF,
-            "t=%u JIT disclaimed %d Code Caches RSS before=%zu KB, RSS after=%zu KB, delta=%zd KB = %5.2f%%",
-            (uint32_t)crtElapsedTime, numDisclaimed, rssBefore, rssAfter, rssBefore - rssAfter,
+            "t=%llu JIT disclaimed %d Code Caches RSS before=%zu KB, RSS after=%zu KB, delta=%zd KB = %5.2f%%",
+            (unsigned long long)crtElapsedTime, numDisclaimed, rssBefore, rssAfter, rssBefore - rssAfter,
+            ((long)(rssAfter - rssBefore) * 100.0 / rssBefore));
+}
+
+void disclaimAOTCodeCaches(uint64_t crtElapsedTime)
+{
+    size_t rssBefore = getRSS_Kb();
+    int numDisclaimed = TR::CodeCacheManager::instance()->disclaimAOTCodeCaches();
+    size_t rssAfter = getRSS_Kb();
+    if (TR::Options::getCmdLineOptions()->getVerboseOption(TR_VerbosePerformance))
+        TR_VerboseLog::writeLineLocked(TR_Vlog_PERF,
+            "t=%llu JIT disclaimed %d AOT Code Caches RSS before=%zu KB, RSS after=%zu KB, delta=%zd KB = %5.2f%%",
+            (unsigned long long)crtElapsedTime, numDisclaimed, rssBefore, rssAfter, rssBefore - rssAfter,
             ((long)(rssAfter - rssBefore) * 100.0 / rssBefore));
 }
 
@@ -4467,12 +4497,16 @@ void memoryDisclaimLogic(TR::CompilationInfo *compInfo, uint64_t crtElapsedTime,
     static uint64_t lastDataCacheDisclaimTime = 0;
     static int32_t lastNumAllocatedDataCaches = 0;
     static uint64_t lastCodeCacheDisclaimTime = 0;
+    static uint64_t lastAOTCodeCacheDisclaimTime = 0;
     static uint64_t lastClassMemoryDisclaimTime = 0;
     static int32_t lastNumAllocatedCodeCaches = 0;
     static uint64_t lastIProfilerDisclaimTime = 0;
+    static uint64_t lastRADisclaimTime = 0;
+    static uint32_t lastNumCompilationsDuringRADisclaim = 0;
     static uint64_t lastSCCDisclaimTime = 0;
     static uint64_t lastNumAllocatedClassMemorySegments = 0;
     static uint32_t lastNumCompilationsDuringIProfilerDisclaim = 0;
+    static uint32_t lastNumAOTloads = 0;
 
     J9JITConfig *jitConfig = compInfo->getJITConfig();
 
@@ -4489,7 +4523,8 @@ void memoryDisclaimLogic(TR::CompilationInfo *compInfo, uint64_t crtElapsedTime,
 #if defined(J9VM_OPT_SHARED_CLASSES) && defined(LINUX)
     TR_J9VMBase *fej9 = TR_J9VMBase::get(jitConfig, compInfo->getSamplerThread(), TR_J9VMBase::AOT_VM);
     TR_J9SharedCache *sharedCache = fej9->sharedCache();
-    if (sharedCache && sharedCache->isDisclaimEnabled()) {
+    if (sharedCache && sharedCache->isDisclaimEnabled()
+        && TR::Options::getCmdLineOptions()->getOption(TR_EnableSharedCacheDisclaiming)) {
         // Ensure we don't do it too often
         if (crtElapsedTime > lastSCCDisclaimTime + TR::Options::_minTimeBetweenSCCDisclaims) {
             // Disclaim if there were many AOT compilations/loads since the last disclaim
@@ -4509,7 +4544,8 @@ void memoryDisclaimLogic(TR::CompilationInfo *compInfo, uint64_t crtElapsedTime,
     }
 #endif // defined(J9VM_OPT_SHARED_CLASSES) && defined(LINUX)
 
-    if (TR_DataCacheManager::getManager()->isDisclaimEnabled()) {
+    if (TR_DataCacheManager::getManager()->isDisclaimEnabled()
+        && !TR::Options::getCmdLineOptions()->getOption(TR_DisableDataCacheDisclaiming)) {
         // Ensure we don't do it too often
         if (crtElapsedTime > lastDataCacheDisclaimTime + TR::Options::_minTimeBetweenMemoryDisclaims) {
             // Disclaim if at least one data cache has been allocated since the last disclaim
@@ -4524,7 +4560,8 @@ void memoryDisclaimLogic(TR::CompilationInfo *compInfo, uint64_t crtElapsedTime,
     }
 
     // Use logic similar to Data caches above
-    if (TR::CodeCacheManager::instance()->isDisclaimEnabled()) {
+    if (TR::CodeCacheManager::instance()->isDisclaimEnabled()
+        && TR::Options::getCmdLineOptions()->getOption(TR_EnableCodeCacheDisclaiming)) {
         // Ensure we don't do it too often
         if (crtElapsedTime > lastCodeCacheDisclaimTime + TR::Options::_minTimeBetweenMemoryDisclaims) {
             // Disclaim if at least one code cache has been allocated since the last disclaim
@@ -4546,6 +4583,32 @@ void memoryDisclaimLogic(TR::CompilationInfo *compInfo, uint64_t crtElapsedTime,
                 lastCodeCacheDisclaimTime = crtElapsedTime; // Update the time when disclaim was last performed
                 lastNumAllocatedCodeCaches = TR::CodeCacheManager::instance()->getCurrentNumberOfCodeCaches();
             }
+        }
+    }
+
+    if (TR::CodeCacheManager::instance()->isAOTDisclaimEnabled()
+        && !TR::Options::getCmdLineOptions()->getOption(TR_DisableAOTCodeCacheDisclaiming)) {
+        uint32_t numAotLoads = compInfo->getNumMethodsFromSharedCache();
+        uint32_t minimumTimeChangeForDisclaim
+            = (numAotLoads > lastNumAOTloads + TR::Options::_minAOTLoadsBetweenAOTCodeCacheDisclaims)
+            ? 2 * TR::Options::_minTimeBetweenMemoryDisclaims
+            : 12 * TR::Options::_minTimeBetweenMemoryDisclaims;
+        if ((crtElapsedTime > lastAOTCodeCacheDisclaimTime + minimumTimeChangeForDisclaim)
+            && compInfo->getPersistentInfo()->getJitState() != RAMPUP_STATE) {
+            static OMR::RSSReport *rssReport = OMR::RSSReport::instance();
+
+            if (rssReport) {
+                rssReport->printTitle();
+                rssReport->printRegions();
+            }
+
+            disclaimAOTCodeCaches(crtElapsedTime);
+
+            if (rssReport)
+                rssReport->printRegions();
+
+            lastAOTCodeCacheDisclaimTime = crtElapsedTime; // Update the time when disclaim was last performed
+            lastNumAOTloads = numAotLoads;
         }
     }
 
@@ -4571,7 +4634,8 @@ void memoryDisclaimLogic(TR::CompilationInfo *compInfo, uint64_t crtElapsedTime,
 #if defined(J9VM_INTERP_PROFILING_BYTECODES)
     if (!TR::Options::getCmdLineOptions()->getOption(TR_DisableInterpreterProfiling)) {
         TR::PersistentAllocator *iprofilerAllocator = TR_IProfiler::allocator();
-        if (iprofilerAllocator->isDisclaimEnabled()) {
+        if (iprofilerAllocator->isDisclaimEnabled()
+            && !TR::Options::getCmdLineOptions()->getOption(TR_DisableIProfilerDataDisclaiming)) {
             if (crtElapsedTime > lastIProfilerDisclaimTime + TR::Options::_minTimeBetweenMemoryDisclaims &&
                 // Avoid disclaiming IProfiler segments if IProfiler is still active
                 returnIprofilerState() == IPROFILING_STATE_OFF &&
@@ -4588,6 +4652,25 @@ void memoryDisclaimLogic(TR::CompilationInfo *compInfo, uint64_t crtElapsedTime,
         }
     }
 #endif // J9VM_INTERP_PROFILING_BYTECODES
+
+    // Disclaim RuntimeAssumption segments periodically
+    TR::PersistentAllocator *raAllocator = TR_RuntimeAssumptionTable::getRAPersistentAllocator();
+    if (raAllocator && raAllocator->isDisclaimEnabled()
+        && !TR::Options::getCmdLineOptions()->getOption(TR_DisableRuntimeAssumptionDataDisclaiming)) {
+        if (crtElapsedTime > lastRADisclaimTime + TR::Options::_minTimeBetweenMemoryDisclaims &&
+            // Avoid disclaiming if compilations are still to be performed
+            compInfo->getMethodQueueSize() <= TR::CompilationInfo::VERY_SMALL_QUEUE) {
+            // If there were several compilations since the last disclaim, do another
+            // disclaim now. Otherwise, wait for longer to perform the disclaim (note
+            // that runtime can touch the runtime assumption table).
+            if (compInfo->getNumTotalCompilations() > lastNumCompilationsDuringRADisclaim + 5
+                || crtElapsedTime > lastRADisclaimTime + 12 * TR::Options::_minTimeBetweenMemoryDisclaims) {
+                disclaimRuntimeAssumptionSegments(crtElapsedTime);
+                lastRADisclaimTime = crtElapsedTime; // Update the time when disclaim was last performed
+                lastNumCompilationsDuringRADisclaim = compInfo->getNumTotalCompilations();
+            }
+        }
+    }
 }
 
 // this method can be used to produce regular RSS reports
@@ -4876,8 +4959,8 @@ static void jitStateLogic(J9JITConfig *jitConfig, TR::CompilationInfo *compInfo,
                 persistentInfo->_countForRecompile = 1; // flip the bit
                 // write a message in the vlog
                 if (TR::Options::isAnyVerboseOptionSet(TR_VerboseJitState, TR_VerbosePerformance))
-                    TR_VerboseLog::writeLineLocked(TR_Vlog_INFO, "t=%6u GCR enabled; GCR queued=%d",
-                        (uint32_t)crtElapsedTime, compInfo->getNumGCRRequestsQueued());
+                    TR_VerboseLog::writeLineLocked(TR_Vlog_INFO, "t=%6llu GCR enabled; GCR queued=%d",
+                        (unsigned long long)crtElapsedTime, compInfo->getNumGCRRequestsQueued());
             }
         } else // GCR counting is already enabled; see if we need to disable it
         {
@@ -4890,8 +4973,8 @@ static void jitStateLogic(J9JITConfig *jitConfig, TR::CompilationInfo *compInfo,
                 persistentInfo->_countForRecompile = 0; // disable counting
                 // write a message in the vlog
                 if (TR::Options::isAnyVerboseOptionSet(TR_VerboseJitState, TR_VerbosePerformance))
-                    TR_VerboseLog::writeLineLocked(TR_Vlog_INFO, "t=%6u GCR disabled; GCR queued=%d",
-                        (uint32_t)crtElapsedTime, compInfo->getNumGCRRequestsQueued());
+                    TR_VerboseLog::writeLineLocked(TR_Vlog_INFO, "t=%6llu GCR disabled; GCR queued=%d",
+                        (unsigned long long)crtElapsedTime, compInfo->getNumGCRRequestsQueued());
             }
         }
     }
@@ -4944,8 +5027,8 @@ static void jitStateLogic(J9JITConfig *jitConfig, TR::CompilationInfo *compInfo,
     {
         if (TR::Options::getCmdLineOptions()->getVerboseOption(TR_VerbosePerformance))
             TR_VerboseLog::writeLineLocked(TR_Vlog_INFO,
-                "t=%6u Starvation status changed to %d QWeight=%d CompCPUUtil=%d CompThreadsActive=%d",
-                (uint32_t)crtElapsedTime, starvation, compInfo->getOverallQueueWeight(),
+                "t=%6llu Starvation status changed to %d QWeight=%d CompCPUUtil=%d CompThreadsActive=%d",
+                (unsigned long long)crtElapsedTime, starvation, compInfo->getOverallQueueWeight(),
                 compInfo->getTotalCompThreadCpuUtilWhenStarvationComputed(),
                 compInfo->getNumActiveCompThreadsWhenStarvationComputed());
         compInfo->setStarvationDetected(newStarvationStatus);
@@ -4958,8 +5041,8 @@ static void jitStateLogic(J9JITConfig *jitConfig, TR::CompilationInfo *compInfo,
         if (newSleepNano != oldSleepNano) {
             compInfo->setAppSleepNano(newSleepNano);
             if (TR::Options::getCmdLineOptions()->getVerboseOption(TR_VerbosePerformance))
-                TR_VerboseLog::writeLineLocked(TR_Vlog_INFO, "t=%6u SleepTime changed from %d to %d QWeight=%d",
-                    (uint32_t)crtElapsedTime, oldSleepNano, newSleepNano, compInfo->getOverallQueueWeight());
+                TR_VerboseLog::writeLineLocked(TR_Vlog_INFO, "t=%6llu SleepTime changed from %d to %d QWeight=%d",
+                    (unsigned long long)crtElapsedTime, oldSleepNano, newSleepNano, compInfo->getOverallQueueWeight());
         }
     }
 
@@ -4981,9 +5064,9 @@ static void jitStateLogic(J9JITConfig *jitConfig, TR::CompilationInfo *compInfo,
         uint32_t failRate = iProfiler->getReadSampleFailureRate();
         if (TR::Options::getCmdLineOptions()->getVerboseOption(TR_VerboseJitState)) {
             TR_VerboseLog::writeLineLocked(TR_Vlog_IPROFILER,
-                "t=%6u IProfiler current fail rate = %u total=%u fail=%u samplesInBuffer=%u", (uint32_t)crtElapsedTime,
-                failRate, iProfiler->getTotalReadSampleRequests(), iProfiler->getFailedReadSampleRequests(),
-                iProfiler->numSamplesInHistoryBuffer());
+                "t=%6llu IProfiler current fail rate = %u total=%u fail=%u samplesInBuffer=%u",
+                (unsigned long long)crtElapsedTime, failRate, iProfiler->getTotalReadSampleRequests(),
+                iProfiler->getFailedReadSampleRequests(), iProfiler->numSamplesInHistoryBuffer());
         }
         if (crtElapsedTime - lastTimeInJITStartupMode > TR::Options::_waitTimeToStartIProfiler
             || (int32_t)failRate > TR::Options::_iprofilerFailRateThreshold) {
@@ -4991,7 +5074,8 @@ static void jitStateLogic(J9JITConfig *jitConfig, TR::CompilationInfo *compInfo,
             IProfilerOffSinceStartup = false;
             turnOnInterpreterProfiling(jitConfig->javaVM, compInfo);
             if (TR::Options::isAnyVerboseOptionSet(TR_VerboseJitState, TR_VerbosePerformance)) {
-                TR_VerboseLog::writeLineLocked(TR_Vlog_IPROFILER, "t=%6u IProfiler enabled", (uint32_t)crtElapsedTime);
+                TR_VerboseLog::writeLineLocked(TR_Vlog_IPROFILER, "t=%6llu IProfiler enabled",
+                    (unsigned long long)crtElapsedTime);
             }
         }
         iProfiler->advanceEpochForHistoryBuffer();
@@ -5105,8 +5189,8 @@ static void jitStateLogic(J9JITConfig *jitConfig, TR::CompilationInfo *compInfo,
             // Print a message in the vlog
             if (TR::Options::getCmdLineOptions()->isAnyVerboseOptionSet(TR_VerboseJitState, TR_VerboseCompileEnd,
                     TR_VerbosePerformance)) {
-                TR_VerboseLog::writeLineLocked(TR_Vlog_JITSTATE, "t=%6u VM changed state to NOT_STARTUP",
-                    (uint32_t)crtElapsedTime);
+                TR_VerboseLog::writeLineLocked(TR_Vlog_JITSTATE, "t=%6llu VM changed state to NOT_STARTUP",
+                    (unsigned long long)crtElapsedTime);
             }
             // Release AOT data caches to normal compilations
             TR_DataCacheManager::getManager()->startupOver();
@@ -5134,8 +5218,8 @@ static void jitStateLogic(J9JITConfig *jitConfig, TR::CompilationInfo *compInfo,
                 && persistentInfo->getInlinerTemporarilyRestricted()) {
                 persistentInfo->setInlinerTemporarilyRestricted(false);
                 if (TR::Options::getCmdLineOptions()->getVerboseOption(TR_VerbosePerformance)) {
-                    TR_VerboseLog::writeLineLocked(TR_Vlog_PERF, "t=%6u Stopped restricting the inliner",
-                        (uint32_t)crtElapsedTime);
+                    TR_VerboseLog::writeLineLocked(TR_Vlog_PERF, "t=%6llu Stopped restricting the inliner",
+                        (unsigned long long)crtElapsedTime);
                 }
             }
 
@@ -5144,8 +5228,8 @@ static void jitStateLogic(J9JITConfig *jitConfig, TR::CompilationInfo *compInfo,
                 && TR::Options::sharedClassCache()) {
                 if (TR::Options::getCmdLineOptions()->isAnyVerboseOptionSet(TR_VerboseJitState,
                         TR_VerbosePerformance)) {
-                    TR_VerboseLog::writeLineLocked(TR_Vlog_INFO, "t=%6u JIT counts: %d %d %d  AOT counts: %d %d %d",
-                        (uint32_t)crtElapsedTime, TR::Options::getCmdLineOptions()->getInitialCount(),
+                    TR_VerboseLog::writeLineLocked(TR_Vlog_INFO, "t=%6llu JIT counts: %d %d %d  AOT counts: %d %d %d",
+                        (unsigned long long)crtElapsedTime, TR::Options::getCmdLineOptions()->getInitialCount(),
                         TR::Options::getCmdLineOptions()->getInitialBCount(),
                         TR::Options::getCmdLineOptions()->getInitialMILCount(),
                         TR::Options::getAOTCmdLineOptions()->getInitialCount(),
@@ -5162,8 +5246,8 @@ static void jitStateLogic(J9JITConfig *jitConfig, TR::CompilationInfo *compInfo,
                 if (TR::Options::getCmdLineOptions()->isAnyVerboseOptionSet(TR_VerboseJitState,
                         TR_VerbosePerformance)) {
                     TR_VerboseLog::writeLineLocked(TR_Vlog_PERF,
-                        "t=%6u JIT changed invocation counts to: JIT: %d %d %d  AOT: %d %d %d",
-                        (uint32_t)crtElapsedTime, TR::Options::getCmdLineOptions()->getInitialCount(),
+                        "t=%6llu JIT changed invocation counts to: JIT: %d %d %d  AOT: %d %d %d",
+                        (unsigned long long)crtElapsedTime, TR::Options::getCmdLineOptions()->getInitialCount(),
                         TR::Options::getCmdLineOptions()->getInitialBCount(),
                         TR::Options::getCmdLineOptions()->getInitialMILCount(),
                         TR::Options::getAOTCmdLineOptions()->getInitialCount(),
@@ -5201,8 +5285,8 @@ static void jitStateLogic(J9JITConfig *jitConfig, TR::CompilationInfo *compInfo,
                 j9thread_monitor_exit(javaVM->vmThreadListMutex);
 
                 if (TR::Options::isAnyVerboseOptionSet(TR_VerboseJitState, TR_VerbosePerformance)) {
-                    TR_VerboseLog::writeLineLocked(TR_Vlog_JITSTATE, "t=%6u Changing maxIProfilingCount to %d",
-                        (uint32_t)crtElapsedTime, newIprofilerMaxCount);
+                    TR_VerboseLog::writeLineLocked(TR_Vlog_JITSTATE, "t=%6llu Changing maxIProfilingCount to %d",
+                        (unsigned long long)crtElapsedTime, newIprofilerMaxCount);
                 }
             }
         } // if (interpreterProfilingWasOnAtStartup)
@@ -5258,9 +5342,9 @@ static void jitStateLogic(J9JITConfig *jitConfig, TR::CompilationInfo *compInfo,
 
         if (TR::Options::isAnyVerboseOptionSet(TR_VerboseJitState, TR_VerbosePerformance)) {
             TR_VerboseLog::writeLineLocked(TR_Vlog_JITSTATE,
-                "t=%6u JIT changed state from %s to %s cSmpl=%3u iSmpl=%3u comp=%3u recomp=%3u, Q_SZ=%3d CLP=%s "
+                "t=%6llu JIT changed state from %s to %s cSmpl=%3u iSmpl=%3u comp=%3u recomp=%3u, Q_SZ=%3d CLP=%s "
                 "jvmCPU=%d%%",
-                (uint32_t)crtElapsedTime, jitStateNames[oldState], jitStateNames[newState],
+                (unsigned long long)crtElapsedTime, jitStateNames[oldState], jitStateNames[newState],
                 compInfo->_intervalStats._compiledMethodSamples, compInfo->_intervalStats._interpretedMethodSamples,
                 compInfo->_intervalStats._numFirstTimeCompilationsInInterval,
                 compInfo->_intervalStats._numRecompilationsInInterval, compInfo->getMethodQueueSize(),
@@ -5304,8 +5388,8 @@ static void jitStateLogic(J9JITConfig *jitConfig, TR::CompilationInfo *compInfo,
             javaVM->internalVMFunctions->jvmPhaseChange(javaVM, J9VM_PHASE_LATE_SCC_DISCLAIM);
             lateDisclaimNeeded = false;
             if (TR::Options::getCmdLineOptions()->getVerboseOption(TR_VerbosePerformance)) {
-                TR_VerboseLog::writeLineLocked(TR_Vlog_PERF, "t=%u JIT issuing late SCC disclaim",
-                    (uint32_t)crtElapsedTime);
+                TR_VerboseLog::writeLineLocked(TR_Vlog_PERF, "t=%llu JIT issuing late SCC disclaim",
+                    (unsigned long long)crtElapsedTime);
             }
         }
     }
@@ -5314,17 +5398,14 @@ static void jitStateLogic(J9JITConfig *jitConfig, TR::CompilationInfo *compInfo,
 
     if (TR::Options::getCmdLineOptions()->getVerboseOption(TR_VerboseJitState)) {
         TR_VerboseLog::writeLineLocked(TR_Vlog_JITSTATE,
-            "t=%6u oldState=%s newState=%s cls=%3u ssn=%u tsn=%3u cSmpl=%3u iSmpl=%3u comp=%3u recomp=%3u, Q_SZ=%3d "
+            "t=%6llu oldState=%s newState=%s cls=%3u ssn=%u tsn=%3u cSmpl=%3u iSmpl=%3u comp=%3u recomp=%3u, Q_SZ=%3d "
             "VMSTATE=%d jvmCPU=%d%%",
-            (uint32_t)crtElapsedTime, jitStateNames[oldState], jitStateNames[newState],
+            (unsigned long long)crtElapsedTime, jitStateNames[oldState], jitStateNames[newState],
             numClassesLoadedInIntervalNormalized, samplesSentNormalized, totalSamplesNormalized,
             compInfo->_intervalStats._compiledMethodSamples, compInfo->_intervalStats._interpretedMethodSamples,
             compInfo->_intervalStats._numFirstTimeCompilationsInInterval,
             compInfo->_intervalStats._numRecompilationsInInterval, compInfo->getMethodQueueSize(), javaVM->phase,
             avgJvmCpuUtil);
-    }
-    if (TR::Options::getVerboseOption(TR_VerboseJitMemory)) {
-        TR_VerboseLog::writeLine(TR_Vlog_MEMORY, "FIXME: Report JIT memory usage");
     }
 
     // Allocate the tracking hashtable if needed
@@ -5366,9 +5447,9 @@ bool CPUThrottleEnabled(TR::CompilationInfo *compInfo, uint64_t crtTime)
             compInfo->setExceedsCompCpuEntitlement(TR_no);
             if (TR::Options::getCmdLineOptions()->getVerboseOption(TR_VerbosePerformance))
                 TR_VerboseLog::writeLineLocked(TR_Vlog_INFO,
-                    "t=%6u Changed throttling value for compilation threads to NO because throttling reached "
+                    "t=%6llu Changed throttling value for compilation threads to NO because throttling reached "
                     "expiration time",
-                    (uint32_t)crtTime);
+                    (unsigned long long)crtTime);
         }
         return false;
     }
@@ -5406,7 +5487,7 @@ static void DoCalculateOverallCompCPUUtilization(TR::CompilationInfo *compInfo, 
     // Print the overall comp CPU utilization if the right verbose option is specified
     if (TR::Options::isAnyVerboseOptionSet(TR_VerboseCompilationThreads, TR_VerboseCompilationThreadsDetails)) {
         TR_VerboseLog::CriticalSection vlogLock;
-        TR_VerboseLog::write(TR_Vlog_INFO, "t=%6u TotalCompCpuUtil=%3d%%.", static_cast<uint32_t>(crtTime),
+        TR_VerboseLog::write(TR_Vlog_INFO, "t=%6llu TotalCompCpuUtil=%3d%%.", (unsigned long long)crtTime,
             totalCompCPUUtilization);
         TR::CompilationInfoPerThread * const *arrayOfCompInfoPT = compInfo->getArrayOfCompilationInfoPerThread();
         for (int32_t i = compInfo->getFirstCompThreadID(); i <= compInfo->getLastCompThreadID(); i++) {
@@ -5467,8 +5548,8 @@ void CPUThrottleLogic(TR::CompilationInfo *compInfo, uint64_t crtTime)
             && oldThrottleValue != compInfo->exceedsCompCpuEntitlement()) // did the value change?
         {
             TR_VerboseLog::writeLineLocked(TR_Vlog_INFO,
-                "t=%6u Changed throttling value for compilation threads to %s because compCPUUtil=%d",
-                (uint32_t)crtTime,
+                "t=%6llu Changed throttling value for compilation threads to %s because compCPUUtil=%d",
+                (unsigned long long)crtTime,
                 compInfo->exceedsCompCpuEntitlement() == TR_yes         ? "YES"
                     : compInfo->exceedsCompCpuEntitlement() == TR_maybe ? "MAYBE"
                                                                         : "NO",
@@ -5569,8 +5650,8 @@ static void classLoadPhaseLogic(J9JITConfig *jitConfig, TR::CompilationInfo *com
                     TR::Options::getAOTCmdLineOptions()->setOption(
                         TR_DisableSelectiveNoOptServer); // Turn this feature off
                     if (TR::Options::getCmdLineOptions()->getVerboseOption(TR_VerbosePerformance))
-                        TR_VerboseLog::writeLineLocked(TR_Vlog_INFO, "t=%u selectiveNoOptServer feature turned off",
-                            crtElapsedTime);
+                        TR_VerboseLog::writeLineLocked(TR_Vlog_INFO, "t=%llu selectiveNoOptServer feature turned off",
+                            (unsigned long long)crtElapsedTime);
                 }
             }
             numTicksCapped++;
@@ -5746,7 +5827,7 @@ void getOutOfIdleStatesUnlocked(TR::CompilationInfo::TR_SamplerStates expectedSt
             if (vm->internalVMFunctions->updateVMRuntimeState(vm, J9VM_RUNTIME_STATE_ACTIVE)
                 && (TR::Options::getVerboseOption(TR_VerbosePerformance)))
                 TR_VerboseLog::writeLineLocked(TR_Vlog_PERF,
-                    "t=%u\tSampling thread interrupted and changed VM state to %u", (uint32_t)crtTime,
+                    "t=%llu\tSampling thread interrupted and changed VM state to %u", (unsigned long long)crtTime,
                     J9VM_RUNTIME_STATE_ACTIVE);
         }
     }
@@ -5755,9 +5836,9 @@ void getOutOfIdleStatesUnlocked(TR::CompilationInfo::TR_SamplerStates expectedSt
     j9thread_interrupt(jitConfig->samplerThread);
     if (TR::Options::getVerboseOption(TR_VerbosePerformance)) {
         TR_VerboseLog::writeLineLocked(TR_Vlog_PERF,
-            "t=%u\tSampling thread interrupted and changed state to %s and frequency to %d ms due to %s",
-            (uint32_t)crtTime, samplerThreadStateNames[compInfo->getSamplerState()], jitConfig->samplingFrequency,
-            reason);
+            "t=%llu\tSampling thread interrupted and changed state to %s and frequency to %d ms due to %s",
+            (unsigned long long)crtTime, samplerThreadStateNames[compInfo->getSamplerState()],
+            jitConfig->samplingFrequency, reason);
     }
 }
 
@@ -5939,15 +6020,15 @@ void samplerThreadStateLogic(TR::CompilationInfo *compInfo, TR_FrontEnd *fe, int
     if (newVMState != currentVMState) {
         if (vm->internalVMFunctions->updateVMRuntimeState(vm, newVMState)
             && (TR::Options::getVerboseOption(TR_VerbosePerformance)))
-            TR_VerboseLog::writeLineLocked(TR_Vlog_PERF, "t=%u\tSampling thread changed VM state to %u",
-                (uint32_t)crtTime, newVMState);
+            TR_VerboseLog::writeLineLocked(TR_Vlog_PERF, "t=%llu\tSampling thread changed VM state to %u",
+                (unsigned long long)crtTime, newVMState);
     }
     // Check whether state has changed
     if (samplerState != newSamplerState) {
         compInfo->setSamplerState(newSamplerState);
         if (TR::Options::getVerboseOption(TR_VerbosePerformance)) {
             TR_VerboseLog::writeLineLocked(TR_Vlog_PERF,
-                "t=%u\tSampling thread changed state to %s and frequency to %d ms", (uint32_t)crtTime,
+                "t=%llu\tSampling thread changed state to %s and frequency to %d ms", (unsigned long long)crtTime,
                 samplerThreadStateNames[compInfo->getSamplerState()], jitConfig->samplingFrequency);
         }
     }
@@ -6289,6 +6370,10 @@ static int32_t J9THREAD_PROC samplerThreadProc(void *entryarg)
     compInfo->setSamplingThreadLifetimeState(TR::CompilationInfo::SAMPLE_THR_ATTACHED);
     j9thread_monitor_notify_all(jitConfig->samplerMonitor);
     j9thread_monitor_exit(jitConfig->samplerMonitor);
+#if defined(J9ZOS390)
+    uint64_t processStartTime = 0;
+    uint64_t lastSecondCPUUsageCheck = 0;
+#endif /* defined(J9ZOS390) */
 
     // Read some stats about SCC. This code could have stayed in aboutToBootstrap,
     // but here we execute it on a separate thread and hide its overhead
@@ -6363,6 +6448,41 @@ static int32_t J9THREAD_PROC samplerThreadProc(void *entryarg)
         } else {
             TR_VerboseLog::writeLine(TR_Vlog_INFO, "CPU entitlement = %3.2f", compInfo->getJvmCpuEntitlement());
         }
+#if defined(J9ZOS390)
+        if (TR::Options::isAnyVerboseOptionSet(TR_VerboseCPUStats)) {
+            OMRPORT_ACCESS_FROM_J9VMTHREAD(vm);
+
+            // Print CPU usage metrics
+            struct CpuUsageStats usageStats = { 0 };
+            int rc = omrsysinfo_get_CPU_usage_stats(&usageStats);
+            if (rc == 0) {
+                TR_VerboseLog::writeLine(TR_Vlog_INFO, "zIIP count= %ld", usageStats.onlineZiipCount);
+                TR_VerboseLog::writeLine(TR_Vlog_INFO, "ziipCapacity= %f", usageStats.ziipCapacity);
+                TR_VerboseLog::writeLine(TR_Vlog_INFO, "GCP count= %ld", usageStats.onlineGcpCount);
+                TR_VerboseLog::writeLine(TR_Vlog_INFO, "CPU count= %ld", usageStats.onlineCpuCount);
+                TR_VerboseLog::writeLine(TR_Vlog_INFO, "CPU capacity= %f", usageStats.cpuCapacity);
+                TR_VerboseLog::writeLine(TR_Vlog_INFO, "SVT normalization= %f", usageStats.svtNormalizationFactor);
+                TR_VerboseLog::writeLine(TR_Vlog_INFO, "Threads per zIIP core= %d", usageStats.threadsPerZiipCore);
+                TR_VerboseLog::writeLine(TR_Vlog_INFO, "Is IIPHonorPriority set= %d", usageStats.isIipHonorPrioritySet);
+                TR_VerboseLog::writeLine(TR_Vlog_INFO, "svtIFAFlags= %x", usageStats.svtIFAFlags);
+            } else {
+                TR_VerboseLog::writeLine(TR_Vlog_INFO, "call to omrsysinfo_get_CPU_usage_stats FAILED with %d", rc);
+            }
+
+            // Get current process PID
+            uintptr_t pid = omrsysinfo_get_pid();
+            // Get process start time
+            rc = omrsysinfo_get_process_start_time(pid, &processStartTime);
+            if (rc == 0) {
+                // Convert nanosecond timestamps to milliseconds for easier
+                // readability
+                TR_VerboseLog::writeLine(TR_Vlog_INFO, "process start timestamp (ms)= %llu",
+                    processStartTime / 1000000LL);
+            } else {
+                TR_VerboseLog::writeLine(TR_Vlog_INFO, "call to omrsysinfo_get_process_start_time FAILED with %d", rc);
+            }
+        }
+#endif /* defined(J9ZOS390) */
     } // if (TR::Options::isAnyVerboseOptionSet())
 
     if (!TR::Options::getCmdLineOptions()->getOption(TR_DisableScorchingSampleThresholdScalingBasedOnNumProc)) {
@@ -6573,8 +6693,8 @@ static int32_t J9THREAD_PROC samplerThreadProc(void *entryarg)
                                 J9MemoryInfo memInfo;
                                 if (j9sysinfo_get_memory_info(&memInfo) == 0
                                     && memInfo.availVirtual != J9PORT_MEMINFO_NOT_AVAILABLE) {
-                                    TR_VerboseLog::writeLineLocked(TR_Vlog_MEMORY, "t=%6u VMemAv=%u MB",
-                                        (uint32_t)crtTime, (uint32_t)(memInfo.availVirtual >> 20));
+                                    TR_VerboseLog::writeLineLocked(TR_Vlog_MEMORY, "t=%6llu VMemAv=%u MB",
+                                        (unsigned long long)crtTime, (uint32_t)(memInfo.availVirtual >> 20));
                                 }
                             }
 #endif
@@ -6596,7 +6716,8 @@ static int32_t J9THREAD_PROC samplerThreadProc(void *entryarg)
                     > persistentInfo->getLastDebugCounterResetSeconds()
                 && TR::Options::getCmdLineOptions()->getDebugCounterWarmupSeconds() <= crtTime / 1000) {
                 if (TR::Options::isAnyVerboseOptionSet())
-                    TR_VerboseLog::writeLineLocked(TR_Vlog_INFO, "Reset debug counters at t=%dms", (int)crtTime);
+                    TR_VerboseLog::writeLineLocked(TR_Vlog_INFO, "Reset debug counters at t=%llums",
+                        (unsigned long long)crtTime);
                 persistentInfo->setLastDebugCounterResetSeconds(crtTime / 1000);
                 if (dynamicCounters)
                     dynamicCounters->resetAll();
@@ -6629,8 +6750,8 @@ static int32_t J9THREAD_PROC samplerThreadProc(void *entryarg)
                         persistentInfo->_countForRecompile = 0; // disable counting
                         // write a message in the vlog
                         if (TR::Options::isAnyVerboseOptionSet(TR_VerboseJitState, TR_VerbosePerformance))
-                            TR_VerboseLog::writeLineLocked(TR_Vlog_INFO, "t=%6u GCR disabled; GCR queued=%d",
-                                (uint32_t)crtTime, compInfo->getNumGCRRequestsQueued());
+                            TR_VerboseLog::writeLineLocked(TR_Vlog_INFO, "t=%6llu GCR disabled; GCR queued=%d",
+                                (unsigned long long)crtTime, compInfo->getNumGCRRequestsQueued());
                     }
                 }
             }
@@ -6698,9 +6819,9 @@ static int32_t J9THREAD_PROC samplerThreadProc(void *entryarg)
                                 compInfo->setCompileFromLPQRegardlessOfCPU(false);
                                 if (TR::Options::isAnyVerboseOptionSet(TR_VerbosePerformance, TR_VerboseJITServer)) {
                                     TR_VerboseLog::writeLineLocked(TR_Vlog_PERF,
-                                        "t=%6u Entering low compilation density mode. Will suppress most remote "
+                                        "t=%6llu Entering low compilation density mode. Will suppress most remote "
                                         "compilations. numComps=%u cpuConsumed=%llu ms LPQsize=%d",
-                                        (uint32_t)crtTime, numComps, cpuConsumed,
+                                        (unsigned long long)crtTime, numComps, (unsigned long long)cpuConsumed,
                                         compInfo->getLowPriorityCompQueue().getLowPriorityQueueSize());
                                 }
                             }
@@ -6723,9 +6844,9 @@ static int32_t J9THREAD_PROC samplerThreadProc(void *entryarg)
                                     compInfo->setCompileFromLPQRegardlessOfCPU(true);
                                 if (TR::Options::isAnyVerboseOptionSet(TR_VerbosePerformance, TR_VerboseJITServer)) {
                                     TR_VerboseLog::writeLineLocked(TR_Vlog_PERF,
-                                        "t=%6u Exiting low compilation density mode. Will re-enable remote "
+                                        "t=%6llu Exiting low compilation density mode. Will re-enable remote "
                                         "compilations. numComps=%u cpuConsumed=%llu ms LPQsize=%d",
-                                        (uint32_t)crtTime, numComps, cpuConsumed,
+                                        (unsigned long long)crtTime, numComps, (unsigned long long)cpuConsumed,
                                         compInfo->getLowPriorityCompQueue().getLowPriorityQueueSize());
                                 }
                             }
@@ -6759,13 +6880,13 @@ static int32_t J9THREAD_PROC samplerThreadProc(void *entryarg)
                     highCodeCacheOccupancyThresholdReached = true;
                     if (TR::Options::getCmdLineOptions()->isAnyVerboseOptionSet(TR_VerbosePerformance)) {
                         TR_VerboseLog::writeLineLocked(TR_Vlog_PERF,
-                            "t=%6u JIT entered high code cache occupancy state", (uint32_t)crtTime);
+                            "t=%6llu JIT entered high code cache occupancy state", (unsigned long long)crtTime);
                     }
                 } else if ((usedCacheSize <= threshold) && highCodeCacheOccupancyThresholdReached) {
                     highCodeCacheOccupancyThresholdReached = false;
                     if (TR::Options::getCmdLineOptions()->isAnyVerboseOptionSet(TR_VerbosePerformance)) {
-                        TR_VerboseLog::writeLineLocked(TR_Vlog_PERF, "t=%6u JIT exited high code cache occupancy state",
-                            (uint32_t)crtTime);
+                        TR_VerboseLog::writeLineLocked(TR_Vlog_PERF,
+                            "t=%6llu JIT exited high code cache occupancy state", (unsigned long long)crtTime);
                     }
                 }
 
@@ -6811,6 +6932,59 @@ static int32_t J9THREAD_PROC samplerThreadProc(void *entryarg)
 
             // Determine the CPU load factor based on number of active threads and CPU utilization of the machine/JVM
             uint32_t cpuLoadFactor = computeCpuLoadFactor(numActiveThreads, compInfo);
+
+#if defined(J9ZOS390)
+            // Print CPU stats every second
+            if (TR::Options::isAnyVerboseOptionSet(TR_VerboseCPUStats)
+                && (crtTime - lastSecondCPUUsageCheck >= TR::Options::_cpuStatsPrintInterval)) {
+                lastSecondCPUUsageCheck = crtTime;
+                OMRPORT_ACCESS_FROM_J9VMTHREAD(vm);
+
+                // Calculate total elapsed time for current process (in nanoseconds)
+                uint64_t currentTimestamp = omrtime_nano_time();
+                uint64_t elapsedTime = currentTimestamp - processStartTime;
+                if (elapsedTime > 0) {
+                    TR_VerboseLog::CriticalSection vlogLock;
+                    TR_VerboseLog::writeLine(TR_Vlog_INFO, "t (us)= %llu",
+                        elapsedTime / 1000LL); // print elapsed time in micro seconds
+                    TR_VerboseLog::writeLine(TR_Vlog_INFO, "current timestamp (ms)= %llu",
+                        currentTimestamp / 1000000LL);
+                } else {
+                    TR_VerboseLog::writeLineLocked(TR_Vlog_INFO, "Invalid elapsedTime, %llu", elapsedTime);
+                }
+
+                // Print CPU usage metrics
+                struct CpuUsageStats usageStats = { 0 };
+                int rc = omrsysinfo_get_CPU_usage_stats(&usageStats);
+                if (rc == 0) {
+                    TR_VerboseLog::CriticalSection vlogLock;
+                    TR_VerboseLog::writeLine(TR_Vlog_INFO, "number of active threads= %lu", numActiveThreads);
+                    TR_VerboseLog::writeLine(TR_Vlog_INFO, "gcp-utilization(ccvutilp)= %3.2f%%",
+                        usageStats.gcpLoad * 100);
+                    TR_VerboseLog::writeLine(TR_Vlog_INFO, "ziip-utilization(ccvutils)= %3.2f%%",
+                        usageStats.ziipLoad * 100);
+                    TR_VerboseLog::writeLine(TR_Vlog_INFO, "average-combined-utilization(ccvutila)= %3.2f%%",
+                        usageStats.combinedLoad * 100);
+                    TR_VerboseLog::writeLine(TR_Vlog_INFO, "calculatedCombinedCpuLoad= %3.2f%%",
+                        usageStats.calculatedCombinedCpuLoad * 100);
+                    TR_VerboseLog::writeLine(TR_Vlog_INFO, "process-cpu-utilization= %3.2f%%",
+                        usageStats.perProcessUtilization * 100);
+
+                    // Convert nanosecond timestamps to milliseconds for easier readability
+                    TR_VerboseLog::writeLine(TR_Vlog_INFO, "oldestCpuTime->timestamp (ms)= %llu",
+                        usageStats.oldestCpuTime.timestamp / 1000000LL);
+                    TR_VerboseLog::writeLine(TR_Vlog_INFO, "oldestCpuTime->cpuTime (ms)= %llu",
+                        usageStats.oldestCpuTime.cpuTime / 1000000LL);
+                    TR_VerboseLog::writeLine(TR_Vlog_INFO, "latestCpuTime->timestamp (ms)= %llu",
+                        usageStats.latestCpuTime.timestamp / 1000000LL);
+                    TR_VerboseLog::writeLine(TR_Vlog_INFO, "latestCpuTime->cpuTime (ms)= %llu",
+                        usageStats.latestCpuTime.cpuTime / 1000000LL);
+                } else {
+                    TR_VerboseLog::writeLineLocked(TR_Vlog_INFO,
+                        "call to omrsysinfo_get_CPU_usage_stats FAILED with %d", rc);
+                }
+            }
+#endif /* defined(J9ZOS390) */
 
             UDATA samplingFreq = jitConfig->samplingFrequency;
             // TODO: Should the sampling frequency types in TR::Options be changed to more closely match the J9JITConfig
@@ -7668,8 +7842,8 @@ void turnOffInterpreterProfiling(J9JITConfig *jitConfig)
             PORT_ACCESS_FROM_JITCONFIG(jitConfig);
             if (TR::Options::getCmdLineOptions()->getOption(TR_VerboseInterpreterProfiling)) {
                 TR::CompilationInfo *compInfo = TR::CompilationInfo::get(jitConfig);
-                TR_VerboseLog::writeLineLocked(TR_Vlog_IPROFILER, "t=%6u IProfiler stopped",
-                    (uint32_t)compInfo->getPersistentInfo()->getElapsedTime());
+                TR_VerboseLog::writeLineLocked(TR_Vlog_IPROFILER, "t=%6llu IProfiler stopped",
+                    (unsigned long long)compInfo->getPersistentInfo()->getElapsedTime());
             }
         }
     }

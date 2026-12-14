@@ -34,21 +34,94 @@ import java.util.regex.Pattern;
 import com.ibm.oti.vm.VM;
 import jdk.internal.misc.Unsafe;
 
+@SuppressWarnings("nls")
 final class JFRHelpers {
+	/* Indices into logTagValues[] / logLevelValues[] to retrieve LogTag and LogLevel objects;
+	 * keep in sync with the enum declaration order in jdk.jfr.internal.LogTag
+	 * and jdk.jfr.internal.LogLevel.
+	 */
+	private static final int LOGTAG_JFR_START_ORDINAL = 13; // LogTag.JFR_START.ordinal()
+	private static final int LOGLEVEL_WARN_ORDINAL = 3; // LogLevel.WARN.ordinal()
+
 	private static Class<?> jfrjvmClass;
 	private static Class<?> logTagClass;
 	private static Class<?> logLeveLClass;
 	private static Class<?> loggerClass;
-	private static Class<?> jfrUpCallClass;
+	private static Class<?> eventWriter;
 	private static Object[] logTagValues;
 	private static Object[] logLevelValues;
 	private static Method log;
 	/*[IF JAVA_SPEC_VERSION >= 17]*/
 	private static Method logEvent;
-	private static Method bytesForEagerInstrumentation;
 	/*[ENDIF] JAVA_SPEC_VERSION >= 17 */
+	private static Constructor<?> constructorEventWriter;
 	private static volatile boolean jfrClassesInitialized = false;
-	private static String jfrCMDLineOption = VM.getjfrCMDLineOption();
+	private static String jfrCMDLineOption = null;
+	// Non-null exactly when ensureJfrModuleAvailable() has run and failed.
+	private static String[] jfrModuleUnavailableMessage;
+
+	static {
+		if (VM.isJFREnabled() && VM.isJFRV2SupportEnabled()) {
+			if (ensureJfrModuleAvailable()) {
+				VM.initializeInternalJFRStructures();
+				initJFRClasses();
+			}
+		}
+	}
+
+	/**
+	 * Ensure jdk.jfr is resolved into the running module graph, loading it on
+	 * demand if the launched application never itself required it (e.g. a
+	 * --module launch, or a jcmd-triggered command with no -XX:StartFlightRecording
+	 * on the original command line).
+	 *
+	 * @return true if jdk.jfr is available, false if it could not be loaded
+	 */
+	private static boolean ensureJfrModuleAvailable() {
+		if (ModuleLayer.boot().findModule("jdk.jfr").isPresent()) {
+			return true;
+		}
+		try {
+			jdk.internal.module.Modules.loadModule("jdk.jfr");
+			return true;
+		} catch (Throwable t) {
+			jfrModuleUnavailableMessage = new String[] {
+				"Flight Recorder can not be enabled.",
+				t.toString() + "."
+			};
+			VM.disableJFRV2Support();
+			return false;
+		}
+	}
+
+	private static final class DCmdInvocation {
+		private final Method dcmdExecute;
+		private final Constructor<?> dcmdConstructor;
+
+		DCmdInvocation(Constructor<?> dcmdConstructor, Method dcmdExecute) {
+			this.dcmdConstructor = dcmdConstructor;
+			this.dcmdExecute = dcmdExecute;
+		}
+
+		Object newDCmdInstance() {
+			// Always create a new instance, otherwise last JFR command results will stay.
+			try {
+				return dcmdConstructor.newInstance();
+			} catch (ReflectiveOperationException e) {
+				throw new InternalError(e);
+			}
+		}
+
+		Method getDcmdExecute() {
+			return this.dcmdExecute;
+		}
+	}
+
+	private static DCmdInvocation dcmdStart;
+	private static DCmdInvocation dcmdStop;
+	private static DCmdInvocation dcmdConfigure;
+	private static DCmdInvocation dcmdDump;
+	private static DCmdInvocation dcmdCheck;
 
 	private static Long convertToBytes(String text) {
 		Pattern pattern = Pattern.compile("(\\d+)([gkm]b?)?", Pattern.CASE_INSENSITIVE);
@@ -123,12 +196,9 @@ final class JFRHelpers {
 	}
 
 	private static void initJFRCmdlineOptions() {
+		/*[IF (JAVA_SPEC_VERSION == 11) | (JAVA_SPEC_VERSION == 17)]*/
 		try {
-			Class<?> dcmdStartClass = Class.forName("jdk.jfr.internal.dcmd.DCmdStart");
-			Constructor<?> constructor = dcmdStartClass.getDeclaredConstructor();
-			constructor.setAccessible(true);
-			Object dcmdStartInstance = constructor.newInstance();
-
+			dcmdStart = initDCmdInvocation(dcmdStart, "jdk.jfr.internal.dcmd.DCmdStart");
 			/*[IF JAVA_SPEC_VERSION == 11]*/
 			String fileName = null;
 			String settings = null;
@@ -177,24 +247,8 @@ final class JFRHelpers {
 			}
 			/* Convert the string to a String array */
 			String[] settingsArray = new String[] { settings };
-
-			Method executeMethod = dcmdStartClass.getDeclaredMethod(
-				"execute",
-				String.class, //name
-				String[].class, //settings
-				Long.class, //delay
-				Long.class, //duration
-				Boolean.class, //disk
-				String.class, //path
-				Long.class, //maxAge
-				Long.class, //maxSize
-				Boolean.class, //dumpOnExit
-				Boolean.class //pathToGcRoots
-			);
-
-			executeMethod.setAccessible(true);
-			String results = (String) executeMethod.invoke(
-				dcmdStartInstance,
+			String results = (String) dcmdStart.getDcmdExecute().invoke(
+				dcmdStart.newDCmdInstance(),
 				null,
 				settingsArray,
 				delay,
@@ -207,26 +261,25 @@ final class JFRHelpers {
 				null
 			);
 			if (null != results) {
-				logJFR(results, 0, 2);
+				logJFR(results, LOGTAG_JFR_START_ORDINAL, LOGLEVEL_WARN_ORDINAL);
 			}
-			/*[ELSEIF JAVA_SPEC_VERSION >= 17]*/
-			Method executeMethod = dcmdStartClass.getSuperclass().getDeclaredMethod("execute", String.class, String.class, char.class);
-			executeMethod.setAccessible(true);
-
-			String[] results = (String []) executeMethod.invoke(dcmdStartInstance, "internal", jfrCMDLineOption, ',');
+			/*[ELSE] JAVA_SPEC_VERSION == 11 */
+			String[] results = (String []) dcmdStart.getDcmdExecute().invoke(
+					dcmdStart.newDCmdInstance(), "internal", jfrCMDLineOption, ',');
 			if (null != results) {
 				for (String result : results) {
-					logJFR(result, 0, 2);
+					logJFR(result, LOGTAG_JFR_START_ORDINAL, LOGLEVEL_WARN_ORDINAL);
 				}
 			}
-			/*[ENDIF] JAVA_SPEC_VERSION >= 17 */
+			/*[ENDIF] JAVA_SPEC_VERSION == 11 */
 		} catch (InvocationTargetException e) {
-			Throwable cause = e.getCause();
-			e.printStackTrace();
-			throw new InternalError(cause);
+			throw new InternalError(e.getCause());
 		} catch (Exception e) {
 			throw new InternalError(e);
 		}
+		/*[ELSE] (JAVA_SPEC_VERSION == 11) | (JAVA_SPEC_VERSION == 17) */
+		throw new InternalError("JFR support is not enabled");
+		/*[ENDIF] (JAVA_SPEC_VERSION == 11) | (JAVA_SPEC_VERSION == 17) */
 	}
 
 	/**
@@ -240,14 +293,13 @@ final class JFRHelpers {
 				logTagClass = Class.forName("jdk.jfr.internal.LogTag");
 				logLeveLClass = Class.forName("jdk.jfr.internal.LogLevel");
 				loggerClass = Class.forName("jdk.jfr.internal.Logger");
-				jfrUpCallClass = Class.forName("jdk.jfr.internal.JVMUpcalls");
+				eventWriter = Class.forName("jdk.jfr.internal.EventWriter");
 
+				Module javabase = System.class.getModule();
 				Module jdkJFR = jfrjvmClass.getModule();
-				Module systemUnnamedModule = VM.getUnnamedModuleForSystemLoader();
-				jdkJFR.implAddExports("jdk.jfr.internal", System.class.getModule());
-				jdkJFR.implAddExports("jdk.jfr.internal.handlers", systemUnnamedModule);
+				jdkJFR.implAddExports("jdk.jfr.internal", javabase);
+				jdkJFR.implAddExports("jdk.jfr.internal.dcmd", javabase);
 				jdkJFR.implAddExportsToAllUnnamed("jdk.jfr.internal.handlers");
-				VM.getUnnamedModuleForSystemLoader().implAddReads(jdkJFR);
 
 				logTagValues = (Object[])logTagClass.getDeclaredMethod("values", (Class[])null).invoke(logTagClass);
 
@@ -256,12 +308,14 @@ final class JFRHelpers {
 
 				/*[IF JAVA_SPEC_VERSION >= 17]*/
 				logEvent = loggerClass.getDeclaredMethod("logEvent", new Class[]{logLeveLClass, String[].class, boolean.class});
-				bytesForEagerInstrumentation = jfrUpCallClass.getDeclaredMethod("bytesForEagerInstrumentation", long.class, boolean.class, Class.class, byte[].class);
-				bytesForEagerInstrumentation.setAccessible(true);
 				/*[ENDIF] JAVA_SPEC_VERSION >= 17 */
 
+				/*[IF JAVA_SPEC_VERSION == 17]*/
+				constructorEventWriter = eventWriter.getDeclaredConstructor(long.class, long.class, long.class, long.class, boolean.class);
+				constructorEventWriter.setAccessible(true);
+				/*[ENDIF] JAVA_SPEC_VERSION == 17 */
+
 				Unsafe.getUnsafe().ensureClassInitialized(jfrjvmClass);
-				Unsafe.getUnsafe().ensureClassInitialized(jfrUpCallClass);
 				Unsafe.getUnsafe().ensureClassInitialized(Class.forName("jdk.jfr.events.AbstractJDKEvent"));
 				jfrClassesInitialized = true;
 			} catch (ReflectiveOperationException e) {
@@ -309,11 +363,17 @@ final class JFRHelpers {
 	/*[ENDIF] JAVA_SPEC_VERSION >= 17 */
 
 	/*[IF JAVA_SPEC_VERSION == 17]*/
-	private static byte[] transformClassAndInvokebytesForEagerInstrumentation(long traceId, boolean forceInstrumentation, Class<?> superClass, byte[] oldBytes, boolean addMethods) throws ReflectiveOperationException {
-		oldBytes = JFRClassTransformer.transformClass(oldBytes, addMethods);
-		return (byte[])bytesForEagerInstrumentation.invoke(null, traceId, forceInstrumentation, superClass, oldBytes);
+	private static Object constructorEventWriter(long startPos, long maxPos, long startPosAddress, long threadID, boolean valid) {
+		try {
+			return constructorEventWriter.newInstance(startPos, maxPos, startPosAddress, threadID, valid);
+		} catch (Throwable t) {
+			t.printStackTrace();
+			throw new RuntimeException(t);
+		}
 	}
+	/*[ENDIF] JAVA_SPEC_VERSION == 17 */
 
+	/*[IF JAVA_SPEC_VERSION == 17]*/
 	private static List<?> transformToList(Object[] array) {
 		if (array == null) {
 			return Collections.emptyList();
@@ -323,9 +383,12 @@ final class JFRHelpers {
 	/*[ENDIF] JAVA_SPEC_VERSION == 17 */
 
 	private static void initJFRv2() {
-		if (!VM.isJFREnabled()) {
+		if (!VM.isJFREnabled() || !VM.isJFRV2SupportEnabled()) {
 			return;
 		}
+
+		jfrCMDLineOption = VM.getjfrCMDLineOption();
+		// JFR support is enabled with V2 implementation.
 		if (null != jfrCMDLineOption) {
 			initJFRClasses();
 			initJFRCmdlineOptions();
@@ -333,10 +396,10 @@ final class JFRHelpers {
 	}
 
 	static void initJFR() {
-		if (!VM.isJFREnabled()) {
+		if (!VM.isJFREnabled() || VM.isJFRV2SupportEnabled()) {
 			return;
 		}
-
+		// JFR support is enabled with V1 implementation.
 		if (VM.isStartFlightRecordingSpecified()) {
 			String filenameStr = VM.getJfrRecordingFileName();
 			String delayStr = VM.getJfrDelay();
@@ -414,4 +477,182 @@ final class JFRHelpers {
 		stopThread.setDaemon(true);
 		stopThread.start();
 	}
+
+	/*[IF (JAVA_SPEC_VERSION == 11) | (JAVA_SPEC_VERSION == 17) ]*/
+	private static DCmdInvocation initDCmdInvocation(DCmdInvocation dcmdInvocation, String className) {
+		// No synchronization overhead, it is okay to initialize dcmdInvocation more than once.
+		if (dcmdInvocation == null) {
+			try {
+				Class<?> dcmdClass = Class.forName(className);
+				Constructor<?> dcmdConstructor = dcmdClass.getDeclaredConstructor();
+				dcmdConstructor.setAccessible(true);
+				Method dcmdExecute;
+				if (className.equals("jdk.jfr.internal.dcmd.DCmdConfigure")) {
+					// DCmdConfigure doesn't implement execute(ArgumentParser parser)
+					dcmdExecute = dcmdClass.getDeclaredMethod(
+							"execute",
+							boolean.class, // verbose
+							String.class, // repositoryPath
+							String.class, // dumpPath
+							Integer.class, // stackDepth
+							Long.class, // globalBufferCount
+							Long.class, // globalBufferSize
+							Long.class, // threadBufferSize
+							Long.class, // memorySize
+							Long.class, // maxChunkSize
+							Boolean.class // sampleThreads
+							);
+				} else
+				/*[IF JAVA_SPEC_VERSION == 11]*/
+				if (className.equals("jdk.jfr.internal.dcmd.DCmdStart")) {
+					dcmdExecute = dcmdClass.getDeclaredMethod(
+							"execute",
+							String.class, // name
+							String[].class, // settings
+							Long.class, // delay
+							Long.class, // duration
+							Boolean.class, // disk
+							String.class, // path
+							Long.class, // maxAge
+							Long.class, // maxSize
+							Boolean.class, // dumpOnExit
+							Boolean.class // pathToGcRoots
+							);
+				} else
+				/*[ENDIF] JAVA_SPEC_VERSION == 11 */
+				{
+					dcmdExecute = dcmdClass.getSuperclass().getDeclaredMethod(
+							"execute",
+							String.class, // source
+							String.class, // arg
+							char.class // delimiter
+							);
+				}
+				dcmdExecute.setAccessible(true);
+				dcmdInvocation = new DCmdInvocation(dcmdConstructor, dcmdExecute);
+			} catch (Exception e) {
+				throw new InternalError(e);
+			}
+		}
+		return dcmdInvocation;
+	}
+	/*[ENDIF] (JAVA_SPEC_VERSION == 11) | (JAVA_SPEC_VERSION == 17) */
+
+	/*[IF JAVA_SPEC_VERSION == 17]*/
+	/**
+	 * Get the message describing why Flight Recorder could not be enabled.
+	 *
+	 * @return the message lines, or null if jdk.jfr was available
+	 */
+	public static String[] getJFRModuleUnavailableMessage() {
+		return jfrModuleUnavailableMessage;
+	}
+
+	/**
+	 * Invoke jdk.jfr.internal.dcmd.DCmdStart.execute().
+	 *
+	 * @param execArgs arguments separated by ','
+	 * @return A string array returned from DCmdStart.execute()
+	 */
+	public static String[] doJFRDCmdStartExecute(String execArgs) {
+		dcmdStart = initDCmdInvocation(dcmdStart, "jdk.jfr.internal.dcmd.DCmdStart");
+		try {
+			return (String[]) dcmdStart.getDcmdExecute().invoke(dcmdStart.newDCmdInstance(), "internal", execArgs, ',');
+		} catch (InvocationTargetException e) {
+			throw new InternalError(e.getCause());
+		} catch (Exception e) {
+			throw new InternalError(e);
+		}
+	}
+
+	/**
+	 * Invoke jdk.jfr.internal.dcmd.DCmdStop.execute().
+	 *
+	 * @param execArgs arguments separated by ','
+	 * @return A string array returned from DCmdStop.execute()
+	 */
+	public static String[] doJFRDCmdStopExecute(String execArgs) {
+		dcmdStop = initDCmdInvocation(dcmdStop, "jdk.jfr.internal.dcmd.DCmdStop");
+		try {
+			return (String[]) dcmdStop.getDcmdExecute().invoke(dcmdStop.newDCmdInstance(), "internal", execArgs, ',');
+		} catch (InvocationTargetException e) {
+			throw new InternalError(e.getCause());
+		} catch (Exception e) {
+			throw new InternalError(e);
+		}
+	}
+
+	/**
+	 * Invoke jdk.jfr.internal.dcmd.DCmdConfigure.execute().
+	 *
+	 * @param verbose print verbose output
+	 * @param repositoryPath the repository path
+	 * @param dumpPath the dump path when fatal error
+	 * @param stackDepth the stack trace depth
+	 * @param globalBufferCount the number of global buffers
+	 * @param globalBufferSize the size of global buffers
+	 * @param threadBufferSize the size of thread buffer
+	 * @param memorySize the memory size
+	 * @param maxChunkSize the chunk size threshold that a new one is to be created
+	 * @param sampleThreads if thread sampling is to be enabled
+	 * @return A string array returned from DCmdConfigure.execute()
+	 */
+	public static String[] doJFRDCmdConfigureExecute(
+			boolean verbose, String repositoryPath, String dumpPath, Integer stackDepth, Long globalBufferCount,
+			Long globalBufferSize, Long threadBufferSize, Long memorySize, Long maxChunkSize, Boolean sampleThreads) {
+		dcmdConfigure = initDCmdInvocation(dcmdConfigure, "jdk.jfr.internal.dcmd.DCmdConfigure");
+		try {
+			return (String[]) dcmdConfigure.getDcmdExecute().invoke(
+					dcmdConfigure.newDCmdInstance(),
+					verbose,
+					repositoryPath,
+					dumpPath,
+					stackDepth,
+					globalBufferCount,
+					globalBufferSize,
+					threadBufferSize,
+					memorySize,
+					maxChunkSize,
+					sampleThreads);
+		} catch (InvocationTargetException e) {
+			throw new InternalError(e.getCause());
+		} catch (Exception e) {
+			throw new InternalError(e);
+		}
+	}
+
+	/**
+	 * Invoke jdk.jfr.internal.dcmd.DCmdDump.execute().
+	 *
+	 * @param execArgs arguments separated by ','
+	 * @return A string array returned from DCmdDump.execute()
+	 */
+	public static String[] doJFRDCmdDumpExecute(String execArgs) {
+		dcmdDump = initDCmdInvocation(dcmdDump, "jdk.jfr.internal.dcmd.DCmdDump");
+		try {
+			return (String[]) dcmdDump.getDcmdExecute().invoke(dcmdDump.newDCmdInstance(), "internal", execArgs, ',');
+		} catch (InvocationTargetException e) {
+			throw new InternalError(e.getCause());
+		} catch (Exception e) {
+			throw new InternalError(e);
+		}
+	}
+
+	/**
+	 * Invoke jdk.jfr.internal.dcmd.DCmdCheck.execute().
+	 *
+	 * @param execArgs arguments separated by ','
+	 * @return A string array returned from DCmdCheck.execute()
+	 */
+	public static String[] doJFRDCmdCheckExecute(String execArgs) {
+		dcmdCheck = initDCmdInvocation(dcmdCheck, "jdk.jfr.internal.dcmd.DCmdCheck");
+		try {
+			return (String[]) dcmdCheck.getDcmdExecute().invoke(dcmdCheck.newDCmdInstance(), "internal", execArgs, ',');
+		} catch (InvocationTargetException e) {
+			throw new InternalError(e.getCause());
+		} catch (Exception e) {
+			throw new InternalError(e);
+		}
+	}
+	/*[ENDIF] JAVA_SPEC_VERSION == 17 */
 }

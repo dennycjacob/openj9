@@ -37,6 +37,7 @@ typedef J9::TransformUtil TransformUtilConnector;
 
 #include "optimizer/OMRTransformUtil.hpp"
 #include "optimizer/Optimization.hpp"
+#include "control/Recompilation.hpp"
 #include "control/RecompilationInfo.hpp"
 
 namespace TR {
@@ -53,6 +54,7 @@ public:
     static TR::TreeTop *generateRetranslateCallerWithPrepTrees(TR::Node *node, TR_PersistentMethodInfo::InfoBits reason,
         TR::Compilation *comp);
     static int32_t getLoopNestingDepth(TR::Compilation *comp, TR::Block *block);
+    static TR::Block *insertColdPathCounterRecompilation(TR::Compilation *comp, TR::Block *block);
     static bool foldFinalFieldsIn(TR_OpaqueClassBlock *clazz, const char *className, int32_t classNameLength,
         bool isStatic, TR::Compilation *comp);
 
@@ -343,6 +345,19 @@ public:
      * \return true if it's possible in general to fold, false otherwise
      */
     static bool canDoGuardedStaticFinalFieldFolding(TR::Compilation *comp);
+
+    /**
+     * \brief
+     *    Determine whether guarded static final field folding should be done
+     *    early (during inlining) when possible.
+     *
+     *    The result is determined once for the entire process, so a result of
+     *    true does not mean that guarded static final field folding is possible
+     *    in the current compilation.
+     *
+     * \return true if an effort should be made to fold static final fields early
+     */
+    static bool enableEarlyGuardedStaticFinalFieldFolding();
 
     /**
      * \brief

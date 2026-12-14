@@ -843,6 +843,30 @@ def build_all() {
 }
 
 /*
+ * Helper function to create a badge summary.
+ * Try new method first (badge plugin v3.583+), fallback to deprecated method for older versions.
+ */
+def createBadgeSummary(iconName) {
+    if (manager.metaClass.respondsTo(manager, 'addSummary', String)) {
+        return manager.addSummary(iconName)
+    }
+    return manager.createSummary(iconName)
+}
+
+/*
+ * Helper function to append text to a badge summary.
+ * Try new method first, fallback to deprecated method for older versions.
+ */
+def appendSummaryText(summary, text) {
+    if (summary.metaClass.respondsTo(summary, 'setText', String)) {
+        def currentText = summary.getText() ?: ""
+        summary.setText(currentText + text)
+    } else {
+        summary.appendText(text, false)
+    }
+}
+
+/*
  * Adds status badges for the given downstream build.
  */
 def add_badges(downstreamBuilds) {
@@ -895,8 +919,9 @@ def add_summary_badge(downstreamBuilds) {
 
     summaryText += "</table>"
 
-    // add summary badge
-    manager.createSummary("plugin.png").appendText(summaryText)
+    // add summary badge using helper functions
+    def summary = createBadgeSummary("plugin.png")
+    appendSummaryText(summary, summaryText)
 }
 
 return this

@@ -21,90 +21,22 @@ OpenJDK Assembly Exception [2].
 
 SPDX-License-Identifier: EPL-2.0 OR Apache-2.0 OR GPL-2.0-only WITH Classpath-exception-2.0 OR GPL-2.0-only WITH OpenJDK-assembly-exception-1.0
 -->
-<project name="jfr" default="build" basedir=".">
-	<taskdef resource="net/sf/antcontrib/antlib.xml" />
+<project name="jfr" default="build" basedir="."
+	xmlns:if="ant:if"
+	xmlns:unless="ant:unless">
 	<description>
 		Build cmdLineTests_jfr
 	</description>
 
 	<import file="${TEST_ROOT}/functional/cmdLineTests/buildTools.xml" />
 
-	<!-- Liberty runtime properties. -->
-	<property name="liberty.version" value="24.0.0.1"/>
-	<property name="liberty.url" value="https://public.dhe.ibm.com/ibmdl/export/pub/software/openliberty/runtime/release/${liberty.version}/openliberty-${liberty.version}.zip"/>
-	<property name="liberty.zip" value="openliberty-runtime.zip"/>
-	<property name="liberty.sha1" value="c59edb53e8e88e674b67f0941e1abfc30eb0cd49"/>
-
-	<!-- Download Liberty runtime using curl with retry (following AQA test pattern). -->
-	<target name="getLibertyRuntime" depends="init">
-		<if>
-			<available file="${liberty.zip}" type="file"/>
-			<then>
-				<echo message="${liberty.zip} exists. Hence, not downloading it."/>
-			</then>
-			<else>
-				<var name="curl_options" value="-Lks -C - ${liberty.url} -o ${liberty.zip}"/>
-				<retry retrycount="3">
-					<sequential>
-						<echo message="curl ${curl_options}"/>
-						<exec executable="curl" failonerror="true">
-							<arg line="${curl_options}"/>
-						</exec>
-					</sequential>
-				</retry>
-				<echo message="Liberty runtime downloaded successfully."/>
-			</else>
-		</if>
-
-		<!-- Verify SHA1 checksum (skip on z/OS due to I/O issues with checksum task). -->
-		<if>
-			<contains string="${SPEC}" substring="zos"/>
-			<then>
-				<echo message="Skipping Liberty runtime checksum verification on z/OS."/>
-			</then>
-			<else>
-				<checksum file="${liberty.zip}" algorithm="SHA1" property="${liberty.sha1}" verifyproperty="liberty.checksum.verified"/>
-				<if>
-					<equals arg1="${liberty.checksum.verified}" arg2="true"/>
-					<then>
-						<echo message="Liberty runtime checksum verified successfully."/>
-					</then>
-					<else>
-						<fail message="Liberty runtime checksum verification failed. Expected SHA1: ${liberty.sha1}"/>
-					</else>
-				</if>
-			</else>
-		</if>
-	</target>
-
-	<!-- Extract Liberty runtime after download. -->
-	<target name="extractLiberty" depends="getLibertyRuntime">
-		<condition property="liberty.extracted">
-			<available file="${LIB_DIR}/wlp" type="dir"/>
-		</condition>
-		<if>
-			<not>
-				<isset property="liberty.extracted"/>
-			</not>
-			<then>
-				<echo message="Extracting Liberty runtime to ${LIB_DIR}."/>
-				<mkdir dir="${LIB_DIR}"/>
-				<unzip src="${liberty.zip}" dest="${LIB_DIR}"/>
-				<echo message="Setting execute permissions on Liberty scripts."/>
-				<chmod dir="${LIB_DIR}/wlp/bin" perm="755" includes="*"/>
-				<echo message="Liberty runtime extracted successfully."/>
-			</then>
-			<else>
-				<echo message="Liberty runtime already extracted: ${LIB_DIR}/wlp."/>
-			</else>
-		</if>
-	</target>
-
 	<!-- Set properties for this build. -->
 	<property name="DEST" value="${BUILD_ROOT}/functional/cmdLineTests/jfr" />
 	<property name="src" location="src" />
+	<property name="TestUtilities" location="../../TestUtilities/src" />
 	<property name="build" location="bin" />
 
+	<!-- Define jfrEnabled early. -->
 	<condition property="jfrEnabled">
 		<and>
 			<contains string="${TEST_FLAG}" substring="JFR" />
@@ -114,6 +46,28 @@ SPDX-License-Identifier: EPL-2.0 OR Apache-2.0 OR GPL-2.0-only WITH Classpath-ex
 			</not>
 		</and>
 	</condition>
+
+	<!-- Liberty runtime dependency. -->
+	<property name="LIB" value="liberty_runtime"/>
+	<import file="${TEST_ROOT}/TKG/scripts/getDependencies.xml"/>
+
+	<!-- Extract Liberty runtime from TKG dependency cache. -->
+	<target name="extractLiberty" depends="init,getDependentLibs" if="jfrEnabled">
+		<condition property="liberty.extracted">
+			<available file="${LIB_DIR}/wlp" type="dir"/>
+		</condition>
+
+		<!-- Extract if not already extracted. -->
+		<sequential unless:set="liberty.extracted">
+			<echo message="Extracting Liberty runtime to ${LIB_DIR}."/>
+			<mkdir dir="${LIB_DIR}"/>
+			<unzip src="${LIB_DIR}/liberty_runtime.zip" dest="${LIB_DIR}"/>
+			<echo message="Setting execute permissions on Liberty scripts."/>
+			<chmod dir="${LIB_DIR}/wlp/bin" perm="755" includes="*"/>
+			<echo message="Liberty runtime extracted successfully."/>
+		</sequential>
+		<echo message="Liberty runtime already extracted: ${LIB_DIR}/wlp." if:set="liberty.extracted"/>
+	</target>
 
 	<target name="init">
 		<mkdir dir="${DEST}" />
@@ -130,6 +84,10 @@ SPDX-License-Identifier: EPL-2.0 OR Apache-2.0 OR GPL-2.0-only WITH Classpath-ex
 		<javac srcdir="${src}" destdir="${build}" debug="true" fork="true" executable="${compiler.javac}" includeAntRuntime="false" encoding="ISO-8859-1">
 			<compilerarg line="--add-exports java.base/com.ibm.oti.vm=ALL-UNNAMED" />
 			<src path="${src}" />
+			<src path="${TestUtilities}" />
+			<classpath>
+				<pathelement location="${LIB_DIR}/testng.jar" />
+			</classpath>
 		</javac>
 	</target>
 

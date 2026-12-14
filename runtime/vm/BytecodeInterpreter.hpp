@@ -23,17 +23,6 @@
 #if !defined(BYTECODEINTERPRETER_HPP_)
 #define BYTECODEINTERPRETER_HPP_
 
-#if JAVA_SPEC_VERSION >= 21
-#include <errno.h>
-#if defined(WIN32)
-/* Ignore the definition of UDATA as it is defined in <windows.h>. */
-#define UDATA UDATA_win32_
-#include <windows.h>
-#undef UDATA /* This is safe because our UDATA is a typedef rather than a macro. */
-#include <winsock2.h>
-#endif /* defined(WIN32) */
-#endif /* JAVA_SPEC_VERSION >= 21 */
-
 #include "bcnames.h"
 #define FFI_BUILDING /* Needed on Windows to link libffi statically */
 #include "ffi.h"
@@ -79,6 +68,7 @@
 #include "LayoutFFITypeHelpers.hpp"
 #endif /* JAVA_SPEC_VERSION >= 16 */
 #if JAVA_SPEC_VERSION >= 21
+#include "ForeignCallHelpers.hpp"
 #include "ContinuationHelpers.hpp"
 #endif /* JAVA_SPEC_VERSION >= 21 */
 #if JAVA_SPEC_VERSION >= 24
@@ -191,10 +181,14 @@ private:
 #endif
 	MM_ObjectAllocationAPI _objectAllocate;
 	MM_ObjectAccessBarrierAPI _objectAccessBarrier;
+#if JAVA_SPEC_VERSION >= 24
+	const bool _pinningSupportEnabled;
+#endif /* JAVA_SPEC_VERSION >= 24 */
 
 protected:
 
 public:
+
 
 /*
  * Function members
@@ -1211,7 +1205,7 @@ obj:
 			rc = objectMonitorEnterNonBlocking(_currentThread, obj);
 			if (J9_OBJECT_MONITOR_BLOCKING == rc) {
 #if JAVA_SPEC_VERSION >= 24
-				if (VM_ContinuationHelpers::isYieldableVirtualThread(_currentThread)) {
+				if (_pinningSupportEnabled && VM_ContinuationHelpers::isYieldableVirtualThread(_currentThread)) {
 					/* Try to yield the virtual thread if it will be blocked. */
 					updateVMStruct(REGISTER_ARGS);
 					rc = preparePinnedVirtualThreadForUnmount(_currentThread, obj, false);
@@ -1225,7 +1219,7 @@ obj:
 			}
 		}
 #if JAVA_SPEC_VERSION >= 24
-		if (rc == (UDATA)obj) {
+		if (_pinningSupportEnabled && (rc == (UDATA)obj)) {
 			J9VMContinuation *continuation = _currentThread->currentContinuation;
 			if (NULL != continuation) {
 				if (J9_ARE_ALL_BITS_SET(continuation->runtimeFlags, J9VM_CONTINUATION_RUNTIMEFLAG_JVMTI_CONTENDED_MONITOR_ENTER_RECORDED)) {
@@ -1728,30 +1722,6 @@ obj:
 		J9ROMMethod *romMethod = J9_ROM_METHOD_FROM_RAM_METHOD(_sendMethod);
 		if (romMethod->modifiers & J9AccAbstract) {
 			exception = J9VMCONSTANTPOOL_JAVALANGABSTRACTMETHODERROR;
-			/* If the method class is an interface, do the special checks to throw the correct error */
-			J9Class *methodClass = J9_CLASS_FROM_METHOD(_sendMethod);
-			if (J9ROMCLASS_IS_INTERFACE(methodClass->romClass)) {
-				J9Method *method = (J9Method*)javaLookupMethod(
-						_currentThread,
-						J9OBJECT_CLAZZ(_currentThread, *(j9object_t*)_arg0EA),
-						&romMethod->nameAndSignature,
-						NULL,
-						J9_LOOK_VIRTUAL | J9_LOOK_NO_THROW | J9_LOOK_INVOKE_INTERFACE);
-				if (NULL != method) {
-					U_32 modifiers = J9_ROM_METHOD_FROM_RAM_METHOD(method)->modifiers;
-					/* Finding a public method means it is necessarily abstract (this function only handles exceptional cases) */
-					if (J9_ARE_NO_BITS_SET(modifiers, J9AccPublic)) {
-						/* Starting with JDK11, private methods expressly do not override any methods from
-						 * superclass/superinterfaces, so AbstractMethodError is the correct error to throw.
-						 * For default or protected methods or JDK levels prior to 11, throw IllegalAccessError.
-						 */
-						if ((J2SE_VERSION(_vm) < J2SE_V11) || (J9_ARE_NO_BITS_SET(modifiers, J9AccPrivate))) {
-							exception = J9VMCONSTANTPOOL_JAVALANGILLEGALACCESSERROR;
-							_sendMethod = method;
-						}
-					}
-				}
-			}
 		}
 		updateVMStruct(REGISTER_ARGS);
 		j9object_t detailMessage = methodToString(_currentThread, _sendMethod);
@@ -3041,7 +3011,7 @@ done:
 		{
 			if (VM_ObjectMonitor::getMonitorForNotify(_currentThread, receiver, &monitorPtr, true)) {
 #if JAVA_SPEC_VERSION >= 24
-				if (J9_ARE_ANY_BITS_SET(_vm->extendedRuntimeFlags3, J9_EXTENDED_RUNTIME3_YIELD_PINNED_CONTINUATION)) {
+				if (_pinningSupportEnabled) {
 					j9objectmonitor_t lock = 0;
 					j9objectmonitor_t *lockEA = NULL;
 					J9ObjectMonitor *objectMonitor = NULL;
@@ -3149,24 +3119,6 @@ done:
 		returnSingleFromINL(REGISTER_ARGS, (isValue ? 1 : 0), 1);
 		return EXECUTE_BYTECODE;
 	}
-
-	/* java.lang.Class: public native boolean isIdentity(); */
-	VMINLINE VM_BytecodeAction
-	inlClassIsIdentity(REGISTER_ARGS_LIST)
-	{
-		J9Class *receiverClazz = J9VM_J9CLASS_FROM_HEAPCLASS(_currentThread, *(j9object_t*)_sp);
-		returnSingleFromINL(REGISTER_ARGS, J9_IS_J9CLASS_IDENTITY(receiverClazz), 1);
-		return EXECUTE_BYTECODE;
-	}
-
-	/* java.lang.J9VMInternals: positiveOnlyHashcodes() */
-	VMINLINE VM_BytecodeAction
-	inlPositiveOnlyHashcodes(REGISTER_ARGS_LIST)
-	{
-		bool positiveOnlyHashcodes = J9_ARE_ANY_BITS_SET(_vm->extendedRuntimeFlags, J9_EXTENDED_RUNTIME_POSITIVE_HASHCODE);
-		returnSingleFromINL(REGISTER_ARGS, positiveOnlyHashcodes, 0);
-		return EXECUTE_BYTECODE;
-	}
 #endif /* defined(J9VM_OPT_VALHALLA_VALUE_TYPES) */
 
 #if (JAVA_SPEC_VERSION >= 20) || defined(J9VM_OPT_VALHALLA_VALUE_TYPES)
@@ -3223,15 +3175,20 @@ done:
 		if (isArray) {
 			/* OR in the required Sun bits */
 			modifiers |= (J9AccAbstract | J9AccFinal);
-
+		}
 #if defined(J9VM_OPT_VALHALLA_VALUE_TYPES)
-			if (J9_IS_CLASSFILE_OR_ROMCLASS_VALUETYPE_VERSION(romClass)
-				&& J9_ARE_ANY_BITS_SET(_vm->extendedRuntimeFlags2, J9_EXTENDED_RUNTIME2_ENABLE_PREVIEW)
+		if (J9_ARE_ANY_BITS_SET(_vm->extendedRuntimeFlags2, J9_EXTENDED_RUNTIME2_ENABLE_PREVIEW)) {
+			if ((!J9_IS_J9CLASS_VALUETYPE(receiverClazz)
+					&& !J9ROMCLASS_IS_INTERFACE(romClass)
+					&& !J9ROMCLASS_IS_PRIMITIVE_TYPE(romClass))
+					|| isArray
 			) {
 				modifiers |= J9AccClassHasIdentity;
 			}
-#endif /* defined(J9VM_OPT_VALHALLA_VALUE_TYPES) */
+		} else {
+			modifiers &= ~J9AccClassHasIdentity;
 		}
+#endif /* defined(J9VM_OPT_VALHALLA_VALUE_TYPES) */
 		returnSingleFromINL(REGISTER_ARGS, modifiers, 1);
 		return EXECUTE_BYTECODE;
 	}
@@ -3414,7 +3371,17 @@ done:
 		j9object_t obj = *(j9object_t*)_sp;
 		/* Caller has null-checked obj already */
 		_pc += 3;
+#if defined(J9VM_OPT_VALHALLA_VALUE_TYPES)
+		Assert_VM_mustHaveVMAccess(_currentThread);
+		bool oomOccurred = false;
+		I_32 hashValue = VM_ObjectHash::inlineObjectHashCode(_vm, obj, &oomOccurred);
+		if (oomOccurred) {
+			return THROW_NATIVE_OOM;
+		}
+		*(I_32*)_sp = hashValue;
+#else /* defined(J9VM_OPT_VALHALLA_VALUE_TYPES) */
 		*(I_32*)_sp = VM_ObjectHash::inlineObjectHashCode(_vm, obj);
+#endif /* defined(J9VM_OPT_VALHALLA_VALUE_TYPES) */
 		return EXECUTE_BYTECODE;
 	}
 
@@ -4567,6 +4534,73 @@ done:
 
 		return rc;
 	}
+
+	/* jdk.internal.misc.Unsafe: public native boolean isFlatField(Field field); */
+	VMINLINE VM_BytecodeAction
+	inlUnsafeIsFlatField(REGISTER_ARGS_LIST)
+	{
+		j9object_t field = *(j9object_t*)_sp;
+		VM_BytecodeAction rc = EXECUTE_BYTECODE;
+
+		updateVMStruct(REGISTER_ARGS);
+		buildInternalNativeStackFrame(REGISTER_ARGS);
+
+		if (NULL == field) {
+			rc = THROW_NPE;
+		} else {
+			J9JNIFieldID *fieldID = _vm->reflectFunctions.idFromFieldObject(_currentThread, NULL, field);
+			if (VM_VMHelpers::exceptionPending(_currentThread)) {
+				rc = GOTO_THROW_CURRENT_EXCEPTION;
+			} else {
+				I_32 result = false;
+				if (J9ROMFIELD_IS_NULL_RESTRICTED(fieldID->field)) {
+					result = (I_32)isFlattenableFieldFlattened(fieldID->declaringClass, fieldID->field);
+				}
+				restoreInternalNativeStackFrame(REGISTER_ARGS);
+				returnSingleFromINL(REGISTER_ARGS, result, 2);
+			}
+		}
+
+		return rc;
+	}
+
+	/* jdk.internal.misc.Unsafe: public native boolean isFlatPayloadBinary(Class<?> valueType); */
+	VMINLINE VM_BytecodeAction
+	inlUnsafeIsFlatPayloadBinary(REGISTER_ARGS_LIST)
+	{
+		j9object_t cls = *(j9object_t *)_sp;
+		I_32 result = (I_32)TRUE;
+		if (NULL != cls) {
+			J9Class *clazz = J9VM_J9CLASS_FROM_HEAPCLASS(_currentThread, cls);
+#if defined(J9VM_OPT_VALHALLA_FLATTENABLE_VALUE_TYPES)
+			if (J9CLASS_HAS_REFERENCES(clazz)) {
+				result = (I_32)FALSE;
+			}
+#else /* defined(J9VM_OPT_VALHALLA_FLATTENABLE_VALUE_TYPES) */
+			if (J9ROMCLASS_IS_PRIMITIVE_TYPE(clazz->romClass)) {
+				/* result = (I_32)TRUE; */
+			} else if (J9_IS_J9CLASS_VALUETYPE(clazz)) {
+				J9ROMFieldWalkState fieldWalkState;
+				J9ROMFieldShape *field = romFieldsStartDo(clazz->romClass, &fieldWalkState);
+				while (NULL != field) {
+					if (J9_ARE_NO_BITS_SET(field->modifiers, J9AccStatic)) {
+						J9UTF8 *sig = J9ROMFIELDSHAPE_SIGNATURE(field);
+						U_8 firstChar = J9UTF8_DATA(sig)[0];
+						if (('L' == firstChar) || ('[' == firstChar)) {
+							result = (I_32)FALSE;
+							break;
+						}
+					}
+					field = romFieldsNextDo(&fieldWalkState);
+				}
+			}
+#endif /* defined(J9VM_OPT_VALHALLA_FLATTENABLE_VALUE_TYPES) */
+		}
+
+		returnSingleFromINL(REGISTER_ARGS, result, 2);
+		return EXECUTE_BYTECODE;
+	}
+
 #endif /* defined(J9VM_OPT_VALHALLA_VALUE_TYPES) */
 #if defined(J9VM_OPT_VALHALLA_FLATTENABLE_VALUE_TYPES)
 	/* jdk.internal.misc.Unsafe: public native <V> V getFlatValue(Object obj, long offset, int layoutKind, Class<?> clz); */
@@ -4675,36 +4709,6 @@ done:
 		returnSingleFromINL(REGISTER_ARGS, result, 2);
 		return EXECUTE_BYTECODE;
 	}
-
-	/* jdk.internal.misc.Unsafe: public native boolean isFlatField(Field field); */
-	VMINLINE VM_BytecodeAction
-	inlUnsafeIsFlatField(REGISTER_ARGS_LIST)
-	{
-		j9object_t field = *(j9object_t*)_sp;
-		VM_BytecodeAction rc = EXECUTE_BYTECODE;
-
-		updateVMStruct(REGISTER_ARGS);
-		buildInternalNativeStackFrame(REGISTER_ARGS);
-
-		if (NULL == field) {
-			rc = THROW_NPE;
-		} else {
-			J9JNIFieldID *fieldID = _vm->reflectFunctions.idFromFieldObject(_currentThread, NULL, field);
-			if (VM_VMHelpers::exceptionPending(_currentThread)) {
-				rc = GOTO_THROW_CURRENT_EXCEPTION;
-			} else {
-				I_32 result = false;
-				if (J9ROMFIELD_IS_NULL_RESTRICTED(fieldID->field)) {
-					result = (I_32)isFlattenableFieldFlattened(fieldID->declaringClass, fieldID->field);
-				}
-				restoreInternalNativeStackFrame(REGISTER_ARGS);
-				returnSingleFromINL(REGISTER_ARGS, result, 2);
-			}
-		}
-
-		return rc;
-	}
-
 	VMINLINE VM_BytecodeAction
 	inlUnsafeIsFieldAtOffsetFlattened(REGISTER_ARGS_LIST)
 	{
@@ -4733,24 +4737,6 @@ done:
 		}
 
 		returnSingleFromINL(REGISTER_ARGS, isFlattened, 4);
-		return EXECUTE_BYTECODE;
-	}
-
-	/* jdk.internal.misc.Unsafe: public native boolean isFlatPayloadBinary(Class<?> valueType); */
-	VMINLINE VM_BytecodeAction
-	inlUnsafeIsFlatPayloadBinary(REGISTER_ARGS_LIST)
-	{
-		j9object_t cls = *(j9object_t*)_sp;
-
-		I_32 result = (I_32)FALSE;
-		if (NULL != cls) {
-			J9Class *clazz = J9VM_J9CLASS_FROM_HEAPCLASS(_currentThread, cls);
-			if (!J9CLASS_HAS_REFERENCES(clazz)) {
-				result = (I_32)TRUE;
-			}
-		}
-
-		returnSingleFromINL(REGISTER_ARGS, result, 2);
 		return EXECUTE_BYTECODE;
 	}
 
@@ -5506,7 +5492,11 @@ done:
 	}
 
 #if JAVA_SPEC_VERSION >= 16
-#if JAVA_SPEC_VERSION >= 24
+#if JAVA_SPEC_VERSION >= 25
+	/* openj9.internal.foreign.abi.InternalDowncallHandler:
+	 * private native long invokeNative(int capturedCallStateMask, Object returnStateMemBase, Object[] bases, long[] offsets, boolean isInCriticalDownCall, long returnStateMemAddr, long returnStructMemAddr, long functionAddr, long calloutThunk, long[] argValues);
+	 */
+#elif JAVA_SPEC_VERSION >= 24
 	/* openj9.internal.foreign.abi.InternalDowncallHandler:
 	 * private native long invokeNative(Object returnStateMemBase, Object[] bases, long[] offsets, boolean isInCriticalDownCall, long returnStateMemAddr, long returnStructMemAddr, long functionAddr, long calloutThunk, long[] argValues);
 	 */
@@ -5551,10 +5541,17 @@ done:
 		UDATA *returnStorage = &(_currentThread->returnValue);
 		U_64 *ffiArgs = _currentThread->ffiArgs;
 		U_64 sFfiArgs[16];
+#if JAVA_SPEC_VERSION >= 21
+		I_32 capturedCallStateMask = DowncallCapturableState::J9_CAPTURE_ALL_STATES;
+#endif /* JAVA_SPEC_VERSION >= 21 */
 #if JAVA_SPEC_VERSION >= 22
 #if JAVA_SPEC_VERSION >= 24
+#if JAVA_SPEC_VERSION >= 25
+		UDATA argSlots = 15;
+#else /* JAVA_SPEC_VERSION >= 25 */
 		UDATA argSlots = 14;
-		UDATA returnStateMemAddr;
+#endif /* JAVA_SPEC_VERSION >= 25 */
+		UDATA returnStateMemAddr = 0;
 		j9object_t returnStateMemBase = NULL;
 #else /* JAVA_SPEC_VERSION >= 24 */
 		UDATA argSlots = 13;
@@ -5597,6 +5594,9 @@ done:
 		} else {
 			returnState = (I_32 *)returnStateMemAddr;
 		}
+#if JAVA_SPEC_VERSION >= 25
+		capturedCallStateMask = *(I_32 *)(_sp + 13); /* capturedCallStateMask */
+#endif /* JAVA_SPEC_VERSION >= 25 */
 #else /* JAVA_SPEC_VERSION >= 24 */
 		returnState = (I_32 *)(UDATA)*(I_64 *)(_sp + 7); /* returnStateMemAddr */
 #endif /* JAVA_SPEC_VERSION >= 24 */
@@ -5740,11 +5740,21 @@ done:
 			VM_VMAccess::inlineExitVMToJNI(_currentThread);
 		}
 		VM_VMHelpers::beforeJNICall(_currentThread);
+
+#if JAVA_SPEC_VERSION >= 25
+		ForeignCallHelpers::restoreCapturedCallState(returnState, capturedCallStateMask);
+#endif /* JAVA_SPEC_VERSION >= 25 */
+
 #if FFI_NATIVE_RAW_API
 		ffiCallWithSetJmpForUpcall(_currentThread, cif, function, returnStorage, values, values_raw);
 #else /* FFI_NATIVE_RAW_API */
 		ffiCallWithSetJmpForUpcall(_currentThread, cif, function, returnStorage, values);
 #endif /* FFI_NATIVE_RAW_API */
+
+#if JAVA_SPEC_VERSION >= 21
+		ForeignCallHelpers::storeCapturedCallState(returnState, capturedCallStateMask);
+#endif /* JAVA_SPEC_VERSION >= 21 */
+
 		VM_VMHelpers::afterJNICall(_currentThread);
 #if JAVA_SPEC_VERSION >= 21
 		/* Re-enter VM after non-critical downcalls. */
@@ -5763,6 +5773,7 @@ done:
 #endif /* JAVA_SPEC_VERSION >= 19 */
 		if (VM_VMHelpers::exceptionPending(_currentThread)) {
 			rc = GOTO_THROW_CURRENT_EXCEPTION;
+			goto done;
 		}
 		bp = _arg0EA - argSlots;
 		recordJNIReturn(REGISTER_ARGS, bp);
@@ -5790,21 +5801,6 @@ done:
 		}
 #endif /* JAVA_SPEC_VERSION >= 22 */
 
-#if JAVA_SPEC_VERSION >= 21
-		/* Set the execution state after the downcall as required in the linker options. */
-		if (NULL != returnState) {
-			/* The error code layout on Windows in JDK21 is changed to a segment for an array of integers
-			 * which saves the return value of GetLastError(), WSAGetLastError() and errno.
-			 */
-#if defined(WIN32)
-			returnState[0] = GetLastError();
-			returnState[1] = WSAGetLastError();
-			returnState[2] = (I_32)errno;
-#else /* defined(WIN32) */
-			*returnState = (I_32)errno;
-#endif /* defined(WIN32) */
-		}
-#endif /* JAVA_SPEC_VERSION >= 21 */
 		VM_VMHelpers::convertFFIReturnValue(_currentThread, returnType, returnTypeSize, returnStorage);
 		returnDoubleFromINL(REGISTER_ARGS, _currentThread->returnValue, argSlots);
 
@@ -5825,6 +5821,7 @@ done:
 		return rc;
 
 ffi_OOM:
+		buildInternalNativeStackFrame(REGISTER_ARGS);
 		updateVMStruct(REGISTER_ARGS);
 		setNativeOutOfMemoryError(_currentThread, J9NLS_VM_NATIVE_OOM);
 		VMStructHasBeenUpdated(REGISTER_ARGS);
@@ -6007,7 +6004,7 @@ ffi_OOM:
 		buildInternalNativeStackFrame(REGISTER_ARGS);
 		updateVMStruct(REGISTER_ARGS);
 #if JAVA_SPEC_VERSION >= 24
-		if (J9_ARE_ANY_BITS_SET(_vm->extendedRuntimeFlags3, J9_EXTENDED_RUNTIME3_YIELD_PINNED_CONTINUATION)
+		if (_pinningSupportEnabled
 		&& (_currentThread->ownedMonitorCount > 0)
 		&& !isFinished
 		) {
@@ -7359,11 +7356,18 @@ done:
 #if defined(J9VM_OPT_VALHALLA_FLATTENABLE_VALUE_TYPES)
 					J9ArrayClass *arrayClass = (J9ArrayClass *)J9OBJECT_CLAZZ(_currentThread, arrayref);
 					if ((NULL == value) && J9_IS_J9ARRAYCLASS_NULL_RESTRICTED(arrayClass)) {
-						rc = THROW_NPE;
-						return rc;
-					}
+						updateVMStruct(REGISTER_ARGS);
+						prepareForExceptionThrow(_currentThread);
+						setCurrentExceptionNLS(
+							_currentThread, J9VMCONSTANTPOOL_JAVALANGARRAYSTOREEXCEPTION,
+							J9NLS_VM_CANNOT_STORE_NULL_IN_NULL_RESTRICTED_ARRAY);
+						VMStructHasBeenUpdated(REGISTER_ARGS);
+						rc = GOTO_THROW_CURRENT_EXCEPTION;
+					} else
 #endif /* J9VM_OPT_VALHALLA_FLATTENABLE_VALUE_TYPES */
-					rc = THROW_ARRAY_STORE;
+					{
+						rc = THROW_ARRAY_STORE;
+					}
 				} else {
 					VM_ValueTypeHelpers::storeFlattenableArrayElement(_currentThread, _objectAccessBarrier, arrayref, index, value);
 					_pc += 1;
@@ -7646,7 +7650,6 @@ done:
 	VMINLINE VM_BytecodeAction
 	ldc(REGISTER_ARGS_LIST, UDATA parmSize)
 	{
-retry:
 		VM_BytecodeAction rc = EXECUTE_BYTECODE;
 		U_16 index = 0;
 		if (1 == parmSize) {
@@ -7696,12 +7699,10 @@ retry:
 			restoreGenericSpecialStackFrame(REGISTER_ARGS);
 			if (immediateAsyncPending()) {
 				rc = GOTO_ASYNC_CHECK;
-				goto done;
 			} else if (VM_VMHelpers::exceptionPending(_currentThread)) {
 				rc = GOTO_THROW_CURRENT_EXCEPTION;
-				goto done;
 			}
-			goto retry;
+			goto done;
 		}
 resolved:
 		_pc += (1 + parmSize);
@@ -7754,7 +7755,6 @@ done:
 	VMINLINE VM_BytecodeAction
 	getstatic(REGISTER_ARGS_LIST)
 	{
-retry:
 		VM_BytecodeAction rc = EXECUTE_BYTECODE;
 		U_16 index = *(U_16*)(_pc + 1);
 		J9ConstantPool *ramConstantPool = J9_CP_FROM_METHOD(_literals);
@@ -7779,7 +7779,7 @@ retry:
 				goto done;
 			}
 			if ((void*)-1 != resolveResult) {
-				goto retry;
+				goto done;
 			}
 			ramStaticFieldRef = (J9RAMStaticFieldRef*)&_currentThread->floatTemp1;
 			valueOffset = ramStaticFieldRef->valueOffset;
@@ -7925,11 +7925,20 @@ done:
 #endif
 		{
 #if defined(J9VM_OPT_VALHALLA_FLATTENABLE_VALUE_TYPES)
-			/* NullRestricted field cannot be set to null. */
+			/* Null-restricted static field cannot be set to null. */
 			if (J9_ARE_ALL_BITS_SET(classAndFlags, J9StaticFieldRefNullRestricted)) {
 				j9object_t valueref = *(j9object_t*)_sp;
 				if (NULL == valueref) {
-					rc = THROW_NPE;
+					J9ROMFieldRef *romFieldRef = (J9ROMFieldRef *)(J9_ROM_CP_FROM_ROM_CLASS(ramConstantPool->ramClass->romClass) + index);
+					J9UTF8 *fieldName = J9ROMNAMEANDSIGNATURE_NAME(J9ROMFIELDREF_NAMEANDSIGNATURE(romFieldRef));
+					updateVMStruct(REGISTER_ARGS);
+					prepareForExceptionThrow(_currentThread);
+					setCurrentExceptionNLSWithArgs(
+						_currentThread, J9NLS_VM_CANNOT_STORE_NULL_IN_NULL_RESTRICTED_FIELD,
+						J9VMCONSTANTPOOL_JAVALANGNULLPOINTEREXCEPTION,
+						J9UTF8_LENGTH(fieldName), J9UTF8_DATA(fieldName));
+					VMStructHasBeenUpdated(REGISTER_ARGS);
+					rc = GOTO_THROW_CURRENT_EXCEPTION;
 					goto done;
 				}
 			}
@@ -7975,7 +7984,6 @@ done:
 	VMINLINE VM_BytecodeAction
 	getfieldLogic(REGISTER_ARGS_LIST, UDATA indexOffset, j9object_t *objectLocation, UDATA slotsToPop)
 	{
-retry:
 		VM_BytecodeAction rc = EXECUTE_BYTECODE;
 		U_16 index = *(U_16*)(_pc + indexOffset);
 		J9ConstantPool *ramConstantPool = J9_CP_FROM_METHOD(_literals);
@@ -7992,12 +8000,10 @@ retry:
 			restoreGenericSpecialStackFrame(REGISTER_ARGS);
 			if (immediateAsyncPending()) {
 				rc = GOTO_ASYNC_CHECK;
-				goto done;
 			} else if (VM_VMHelpers::exceptionPending(_currentThread)) {
 				rc = GOTO_THROW_CURRENT_EXCEPTION;
-				goto done;
 			}
-			goto retry;
+			goto done;
 		}
 		{
 			j9object_t objectref = *objectLocation;
@@ -8163,7 +8169,17 @@ done:
 					if (J9_ARE_ALL_BITS_SET(flags, J9FieldFlagIsNullRestricted)) {
 						j9object_t valueref = *(j9object_t*)_sp;
 						if (NULL == valueref) {
-							rc = THROW_NPE;
+							/* Receiver is non-null; NPE is due to storing null into a null-restricted field. */
+							J9ROMFieldRef *romFieldRef = (J9ROMFieldRef *)(J9_ROM_CP_FROM_ROM_CLASS(ramConstantPool->ramClass->romClass) + index);
+							J9UTF8 *fieldName = J9ROMNAMEANDSIGNATURE_NAME(J9ROMFIELDREF_NAMEANDSIGNATURE(romFieldRef));
+							updateVMStruct(REGISTER_ARGS);
+							prepareForExceptionThrow(_currentThread);
+							setCurrentExceptionNLSWithArgs(
+								_currentThread, J9NLS_VM_CANNOT_STORE_NULL_IN_NULL_RESTRICTED_FIELD,
+								J9VMCONSTANTPOOL_JAVALANGNULLPOINTEREXCEPTION,
+								J9UTF8_LENGTH(fieldName), J9UTF8_DATA(fieldName));
+							VMStructHasBeenUpdated(REGISTER_ARGS);
+							rc = GOTO_THROW_CURRENT_EXCEPTION;
 							goto done;
 						}
 					}
@@ -8367,7 +8383,6 @@ done:
 	VMINLINE VM_BytecodeAction
 	invokeinterfaceOffset(REGISTER_ARGS_LIST, UDATA offset)
 	{
-retry:
 		VM_BytecodeAction rc = GOTO_RUN_METHOD;
 		U_16 index = *(U_16*)(_pc + 1 + offset);
 		J9ConstantPool *ramConstantPool = J9_CP_FROM_METHOD(_literals);
@@ -8386,12 +8401,12 @@ resolve:
 				restoreGenericSpecialStackFrame(REGISTER_ARGS);
 				if (immediateAsyncPending()) {
 					rc = GOTO_ASYNC_CHECK;
-					goto done;
 				} else if (VM_VMHelpers::exceptionPending(_currentThread)) {
 					rc = GOTO_THROW_CURRENT_EXCEPTION;
-					goto done;
+				} else {
+					rc = EXECUTE_BYTECODE;
 				}
-				goto retry;
+				goto done;
 			}
 			rc = THROW_NPE;
 		} else {
@@ -8429,7 +8444,8 @@ foundITableCache:
 							 * for interfaceClass, but the unresolved for methodIndexAndArgcCount.
 							 */
 							if (J9_UNEXPECTED(J9_ITABLE_INDEX_UNRESOLVED_VALUE == methodIndex)) {
-								goto retry;
+								rc = EXECUTE_BYTECODE;
+								goto done;
 							}
 							_sendMethod = *(J9Method**)((UDATA)receiverClass + methodIndex);
 						}
@@ -8438,7 +8454,9 @@ foundITableCache:
 						_sendMethod = *(J9Method**)((UDATA)receiverClass + ((UDATA*)(iTable + 1))[methodIndex]);
 					}
 					romMethod = J9_ROM_METHOD_FROM_RAM_METHOD(_sendMethod);
-					if (J9_ARE_NO_BITS_SET(romMethod->modifiers, J9AccPublic | J9AccPrivate)) {
+					if (J9_ARE_NO_BITS_SET(romMethod->modifiers, J9AccPublic | J9AccPrivate)
+						|| shouldThrowIllegalAccessForAbstractInvokeInterface(_currentThread, romMethod, receiverClass, &_sendMethod)
+					) {
 						/* We need a frame to describe the method arguments (in particular, for the case where we got here directly from the JIT) */
 						buildMethodFrame(REGISTER_ARGS, _sendMethod, jitStackFrameFlags(REGISTER_ARGS, 0));
 						updateVMStruct(REGISTER_ARGS);
@@ -8447,23 +8465,6 @@ foundITableCache:
 						rc = GOTO_THROW_CURRENT_EXCEPTION;
 						goto done;
 					}
-#if JAVA_SPEC_VERSION == 8
-					if (J9_ARE_ALL_BITS_SET(romMethod->modifiers, J9AccAbstract)
-						&& !J9ROMCLASS_IS_INTERFACE(J9_CLASS_FROM_METHOD(_sendMethod)->romClass)
-					) {
-						/* If resulting method is abstract an error will be
-						 * thrown in throwUnsatisfiedLinkOrAbstractMethodError.
-						 * Return the interface class's method so the correct
-						 * exception handling is used.
-						 */
-						_sendMethod = (J9Method*)javaLookupMethod(
-							_currentThread,
-							interfaceClass,
-							&romMethod->nameAndSignature,
-							NULL,
-							J9_LOOK_INTERFACE | J9_LOOK_NO_THROW | J9_LOOK_INVOKE_INTERFACE);
-					}
-#endif /* JAVA_SPEC_VERSION == 8 */
 					profileInvokeReceiver(REGISTER_ARGS, receiverClass, _literals, _sendMethod);
 					_pc += offset;
 					goto done;
@@ -8896,13 +8897,12 @@ done:
 		I_32 key = *(I_32*)_sp;
 		profileSwitch(REGISTER_ARGS, key);
 		_sp += 1;
-		while (nPairs != 0) {
-			I_32 matchKey = *data++;
-			I_32 matchOffset = *data++;
-			if (key == matchKey) {
-				_pc += matchOffset;
+		while (0 != nPairs) {
+			if (key == data[0]) {
+				_pc += data[1];
 				goto done;
 			}
+			data += 2;
 			nPairs -= 1;
 		}
 		_pc += defaultValue;
@@ -8910,10 +8910,10 @@ done:
 		return GOTO_BRANCH_WITH_ASYNC_CHECK;
 	}
 
+	/* Assume *success = false on entry */
 	VMINLINE VM_BytecodeAction
-	newLogic(REGISTER_ARGS_LIST, j9object_t *newObject)
+	newLogic(REGISTER_ARGS_LIST, j9object_t *newObject, bool *success)
 	{
-retry:
 		VM_BytecodeAction rc = EXECUTE_BYTECODE;
 		U_16 index = *(U_16*)(_pc + 1);
 		J9ConstantPool *ramConstantPool = J9_CP_FROM_METHOD(_literals);
@@ -8933,6 +8933,7 @@ retry:
 					}
 				}
 				*newObject = instance;
+				*success = true;
 				goto done;
 			}
 			/* Class requires initialization */
@@ -8943,12 +8944,10 @@ retry:
 			restoreGenericSpecialStackFrame(REGISTER_ARGS);
 			if (immediateAsyncPending()) {
 				rc = GOTO_ASYNC_CHECK;
-				goto done;
 			} else if (VM_VMHelpers::exceptionPending(_currentThread)) {
 				rc = GOTO_THROW_CURRENT_EXCEPTION;
-				goto done;
 			}
-			goto retry;
+			goto done;
 		}
 		/* Unresolved */
 		buildGenericSpecialStackFrame(REGISTER_ARGS, 0);
@@ -8958,12 +8957,9 @@ retry:
 		restoreGenericSpecialStackFrame(REGISTER_ARGS);
 		if (immediateAsyncPending()) {
 			rc = GOTO_ASYNC_CHECK;
-			goto done;
 		} else if (VM_VMHelpers::exceptionPending(_currentThread)) {
 			rc = GOTO_THROW_CURRENT_EXCEPTION;
-			goto done;
 		}
-		goto retry;
 done:
 		return rc;
 	}
@@ -8973,8 +8969,9 @@ done:
 	newImpl(REGISTER_ARGS_LIST)
 	{
 		j9object_t newObject = NULL;
-		VM_BytecodeAction rc = newLogic(REGISTER_ARGS, &newObject);
-		if (EXECUTE_BYTECODE == rc) {
+		bool success = false;
+		VM_BytecodeAction rc = newLogic(REGISTER_ARGS, &newObject, &success);
+		if (success) {
 			_pc += 3;
 			*(j9object_t*)--_sp = newObject;
 		}
@@ -8986,8 +8983,9 @@ done:
 	newdup(REGISTER_ARGS_LIST)
 	{
 		j9object_t newObject = NULL;
-		VM_BytecodeAction rc = newLogic(REGISTER_ARGS, &newObject);
-		if (EXECUTE_BYTECODE == rc) {
+		bool success = false;
+		VM_BytecodeAction rc = newLogic(REGISTER_ARGS, &newObject, &success);
+		if (success) {
 			_pc += 4;
 			*(j9object_t*)--_sp = newObject;
 			*(j9object_t*)--_sp = newObject;
@@ -9028,7 +9026,6 @@ done:
 	VMINLINE VM_BytecodeAction
 	anewarray(REGISTER_ARGS_LIST)
 	{
-retry:
 		VM_BytecodeAction rc = EXECUTE_BYTECODE;
 		U_16 index = *(U_16*)(_pc + 1);
 		J9ConstantPool *ramConstantPool = J9_CP_FROM_METHOD(_literals);
@@ -9068,9 +9065,8 @@ retry:
 			restoreGenericSpecialStackFrame(REGISTER_ARGS);
 			if (VM_VMHelpers::exceptionPending(_currentThread) ) {
 				rc = GOTO_THROW_CURRENT_EXCEPTION;
-				goto done;
 			}
-			goto retry;
+			goto done;
 		}
 		/* Unresolved */
 		buildGenericSpecialStackFrame(REGISTER_ARGS, 0);
@@ -9080,12 +9076,9 @@ retry:
 		restoreGenericSpecialStackFrame(REGISTER_ARGS);
 		if (immediateAsyncPending()) {
 			rc = GOTO_ASYNC_CHECK;
-			goto done;
 		} else if (VM_VMHelpers::exceptionPending(_currentThread)) {
 			rc = GOTO_THROW_CURRENT_EXCEPTION;
-			goto done;
 		}
-		goto retry;
 done:
 		return rc;
 	}
@@ -9094,7 +9087,6 @@ done:
 	VMINLINE VM_BytecodeAction
 	checkcast(REGISTER_ARGS_LIST)
 	{
-retry:
 		VM_BytecodeAction rc = EXECUTE_BYTECODE;
 		U_16 index = *(U_16*)(_pc + 1);
 		J9ConstantPool *ramConstantPool = J9_CP_FROM_METHOD(_literals);
@@ -9122,12 +9114,10 @@ retry:
 				restoreGenericSpecialStackFrame(REGISTER_ARGS);
 				if (immediateAsyncPending()) {
 					rc = GOTO_ASYNC_CHECK;
-					goto done;
 				} else if (VM_VMHelpers::exceptionPending(_currentThread)) {
 					rc = GOTO_THROW_CURRENT_EXCEPTION;
-					goto done;
 				}
-				goto retry;
+				goto done;
 			}
 		}
 
@@ -9145,7 +9135,6 @@ done:
 	VMINLINE VM_BytecodeAction
 	instanceof(REGISTER_ARGS_LIST)
 	{
-retry:
 		VM_BytecodeAction rc = EXECUTE_BYTECODE;
 		j9object_t obj = *(j9object_t*)_sp;
 		if (NULL != obj) {
@@ -9166,12 +9155,10 @@ retry:
 				restoreGenericSpecialStackFrame(REGISTER_ARGS);
 				if (immediateAsyncPending()) {
 					rc = GOTO_ASYNC_CHECK;
-					goto done;
 				} else if (VM_VMHelpers::exceptionPending(_currentThread)) {
 					rc = GOTO_THROW_CURRENT_EXCEPTION;
-					goto done;
 				}
-				goto retry;
+				goto done;
 			}
 		} else {
 			*(I_32*)_sp = 0;
@@ -9266,7 +9253,6 @@ done:
 	VMINLINE VM_BytecodeAction
 	multianewarray(REGISTER_ARGS_LIST)
 	{
-retry:
 		VM_BytecodeAction rc = EXECUTE_BYTECODE;
 		U_16 index = *(U_16*)(_pc + 1);
 		UDATA dimensions = _pc[3];
@@ -9303,12 +9289,9 @@ retry:
 			restoreGenericSpecialStackFrame(REGISTER_ARGS);
 			if (immediateAsyncPending()) {
 				rc = GOTO_ASYNC_CHECK;
-				goto done;
 			} else if (VM_VMHelpers::exceptionPending(_currentThread)) {
 				rc = GOTO_THROW_CURRENT_EXCEPTION;
-				goto done;
 			}
-			goto retry;
 		}
 done:
 		return rc;
@@ -9511,7 +9494,6 @@ done:
 	VMINLINE VM_BytecodeAction
 	invokedynamic(REGISTER_ARGS_LIST)
 	{
-retry:
 		VM_BytecodeAction rc = GOTO_RUN_METHODHANDLE;
 		U_16 index = *(U_16 *)(_pc + 1);
 
@@ -9539,7 +9521,7 @@ retry:
 			} else if (VM_VMHelpers::exceptionPending(_currentThread)) {
 				rc = GOTO_THROW_CURRENT_EXCEPTION;
 			} else {
-				goto retry;
+				rc = EXECUTE_BYTECODE;
 			}
 		}
 
@@ -9549,7 +9531,6 @@ retry:
 	VMINLINE VM_BytecodeAction
 	invokedynamic(REGISTER_ARGS_LIST)
 	{
-retry:
 		VM_BytecodeAction rc = GOTO_RUN_METHOD;
 		U_16 index = *(U_16 *)(_pc + 1);
 
@@ -9590,7 +9571,7 @@ retry:
 			} else if (VM_VMHelpers::exceptionPending(_currentThread)) {
 				rc = GOTO_THROW_CURRENT_EXCEPTION;
 			} else {
-				goto retry;
+				rc = EXECUTE_BYTECODE;
 			}
 		}
 
@@ -9609,7 +9590,6 @@ retry:
 	VMINLINE VM_BytecodeAction
 	invokehandle(REGISTER_ARGS_LIST)
 	{
-retry:
 		/* An invokevirtual MethodHandle.invokeExact() becomes invokehandle.
 		 * The resolved MethodType and MethodHandle.type() must be equal or
 		 * an exception will be thrown.
@@ -9648,7 +9628,7 @@ retry:
 			} else if (VM_VMHelpers::exceptionPending(_currentThread)) {
 				rc = GOTO_THROW_CURRENT_EXCEPTION;
 			} else {
-				goto retry;
+				rc = EXECUTE_BYTECODE;
 			}
 		}
 done:
@@ -9658,7 +9638,6 @@ done:
 	VMINLINE VM_BytecodeAction
 	invokehandle(REGISTER_ARGS_LIST)
 	{
-retry:
 		VM_BytecodeAction rc = GOTO_RUN_METHOD;
 		U_16 index = *(U_16 *)(_pc + 1);
 
@@ -9691,7 +9670,7 @@ retry:
 			} else if (VM_VMHelpers::exceptionPending(_currentThread)) {
 				rc = GOTO_THROW_CURRENT_EXCEPTION;
 			} else {
-				goto retry;
+				rc = EXECUTE_BYTECODE;
 			}
 		}
 
@@ -9711,7 +9690,6 @@ retry:
 	{
 #if defined(J9VM_OPT_METHOD_HANDLE)
 		/* MH.invoke is translated to invokehandlegeneric. */
-retry:
 		VM_BytecodeAction rc = GOTO_RUN_METHODHANDLE;
 		U_16 index = *(U_16 *)(_pc + 1);
 
@@ -9765,7 +9743,7 @@ retry:
 			} else if (VM_VMHelpers::exceptionPending(_currentThread)) {
 				rc = GOTO_THROW_CURRENT_EXCEPTION;
 			} else {
-				goto retry;
+				rc = EXECUTE_BYTECODE;
 			}
 		}
 done:
@@ -10081,7 +10059,9 @@ foundITable:
 		_sendMethod = *(J9Method **)(((UDATA)receiverClass) + vTableOffset);
 
 		romMethod = J9_ROM_METHOD_FROM_RAM_METHOD(_sendMethod);
-		if (J9_ARE_NO_BITS_SET(romMethod->modifiers, J9AccPublic | J9AccPrivate)) {
+		if (J9_ARE_NO_BITS_SET(romMethod->modifiers, J9AccPublic | J9AccPrivate)
+			|| shouldThrowIllegalAccessForAbstractInvokeInterface(_currentThread, romMethod, receiverClass, &_sendMethod)
+		) {
 			if (fromJIT) {
 				_sp -= 1;
 				buildJITResolveFrame(REGISTER_ARGS);
@@ -10398,7 +10378,6 @@ public:
 #if defined(LOCAL_LITERALS)
 		J9Method *_literals = vmThread->literals;
 #endif
-
 		DEBUG_MUST_HAVE_VM_ACCESS(vmThread);
 		vmThread->jitStackFrameFlags = 0;
 
@@ -10736,8 +10715,6 @@ public:
 		JUMP_TABLE_ENTRY(J9_BCLOOP_SEND_TARGET_INL_CLASS_IS_PRIMITIVE),
 #if defined(J9VM_OPT_VALHALLA_VALUE_TYPES)
 		JUMP_TABLE_ENTRY(J9_BCLOOP_SEND_TARGET_INL_CLASS_IS_VALUE),
-		JUMP_TABLE_ENTRY(J9_BCLOOP_SEND_TARGET_INL_CLASS_IS_IDENTITY),
-		JUMP_TABLE_ENTRY(J9_BCLOOP_SEND_TARGET_INL_INTERNALS_POSITIVE_ONLY_HASHCODES),
 #endif /* defined(J9VM_OPT_VALHALLA_VALUE_TYPES) */
 #if (JAVA_SPEC_VERSION >= 20) || defined(J9VM_OPT_VALHALLA_VALUE_TYPES)
 		JUMP_TABLE_ENTRY(J9_BCLOOP_SEND_TARGET_INL_CLASS_GET_CLASS_FILEVERSION),
@@ -10824,14 +10801,14 @@ public:
 #if defined(J9VM_OPT_VALHALLA_VALUE_TYPES)
 		JUMP_TABLE_ENTRY(J9_BCLOOP_SEND_TARGET_INL_UNSAFE_VALUEHEADERSIZE),
 		JUMP_TABLE_ENTRY(J9_BCLOOP_SEND_TARGET_INL_UNSAFE_GETOBJECTSIZE),
+		JUMP_TABLE_ENTRY(J9_BCLOOP_SEND_TARGET_INL_UNSAFE_ISFLATFIELD),
+		JUMP_TABLE_ENTRY(J9_BCLOOP_SEND_TARGET_INL_UNSAFE_ISFLATPAYLOADBINARY),
 #endif /* J9VM_OPT_VALHALLA_VALUE_TYPES */
 #if defined(J9VM_OPT_VALHALLA_FLATTENABLE_VALUE_TYPES)
 		JUMP_TABLE_ENTRY(J9_BCLOOP_SEND_TARGET_INL_UNSAFE_GETFLATVALUE),
 		JUMP_TABLE_ENTRY(J9_BCLOOP_SEND_TARGET_INL_UNSAFE_PUTFLATVALUE),
 		JUMP_TABLE_ENTRY(J9_BCLOOP_SEND_TARGET_INL_UNSAFE_ISFLATARRAY),
-		JUMP_TABLE_ENTRY(J9_BCLOOP_SEND_TARGET_INL_UNSAFE_ISFLATFIELD),
 		JUMP_TABLE_ENTRY(J9_BCLOOP_SEND_TARGET_INL_UNSAFE_ISFIELDATOFFSETFLATTENED),
-		JUMP_TABLE_ENTRY(J9_BCLOOP_SEND_TARGET_INL_UNSAFE_ISFLATPAYLOADBINARY),
 #endif /* defined(J9VM_OPT_VALHALLA_FLATTENABLE_VALUE_TYPES) */
 		JUMP_TABLE_ENTRY(J9_BCLOOP_SEND_TARGET_INL_INTERNALS_GET_INTERFACES),
 		JUMP_TABLE_ENTRY(J9_BCLOOP_SEND_TARGET_INL_ARRAY_NEW_ARRAY_IMPL),
@@ -10967,6 +10944,8 @@ public:
 			goto failedToAllocateMonitor; \
 		case THROW_HEAP_OOM: \
 			goto heapOOM; \
+		case THROW_NATIVE_OOM: \
+			goto nativeOOM; \
 		case THROW_NEGATIVE_ARRAY_SIZE: \
 			goto negativeArraySize; \
 		case THROW_NPE: \
@@ -11294,10 +11273,6 @@ runMethod: {
 #if defined(J9VM_OPT_VALHALLA_VALUE_TYPES)
 	JUMP_TARGET(J9_BCLOOP_SEND_TARGET_INL_CLASS_IS_VALUE):
 		PERFORM_ACTION(inlClassIsValue(REGISTER_ARGS));
-	JUMP_TARGET(J9_BCLOOP_SEND_TARGET_INL_CLASS_IS_IDENTITY):
-		PERFORM_ACTION(inlClassIsIdentity(REGISTER_ARGS));
-	JUMP_TARGET(J9_BCLOOP_SEND_TARGET_INL_INTERNALS_POSITIVE_ONLY_HASHCODES):
-		PERFORM_ACTION(inlPositiveOnlyHashcodes(REGISTER_ARGS));
 #endif /* defined(J9VM_OPT_VALHALLA_VALUE_TYPES) */
 #if (JAVA_SPEC_VERSION >= 20) || defined(J9VM_OPT_VALHALLA_VALUE_TYPES)
 	JUMP_TARGET(J9_BCLOOP_SEND_TARGET_INL_CLASS_GET_CLASS_FILEVERSION):
@@ -11456,6 +11431,10 @@ runMethod: {
 		PERFORM_ACTION(inlUnsafeValueHeaderSize(REGISTER_ARGS));
 	JUMP_TARGET(J9_BCLOOP_SEND_TARGET_INL_UNSAFE_GETOBJECTSIZE):
 		PERFORM_ACTION(inlUnsafeGetObjectSize(REGISTER_ARGS));
+	JUMP_TARGET(J9_BCLOOP_SEND_TARGET_INL_UNSAFE_ISFLATFIELD):
+		PERFORM_ACTION(inlUnsafeIsFlatField(REGISTER_ARGS));
+	JUMP_TARGET(J9_BCLOOP_SEND_TARGET_INL_UNSAFE_ISFLATPAYLOADBINARY):
+		PERFORM_ACTION(inlUnsafeIsFlatPayloadBinary(REGISTER_ARGS));
 #endif /* J9VM_OPT_VALHALLA_VALUE_TYPES */
 #if defined(J9VM_OPT_VALHALLA_FLATTENABLE_VALUE_TYPES)
 	JUMP_TARGET(J9_BCLOOP_SEND_TARGET_INL_UNSAFE_GETFLATVALUE):
@@ -11464,12 +11443,8 @@ runMethod: {
 		PERFORM_ACTION(inlUnsafePutFlatValue(REGISTER_ARGS));
 	JUMP_TARGET(J9_BCLOOP_SEND_TARGET_INL_UNSAFE_ISFLATARRAY):
 		PERFORM_ACTION(inlUnsafeIsFlatArray(REGISTER_ARGS));
-	JUMP_TARGET(J9_BCLOOP_SEND_TARGET_INL_UNSAFE_ISFLATFIELD):
-		PERFORM_ACTION(inlUnsafeIsFlatField(REGISTER_ARGS));
 	JUMP_TARGET(J9_BCLOOP_SEND_TARGET_INL_UNSAFE_ISFIELDATOFFSETFLATTENED):
 		PERFORM_ACTION(inlUnsafeIsFieldAtOffsetFlattened(REGISTER_ARGS));
-	JUMP_TARGET(J9_BCLOOP_SEND_TARGET_INL_UNSAFE_ISFLATPAYLOADBINARY):
-		PERFORM_ACTION(inlUnsafeIsFlatPayloadBinary(REGISTER_ARGS));
 #endif /* defined(J9VM_OPT_VALHALLA_FLATTENABLE_VALUE_TYPES) */
 	JUMP_TARGET(J9_BCLOOP_SEND_TARGET_INL_INTERNALS_GET_INTERFACES):
 		PERFORM_ACTION(inlInternalsGetInterfaces(REGISTER_ARGS));
@@ -11740,6 +11715,13 @@ heapOOM:
 	updateVMStruct(REGISTER_ARGS);
 	prepareForExceptionThrow(_currentThread);
 	setHeapOutOfMemoryError(_currentThread);
+	VMStructHasBeenUpdated(REGISTER_ARGS);
+	goto throwCurrentException;
+
+nativeOOM:
+	updateVMStruct(REGISTER_ARGS);
+	prepareForExceptionThrow(_currentThread);
+	setNativeOutOfMemoryError(_currentThread, J9NLS_VM_NATIVE_OOM);
 	VMStructHasBeenUpdated(REGISTER_ARGS);
 	goto throwCurrentException;
 
@@ -12505,6 +12487,9 @@ noUpdate:
 #endif
 		, _objectAllocate(currentThread)
 		, _objectAccessBarrier(currentThread)
+#if JAVA_SPEC_VERSION >= 24
+		, _pinningSupportEnabled(J9_ARE_ANY_BITS_SET(currentThread->javaVM->extendedRuntimeFlags3, J9_EXTENDED_RUNTIME3_YIELD_PINNED_CONTINUATION))
+#endif /* JAVA_SPEC_VERSION >= 24 */
 	{
 	}
 };

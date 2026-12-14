@@ -101,6 +101,10 @@ void J9::Recompilation::setupMethodInfo()
         _methodInfo->setNextCompileLevel(optimizationPlan->getOptLevel(),
             (optimizationPlan->insertInstrumentation() != 0));
         _methodInfo->setWasNeverInterpreted(!comp()->fej9()->methodMayHaveBeenInterpreted(comp()));
+
+        if (_compilation->getOption(TR_InhibitRecompilation)) {
+            _methodInfo->setIsInhibitRecompilation(true);
+        }
     } else // this is a recompilation
     {
         // There already is a persistent method info for this method which already
@@ -384,7 +388,8 @@ bool J9::Recompilation::couldBeCompiledAgain()
 {
     TR_ResolvedMethod *bondMethod = NULL;
     return self()->shouldBeCompiledAgain() || _compilation->usesPreexistence() || _compilation->getOption(TR_EnableHCR)
-        || _compilation->retainedMethods()->bondMethods().next(&bondMethod);
+        || _compilation->retainedMethods()->bondMethods().next(&bondMethod)
+        || self()->getJittedBodyInfo()->getCanRecompileDueToPhaseChange();
 }
 
 bool J9::Recompilation::shouldBeCompiledAgain() { return TR::Options::canJITCompile() && !_doNotCompileAgain; }
@@ -461,6 +466,12 @@ TR_Hotness J9::Recompilation::getNextCompileLevel(void *oldStartPC)
 TR::SymbolReference *J9::Recompilation::getCounterSymRef()
 {
     return _compilation->getSymRefTab()->findOrCreateRecompilationCounterSymbolRef(_bodyInfo->getCounterAddress());
+}
+
+TR::SymbolReference *J9::Recompilation::getColdPathRecompTriggerCounterSymRef()
+{
+    return _compilation->getSymRefTab()->findOrCreateColdPathRecompTriggerCounterSymbolRef(
+        _bodyInfo->getColdPathRecompTriggerCountAddress());
 }
 
 /////////////////////////
@@ -555,6 +566,7 @@ TR_PersistentJittedBodyInfo::TR_PersistentJittedBodyInfo(TR_PersistentMethodInfo
     , _hwpInducedRecompilation(false)
     , _hwpReducedWarmCompileRequested(false)
     , _hwpReducedWarmCompileInQueue(false)
+    , _coldPathRecompTriggerCount(comp->getOptions()->getColdPathRecompTriggerCount())
 {
     setIsProfilingBody(profile);
 }

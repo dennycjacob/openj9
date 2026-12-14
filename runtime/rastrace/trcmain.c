@@ -228,7 +228,7 @@ moduleLoaded(UtThreadData **thr, UtModuleInfo *modInfo)
 			rc = addComponentToList(compData, UT_GLOBAL(componentList));
 		}
 		if (OMR_ERROR_NONE == rc) {
-			rc = processComponentDefferedConfig(compData, UT_GLOBAL(componentList));
+			rc = processComponentDeferredConfig(compData, UT_GLOBAL(componentList));
 		}
 		if (OMR_ERROR_NONE != rc) {
 			/* Module not configured for trace: %s */
@@ -1338,7 +1338,7 @@ trcAddComponent(UtModuleInfo *modInfo, const char **format)
 		/*
 		 * Required space following the trace type ?
 		 */
-		if ((thisFormat = strchr(format[i], ' ')) == NULL) {
+		if ((thisFormat = (char *)strchr(format[i], ' ')) == NULL) {
 			rc = OMR_ERROR_ILLEGAL_ARGUMENT;
 			break;
 		}

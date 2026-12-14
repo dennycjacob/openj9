@@ -18,6 +18,7 @@
  * [2] https://openjdk.org/legal/assembly-exception.html
  *
  * SPDX-License-Identifier: EPL-2.0 OR Apache-2.0 OR GPL-2.0-only WITH Classpath-exception-2.0 OR GPL-2.0-only WITH OpenJDK-assembly-exception-1.0
+ * Assisted-by: IBM Bob
  *******************************************************************************/
 
 #include "codegen/PPCJNILinkage.hpp"
@@ -31,7 +32,7 @@
 #include "codegen/Register.hpp"
 #include "codegen/RegisterDependency.hpp"
 #include "codegen/TreeEvaluator.hpp"
-#include "compile/ResolvedMethod.hpp"
+#include "compile/TRResolvedMethod.hpp"
 #include "env/CHTable.hpp"
 #include "env/CompilerEnv.hpp"
 #include "env/VMJ9.h"
@@ -129,8 +130,7 @@ TR::Register *J9::Power::JNILinkage::buildDirectDispatch(TR::Node *callNode)
     // The specialCaseJNI shortcut will mangle register dependencies and use system/C dispatch.
     // The addresses of the optimized helpers in the server process will not necessarily
     // match the client-side addresses, so we can't take this shortcut in JITServer mode.
-    bool specialCaseJNI = (crc32m1 || crc32m2 || crc32m3) && !comp()->requiresSpineChecks()
-        && !TR::Compiler->om.isOffHeapAllocationEnabled();
+    bool specialCaseJNI = (crc32m1 || crc32m2 || crc32m3) && !comp()->requiresSpineChecks();
 
 #ifdef J9VM_OPT_JITSERVER
     specialCaseJNI = specialCaseJNI && !comp()->isOutOfProcessCompilation();
@@ -294,8 +294,17 @@ TR::Register *J9::Power::JNILinkage::buildDirectDispatch(TR::Node *callNode)
                 posArg = map.getSourceWithTarget(TR::RealRegister::gr5);
                 lenArg = map.getSourceWithTarget(TR::RealRegister::gr6);
 
-                generateTrg1Src1ImmInstruction(cg(), TR::InstOpCode::addi2, callNode, addrArg, addrArg,
-                    TR::Compiler->om.contiguousArrayHeaderSizeInBytes());
+#if defined(J9VM_GC_SPARSE_HEAP_ALLOCATION)
+                if (TR::Compiler->om.isOffHeapAllocationEnabled()) {
+                    generateTrg1MemInstruction(cg(), TR::InstOpCode::Op_load, callNode, addrArg,
+                        TR::MemoryReference::createWithDisplacement(cg(), addrArg,
+                            fej9->getOffsetOfContiguousDataAddrField(), TR::Compiler->om.sizeofReferenceAddress()));
+                } else
+#endif
+                {
+                    generateTrg1Src1ImmInstruction(cg(), TR::InstOpCode::addi2, callNode, addrArg, addrArg,
+                        TR::Compiler->om.contiguousArrayHeaderSizeInBytes());
+                }
             }
 
             if (crc32m3) {

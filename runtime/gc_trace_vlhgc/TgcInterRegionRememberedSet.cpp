@@ -146,10 +146,10 @@ calculateAndPrintHistogram(J9VMThread *vmThread, MM_HeapRegionManager *regionMan
 		}
 		tgcExtensions->printf("      OF");
 
-		for (UDATA age = 0; age <= extensions->tarokRegionMaxAge; age++) {
+		for (uintptr_t age = 0; age <= extensions->tarokRegionMaxAge; age++) {
 			for (i = 0; i < regionCount; i++) {
 				MM_HeapRegionDescriptorVLHGC *region = (MM_HeapRegionDescriptorVLHGC *)regionManager->physicalTableDescriptorForIndex(i);
-				if (age == region->getLogicalAge()) {
+				if (age == region->getAge()) {
 					UDATA cardCount = region->getRememberedSetCardList()->getSize(env);
 					UDATA duplicates = getUpperBoundDuplicatesCount(env, region->getRememberedSetCardList());
 					UDATA bucketIndex;
@@ -200,7 +200,7 @@ tgcHookReportInterRegionRememberedSetHistogram(J9HookInterface** hookInterface, 
 	MM_GCExtensions *extensions = MM_GCExtensions::getExtensions(javaVM);
 	MM_TgcExtensions *tgcExtensions = MM_TgcExtensions::getExtensions(extensions);
 	MM_EnvironmentVLHGC env(javaVM);
-	J9HookInterface** externalHookInterface = extensions->getHookInterface();
+	J9HookInterface** externalHookInterface = extensions->getOmrHookInterface();
 	J9HookInterface** privateHookInterface = extensions->getPrivateHookInterface();
 
 	if ((J9HOOK_MM_PRIVATE_MARK_END == eventNum) && ( privateHookInterface == hookInterface)) {

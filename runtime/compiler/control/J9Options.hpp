@@ -18,6 +18,7 @@
  * [2] https://openjdk.org/legal/assembly-exception.html
  *
  * SPDX-License-Identifier: EPL-2.0 OR Apache-2.0 OR GPL-2.0-only WITH Classpath-exception-2.0 OR GPL-2.0-only WITH OpenJDK-assembly-exception-1.0
+ * Assisted-by: IBM Bob
  *******************************************************************************/
 
 #ifndef J9_OPTIONS_INCL
@@ -141,7 +142,9 @@ enum ExternalOptions {
     XXminusTrackAOTDependencies = 78,
     XXplusJITServerUseProfileCache = 79,
     XXminusJITServerUseProfileCache = 80,
-    TR_NumExternalOptions = 81
+    XXplusMemoryDisclaim = 81,
+    XXminusMemoryDisclaim = 82,
+    TR_NumExternalOptions = 83
 };
 
 /**
@@ -477,6 +480,8 @@ public:
     static int32_t _minTimeBetweenMemoryDisclaims; // ms (for non-SCC memory areas)
     static int32_t _minTimeBetweenSCCDisclaims; // ms (for Shared Class Cache)
     static uint32_t _maxDeviceLatencyForDisclaimUs; // us (disable disclaiming to slow devices)
+    static uint32_t _minAOTLoadsBetweenAOTCodeCacheDisclaims;
+    static bool _enableDisclaimBecauseAllDisksSuitable;
     static int32_t _mallocTrimPeriod; // seconds
 
     static int32_t _waitTimeToEnterIdleMode;
@@ -540,6 +545,9 @@ public:
     static int32_t _jvmStarvationThreshold;
 
     static char *_logFileNameSuffix;
+
+    // Frequency (in ms) at which CPU stats are printed when -Xjit:verbose={CPUStats} is specified
+    static int32_t _cpuStatsPrintInterval;
 
     static ExternalOptionsMetadata _externalOptionsMetadata[ExternalOptions::TR_NumExternalOptions];
 
@@ -611,9 +619,12 @@ public:
 
     static bool useCompressedPointers();
     static const char *limitOption(const char *option, void *, TR::OptionTable *entry);
+    static const char *excludeAndDontInlineOption(const char *option, void *, TR::OptionTable *entry);
     static const char *inlinefileOption(const char *option, void *, TR::OptionTable *entry);
     static const char *limitfileOption(const char *option, void *, TR::OptionTable *entry);
     static const char *versionOption(const char *option, void *, TR::OptionTable *entry);
+
+    void setTuneFootprintOptions(J9JITConfig *jitConfig);
 
     /** \brief
      *    Set memory manager functions related configuration.

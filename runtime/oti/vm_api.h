@@ -325,6 +325,25 @@ freeClassLoader(J9ClassLoader *classLoader, J9JavaVM *javaVM, J9VMThread *vmThre
 /* ---------------- classsname.cpp ---------------- */
 
 /**
+ * Build a J9UTF8 containing the name for a class.
+ *
+ * For non-array classes the returned pointer is J9ROMCLASS_CLASSNAME(clazz->romClass),
+ * which points into the ROM class (no allocation; *freeResult is always false).
+ * For array classes a J9UTF8 is constructed.  The caller-supplied buffer is used
+ * when sizeof(J9UTF8) + name length fits; otherwise memory is heap-allocated and *freeResult is set to true.
+ *
+ * @param[in] currentThread the current J9VMThread
+ * @param[in] memCategory memory category for any heap allocation
+ * @param[in] clazz the class whose name is to be built
+ * @param[in] buffer caller-supplied buffer aligned for J9UTF8, or NULL
+ * @param[in] bufferSize size of buffer in bytes
+ * @param[out] freeResult set to TRUE when the caller must free the returned pointer
+ * @return the class name, or NULL on out of memory
+ */
+J9UTF8 *
+buildClassNameJ9UTF8(J9VMThread *currentThread, U_32 memCategory, J9Class *clazz, U_8 *buffer, UDATA bufferSize, BOOLEAN *freeResult);
+
+/**
  * Get the String representing the name of a Class. If the String has not been created
  * yet, create it and optionally intern and assign it to the Class.
  *
@@ -1166,6 +1185,19 @@ setIncompatibleClassChangeErrorForDefaultConflict(J9VMThread * vmThread, J9Metho
 void
 setIllegalAccessErrorNonPublicInvokeInterface(J9VMThread *vmThread, J9Method *method);
 
+/**
+ * Check if IllegalAccessError should be thrown for abstract invokeinterface.
+ * IllegalAccessError takes priority over AbstractMethodError if the selected method
+ * is not public (Java 8) or neither public nor private (Java 11+).
+ *
+ * @param vmThread the current thread
+ * @param romMethod the ROM method being checked
+ * @param receiverClass the receiver class
+ * @param foundMethod will be updated if IllegalAccessError should be thrown
+ * @return TRUE if IllegalAccessError should be thrown, FALSE otherwise
+ */
+BOOLEAN
+shouldThrowIllegalAccessForAbstractInvokeInterface(J9VMThread *vmThread, J9ROMMethod *romMethod, J9Class *receiverClass, J9Method **foundMethod);
 
 /**
  * Error message helper for throwing IllegalAccessError when receiver class is not the same or subtype of current
@@ -2920,6 +2952,19 @@ getFlattenableFieldOffset(J9Class *fieldOwner, J9ROMFieldShape *field);
  */
 BOOLEAN
 isFlattenableFieldFlattened(J9Class *fieldOwner, J9ROMFieldShape *field);
+
+/**
+ * Checks if a field is both null-restricted and flattened.
+ * Only null-restricted fields can be flattened, so a TRUE result
+ * also implies that the field is null-restricted.
+ *
+ * @param[in] fieldOwner the J9Class that defines the field
+ * @param[in] field the J9ROMFieldShape of the field
+ *
+ * @return TRUE if the field is null-restricted and flattened, FALSE otherwise
+ */
+BOOLEAN
+isFieldFlattened(J9Class *fieldOwner, J9ROMFieldShape *field);
 
 /**
  * Returns the type of an instance field.
@@ -5752,7 +5797,25 @@ hasMemoryScope(J9VMThread *walkThread, j9object_t scope);
  * @returns JNI_OK on success, JNI error code on failure
  */
 jint
-initializeJFR(J9JavaVM *vm, BOOLEAN lateInit);
+initializeJFR(J9JavaVM *vm);
+
+/**
+ * Start JFR recording.
+ *
+ * @param vm[in] the J9JavaVM
+ *
+ * @returns TRUE on success, FALSE on failure
+ */
+BOOLEAN
+startJFRRecording(J9JavaVM *vm);
+
+/**
+ * Stop JFR recording.
+ *
+ * @param vm[in] the J9JavaVM
+ */
+void
+stopJFRRecording(J9JavaVM *vm);
 
 /**
  * Initialize JFR v2. This is the more complete version of J9 JFR support
@@ -5766,14 +5829,24 @@ jint
 initializeJFRv2(J9JavaVM *vm);
 
 /**
- * Check if a JFR is enabled on the JVM.
+ * Check if the JFR support is enabled with either V1 or V2 implementation.
  *
  * @param vm[in] the J9JavaVM
  *
- * @returns JNI_TRUE if a JFR enabled, JNI_FALSE otherwise
+ * @returns JNI_TRUE if a JFR is enabled, JNI_FALSE otherwise
  */
 jboolean
 isJFREnabled(J9JavaVM *vm);
+
+/**
+ * Check if the JFR support with V2 implementation is enabled.
+ *
+ * @param vm[in] the J9JavaVM
+ *
+ * @returns JNI_TRUE if a JFR V2 support is enabled, JNI_FALSE otherwise
+ */
+jboolean
+isJFRV2SupportEnabled(J9JavaVM *vm);
 
 /**
  * Check if a JFR recording has been started.
@@ -5786,13 +5859,34 @@ jboolean
 isJFRRecordingStarted(J9JavaVM *vm);
 
 /**
+ * Check if JFR has been created.
+ *
+ * @param vm[in] the J9JavaVM
+ *
+ * @returns JNI_TRUE if JFR has been created, JNI_FALSE otherwise
+ */
+jboolean
+isJFRCreated(J9JavaVM *vm);
+
+/**
  * Flush all the thread buffers and write out the global buffer.
  *
  * @param currentThread[in] the current J9VMThread
- * @param finalWrite[in] indicate if this the final write
+ * @param newChunk[in] if true then a full checkpoint write is being performed, if
+ * false a partial write is done keeping the checkpoint open for
+ * more writes (only available in JFRv2).
  */
 void
-jfrDump(J9VMThread *currentThread, BOOLEAN finalWrite);
+jfrDump(J9VMThread *currentThread, BOOLEAN newChunk);
+
+void
+enableJFRRecordingOnThread(J9VMThread *currentThread, j9object_t threadObject);
+
+void
+disableJFRRecordingOnThread(J9VMThread *currentThread, j9object_t threadObject);
+
+BOOLEAN
+isJFRRecordingDisabledOnThread(J9VMThread *currentThread, J9VMThread *sampleThread);
 
 /**
  * Take an execution sample of the current thread.
@@ -5837,6 +5931,15 @@ void
 jfrGarbageCollection(OMR_VMThread *omrVMThread);
 
 /**
+ * JFR GC heap summary event.
+ *
+ * @param omrVMThread[in] the OMR VM thread
+ * @param gcWhenID[in] BeforeGC or AfterGC
+ */
+void
+jfrGCHeapSummary(OMR_VMThread *omrVMThread, U_32 gcWhenID);
+
+/**
  * Set JFR recording file name.
  *
  * @param vm[in] the J9JavaVM
@@ -5854,6 +5957,15 @@ setJFRRecordingFileName(J9JavaVM *vm, char *fileName);
  */
 void
 tearDownJFR(J9JavaVM *vm);
+
+/**
+ * Set up the chunk rotation monitor.
+ *
+ * @param currentThread[in] the current J9VMThread
+ * @return TRUE on success, FALSE on failure.
+ */
+BOOLEAN
+setupChunkMonitor(J9VMThread *currentThread);
 
 /**
  * Get the type ID for the JFR event type. This operation is
@@ -5914,6 +6026,36 @@ void
 jvmUpcallsEagerByteInstrumentation(J9VMThread *currentThread, J9Class *superClass, U_8 *className, U_16 classNameLength, J9ClassLoader *loader, U_8 *classData, UDATA classDataLength, U_8 **newClassData, UDATA *newClassDataLength);
 
 /**
+ * Call the JFR retransform method to modify the JFR event class. Current exception will
+ * be set if there is a failure.
+ *
+ * @param jvmtiEnv[in] the jvmtienv
+ * @param classBeingRedefined[in] the class being redefined
+ * @param loader[in] the classloader
+ * @param className[in] the name of the class
+ * @param protectionDomain[in] the protection domain
+ * @param classDataLength[in] the length of the class data
+ * @param classData[in] the class data
+ * @param newClassDataLength[out] the new class data length
+ * @param newClassData[out] the new class data
+ */
+void
+jvmUpcallsOnRetransform(jvmtiEnv *jvmtiEnv, JNIEnv *jniEnv, jclass classBeingRedefined, jobject loader, const char *name, jobject protectionDomain, jint classDataLen, const unsigned char *classData, jint *newClassDataLen, unsigned char **newClassData);
+
+/**
+ * Call the JFR transformJFREventClass method to transform the jdk.jfr.Event class.
+ * This removes the final modifier from methods so we can add these methods in subclasses.
+ *
+ * @param currentThread[in] the current J9VMThread
+ * @param classData[in] the class data
+ * @param classDataLength[in] the length of the class data
+ * @param newClassData[out] the transformed class data
+ * @param newClassDataLength[out] the length of the transformed class data
+ */
+void
+jvmUpcallsTransformJFREventClass(J9VMThread *currentThread, U_8 *classData, UDATA classDataLength, U_8 **newClassData, UDATA *newClassDataLength);
+
+/**
  * Call the JFR transform array to list method to transform an array to a list. Current exception will
  * be set if there is a failure.
  *
@@ -5925,6 +6067,68 @@ jvmUpcallsEagerByteInstrumentation(J9VMThread *currentThread, J9Class *superClas
 j9object_t
 jvmUpcallTransformArrayToList(J9VMThread *currentThread, j9object_t array);
 
+jobject
+createNewEventWriter(J9VMThread *currentThread);
+
+/**
+ * Initialize internal VM structures for JFR. This must be called before triggering
+ * JFR initialization in the JCL.
+ *
+ * Sets exception in the current thread if there is a failure. Must be called without VM access.
+ *
+ * @param currentThread[in] the current J9VMThread
+ */
+void
+jfrInitializeInternalStructures(J9VMThread *currentThread);
+
+/**
+ * Disable JFR V2 when jdk.jfr could not be made available: clear the JFR
+ * enablement flags and unregister the hooks registered by initializeJFRv2().
+ *
+ * @param currentThread[in] the current J9VMThread
+ */
+void
+jfrDisableJFRV2Support(J9VMThread *currentThread);
+
+/**
+ * Emit a jdk.DataLoss event for the specified number of bytes lost.
+ *
+ * @param currentThread[in] the current J9VMThread
+ * @param bytes[in] number of bytes lost
+ */
+void
+jfrEmitDataLoss(J9VMThread *currentThread, U_64 bytes);
+
+/**
+ * Request a JFR periodic event to be generated.
+ *
+ * @param[in] currentThread the current J9VMThread
+ * @param[in] id the ID of the event to be requested
+ * @return true if the event was committed
+ */
+jboolean
+requestJFREvent(J9VMThread *currentThread, jlong id);
+
+/**
+ * Get a thread dump string for ThreadDump event and write it to the given buffer
+ *
+ * @param[in] currentThread the current J9VMThread
+ * @param[in] buffer the buffer that the thread dump will be written to
+ * @param[in] bufferSize size of the buffer
+ * @return the length of the thread dump string.
+ * */
+UDATA
+getThreadDump(J9VMThread *currentThread, U_8 *buffer, UDATA bufferSize);
+
+I_64
+getThreadTID(J9VMThread *currentThread, J9VMThread *vmThread);
+
+
+U_32
+emitStackTrace(J9VMThread *currentThread, I_32 skipCount);
+
+void
+flushJavaJFRBuffer(J9VMThread *currentThread, jobject eventWriterRef, I_32 uncommited, I_32 needed);
 #endif /* defined(J9VM_OPT_JFR) */
 
 #ifdef __cplusplus

@@ -182,7 +182,6 @@ jvm_add_exports(jvm
 	_JVM_Bind@12
 	_JVM_DefineClass@24
 	_JVM_DefineClassWithSourceCond@32
-	_JVM_EnqueueOperation@20
 	_JVM_GetCPFieldNameUTF@12
 	_JVM_GetClassConstructor@16
 	_JVM_GetClassConstructors@12
@@ -366,6 +365,7 @@ if(NOT JAVA_SPEC_VERSION LESS 17)
 		JVM_DumpClassListToFile
 		JVM_DumpDynamicArchive
 		JVM_GetProperties
+		JVM_RecordLibrary
 	)
 	if(J9VM_ZOS_3164_INTEROPERABILITY)
 		jvm_add_exports(jvm
@@ -538,7 +538,6 @@ if(J9VM_OPT_VALHALLA_VALUE_TYPES)
 		JVM_IsAtomicArray
 		JVM_IsFlatArray
 		JVM_IsNullRestrictedArray
-		JVM_IsValhallaEnabled
 		JVM_NewNullableAtomicArray
 		JVM_NewNullRestrictedAtomicArray
 		JVM_NewNullRestrictedNonAtomicArray

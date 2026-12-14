@@ -83,6 +83,7 @@
 #define J9ClassLargestAlignmentConstraintReference 0x800
 #define J9ClassLargestAlignmentConstraintDouble 0x1000
 #define J9ClassIsExemptFromValidation 0x2000
+#define J9ClassLargestAlignmentConstraintInteger 0x4000
 #define J9ClassCanSupportFastSubstitutability 0x8000
 #define J9ClassHasReferences 0x10000
 #define J9ClassRequiresPrePadding 0x20000
@@ -91,6 +92,7 @@
 #define J9ClassEnsureHashed 0x100000
 #define J9ClassHasOffloadAllowSubtasksNatives 0x200000
 #define J9ClassIsPrimitiveValueType 0x400000
+#define J9ClassLargestAlignmentConstraintShort 0x800000
 #define J9ClassNeedToPruneMemberNames 0x1000000
 #define J9ClassArrayIsNullRestricted 0x2000000
 #define J9ClassIsLoadedFromSnapshot 0x4000000
@@ -374,6 +376,7 @@ struct J9VMContinuation;
 typedef struct J9ThreadJFRState {
 	omrthread_thread_time_t prevThreadCPUTimes;
 	int64_t prevTimestamp;
+	U_64 dataLostTotal;
 } J9ThreadJFRState;
 
 typedef struct J9JFRBufferWalkState {
@@ -388,16 +391,23 @@ typedef struct J9JFRBuffer {
 	U_8 *bufferCurrent;
 } J9JFRBuffer;
 
+typedef struct J9JFRThreadObject {
+	jobject threadObject;
+	I_64 nativeTID;
+	I_64 javaTID;
+} J9JFRThreadObject;
+
 /* JFR event structures */
 
 #define J9JFR_EVENT_COMMON_FIELDS \
 	I_64 startTicks; \
 	UDATA eventType; \
-	struct J9VMThread *vmThread;
+	I_64 currentThreadTID;
 
 #define J9JFR_EVENT_WITH_STACKTRACE_FIELDS \
 	J9JFR_EVENT_COMMON_FIELDS \
-	UDATA stackTraceSize;
+	UDATA stackTraceSize; \
+	U_32 stackTraceID;
 
 typedef struct J9JFREvent {
 	J9JFR_EVENT_COMMON_FIELDS
@@ -406,6 +416,8 @@ typedef struct J9JFREvent {
 typedef struct J9JFREventWithStackTrace {
 	J9JFR_EVENT_WITH_STACKTRACE_FIELDS
 } J9JFREventWithStackTrace;
+
+#define J9JFRSTACKTRACEEVENT_STACKTRACE(jfrEvent) ((UDATA*)(((J9JFREventWithStackTrace*)(jfrEvent)) + 1))
 
 /* Variable-size structure - stackTraceSize worth of UDATA follow the fixed portion */
 typedef struct J9JFRExecutionSample {
@@ -418,8 +430,8 @@ typedef struct J9JFRExecutionSample {
 /* Variable-size structure - stackTraceSize worth of UDATA follow the fixed portion */
 typedef struct J9JFRThreadStart {
 	J9JFR_EVENT_WITH_STACKTRACE_FIELDS
-	struct J9VMThread *thread;
-	struct J9VMThread *parentThread;
+	I_64 threadTID;
+	I_64 parentThreadTID;
 } J9JFRThreadStart;
 
 #define J9JFRTHREADSTART_STACKTRACE(jfrEvent) ((UDATA *)(((J9JFRThreadStart *)(jfrEvent)) + 1))
@@ -439,7 +451,7 @@ typedef struct J9JFRMonitorWaited {
 	I_64 time;
 	I_64 duration;
 	struct J9Class *monitorClass;
-	struct J9VMThread *notifierThread;
+	I_64 notifierThreadTID;
 	BOOLEAN timedOut;
 	UDATA monitorAddress;
 } J9JFRMonitorWaited;
@@ -449,7 +461,6 @@ typedef struct J9JFRMonitorWaited {
 typedef struct J9JFRThreadParked {
 	J9JFR_EVENT_WITH_STACKTRACE_FIELDS
 	I_64 duration;
-	struct J9VMThread *thread;
 	struct J9Class *parkedClass;
 	I_64 timeOut;
 	I_64 untilTime;
@@ -461,9 +472,9 @@ typedef struct J9JFRThreadParked {
 typedef struct J9JFRMonitorEntered {
 	J9JFR_EVENT_WITH_STACKTRACE_FIELDS
 	I_64 duration;
-	struct J9VMThread *thread;
+	I_64 threadTID;
 	struct J9Class *monitorClass;
-	struct J9VMThread *previousOwner;
+	I_64 previousOwnerTID;
 	UDATA monitorAddress;
 } J9JFRMonitorEntered;
 
@@ -548,7 +559,75 @@ typedef struct J9JFRTypeID {
 	jlong id;
 	struct J9UTF8 *className;
 	BOOLEAN free;
+	BOOLEAN isEvent;
+	struct J9Class *eventClass;
 } J9JFRTypeID;
+
+typedef struct J9JFRNetworkUtilization {
+	J9JFR_EVENT_COMMON_FIELDS
+	char networkInterface[64];
+	I_64 readRate;
+	I_64 writeRate;
+} J9JFRNetworkUtilization;
+
+typedef struct JFRNetworkInterfaceStats {
+	struct JFRNetworkInterfaceStats *next;
+	char interfaceName[64];
+	uint64_t prevReadBytes;
+	uint64_t prevWriteBytes;
+} JFRNetworkInterfaceStats;
+
+typedef struct J9JFRDataLoss {
+	J9JFR_EVENT_COMMON_FIELDS
+	U_64 amount;
+	U_64 total;
+} J9JFRDataLoss;
+
+typedef struct J9JFRThreadDump {
+	J9JFR_EVENT_COMMON_FIELDS
+	U_8 *result;
+	UDATA resultLength;
+	UDATA bufferSize;
+} J9JFRThreadDump;
+
+typedef struct J9JFRThreadAllocationStatistics {
+	J9JFR_EVENT_COMMON_FIELDS
+	U_64 allocated;
+} J9JFRThreadAllocationStatistics;
+
+typedef struct J9JFRPhysicalMemory {
+	J9JFR_EVENT_COMMON_FIELDS
+	U_64 totalSize;
+	U_64 usedSize;
+} J9JFRPhysicalMemory;
+
+typedef struct J9JFRJavaEventData {
+	J9JFR_EVENT_COMMON_FIELDS
+	UDATA size;
+} J9JFRJavaEventData;
+
+#define J9JFRJAVAEVENTDATA_EVENTDATA(jfrEvent) ((U_8 *)(((J9JFRJavaEventData *)(jfrEvent)) + 1))
+
+/* Variable-size structure - stackTraceSize worth of UDATA follow the fixed portion */
+typedef struct J9JFRObjectAllocationSample {
+	J9JFR_EVENT_WITH_STACKTRACE_FIELDS
+	struct J9Class *objectClass;
+	UDATA weight;
+} J9JFRObjectAllocationSample;
+
+#define J9JFROBJECTALLOCATIONSAMPLE_STACKTRACE(jfrEvent) ((UDATA *)(((J9JFRObjectAllocationSample *)(jfrEvent)) + 1))
+
+typedef struct J9JFRClassLoaderStatistics {
+	J9JFR_EVENT_COMMON_FIELDS
+	struct J9ClassLoader *classLoader;
+	struct J9ClassLoader *parentClassLoader;
+	I_64 classCount;
+	U_64 chunkSize;
+	I_64 blockSize;
+	I_64 hiddenClassCount;
+	U_64 hiddenChunkSize;
+	U_64 hiddenBlockSize;
+} J9JFRClassLoaderStatistics;
 
 #endif /* defined(J9VM_OPT_JFR) */
 
@@ -1935,6 +2014,9 @@ typedef struct J9ROMFieldOffsetWalkResult {
 	IDATA backfillOffset;
 #if defined(J9VM_OPT_VALHALLA_FLATTENABLE_VALUE_TYPES)
 	struct J9Class* flattenedClass;
+#if defined(J9VM_OPT_VALHALLA_COMPACT_LAYOUTS)
+	UDATA flatFieldSize;
+#endif /* defined(J9VM_OPT_VALHALLA_COMPACT_LAYOUTS) */
 #endif /* defined(J9VM_OPT_VALHALLA_FLATTENABLE_VALUE_TYPES) */
 } J9ROMFieldOffsetWalkResult;
 
@@ -1956,10 +2038,18 @@ typedef struct J9ROMFieldOffsetWalkState {
 	UDATA firstSingleOffset;
 	UDATA firstObjectOffset;
 	UDATA firstDoubleOffset;
+#if defined(J9VM_OPT_VALHALLA_COMPACT_LAYOUTS)
+	UDATA firstShortOffset;
+	UDATA firstByteOffset;
+#endif /* defined(J9VM_OPT_VALHALLA_COMPACT_LAYOUTS) */
 	IDATA backfillOffsetToUse;
 	U_32 singlesSeen;
 	U_32 objectsSeen;
 	U_32 doublesSeen;
+#if defined(J9VM_OPT_VALHALLA_COMPACT_LAYOUTS)
+	U_32 shortsSeen;
+	U_32 bytesSeen;
+#endif /* defined(J9VM_OPT_VALHALLA_COMPACT_LAYOUTS) */
 	U_32 singleStaticsSeen;
 	U_32 objectStaticsSeen;
 	U_32 doubleStaticsSeen;
@@ -1976,9 +2066,17 @@ typedef struct J9ROMFieldOffsetWalkState {
 	UDATA firstFlatSingleOffset;
 	UDATA firstFlatObjectOffset;
 	UDATA firstFlatDoubleOffset;
+#if defined(J9VM_OPT_VALHALLA_COMPACT_LAYOUTS)
+	UDATA firstFlatShortOffset;
+	UDATA firstFlatByteOffset;
+#endif /* defined(J9VM_OPT_VALHALLA_COMPACT_LAYOUTS) */
 	UDATA currentFlatSingleOffset;
 	UDATA currentFlatObjectOffset;
 	UDATA currentFlatDoubleOffset;
+#if defined(J9VM_OPT_VALHALLA_COMPACT_LAYOUTS)
+	UDATA currentFlatShortOffset;
+	UDATA currentFlatByteOffset;
+#endif /* defined(J9VM_OPT_VALHALLA_COMPACT_LAYOUTS) */
 	BOOLEAN classRequiresPrePadding;
 	UDATA flatBackFillSize;
 #endif /* defined(J9VM_OPT_VALHALLA_FLATTENABLE_VALUE_TYPES) */
@@ -2073,6 +2171,9 @@ typedef struct J9Module {
 	struct J9HashTable *removeExportsHashTable;
 	BOOLEAN isLoose;
 	BOOLEAN isOpen;
+#if defined(J9VM_OPT_JFR)
+	U_32 moduleID;
+#endif /* defined(J9VM_OPT_JFR) */
 } J9Module;
 
 typedef struct J9Package {
@@ -2307,7 +2408,6 @@ typedef struct J9BytecodeVerificationData {
 	J9HashTable *strictFields;
 	UDATA strictFieldsUnsetCount;
 	J9HashTable *earlyLarvalFrames;
-	J9EarlyLarvalFrame *earlyLarvalFramePrevious;
 #endif /* defined(J9VM_OPT_VALHALLA_STRICT_FIELDS) */
 } J9BytecodeVerificationData;
 
@@ -2353,7 +2453,6 @@ typedef struct J9NativeLibrary {
 	IDATA  ( *send_lifecycle_event)(struct J9VMThread* vmThread, struct J9NativeLibrary* library, const char * functionName, IDATA defaultResult) ;
 	UDATA  ( *close)(struct J9VMThread* vmThread, struct J9NativeLibrary* library) ;
 	UDATA  ( *bind_method)(struct J9VMThread* vmThread, struct J9NativeLibrary* library, struct J9Method* method, char* functionName, char* argSignature) ;
-	UDATA  ( *dispatch_method)(struct J9VMThread* vmThread, struct J9NativeLibrary* library, struct J9Method* method, struct J9HookedNative* hookInfo, void* arguments, void** returnValue) ;
 	struct J9Pool* hookedNatives;
 	omrthread_monitor_t hookedNativesMonitor;
 } J9NativeLibrary;
@@ -2408,8 +2507,9 @@ typedef struct J9ClassPatchMap {
 
 #define CPE_FLAG_BOOTSTRAP 						1
 #define CPE_FLAG_USER							2
+#define CPE_FLAG_NESTED							4
 
-#define CPE_CLASSPATH_TYPE_MASK  (CPE_FLAG_BOOTSTRAP | CPE_FLAG_USER)
+#define CPE_CLASSPATH_TYPE_MASK  (CPE_FLAG_BOOTSTRAP | CPE_FLAG_USER | CPE_FLAG_NESTED)
 
 /* J9BCTranslationData is no longer used in the code, but the constants are.
  * DDR requires that the structure continue to exist to hold the constants.
@@ -2936,7 +3036,7 @@ typedef struct J9StackWalkState {
 	void* inlineMap;
 	UDATA loopBreaker;
 	/* The size of J9StackWalkState must be a multiple of 8 because it is inlined into
-	 * J9VMThread where alignment assumotions are being made.
+	 * J9VMThread where alignment assumptions are being made.
 	 */
 #if 1 && !defined(J9VM_ENV_DATA64) /* Change to 0 or 1 based on number of fields above */
 	U_32 padTo8;
@@ -3695,7 +3795,16 @@ typedef struct J9Class {
 #endif /* defined(J9VM_OPT_OPENJDK_METHODHANDLE) */
 #if defined(J9VM_OPT_VALHALLA_FLATTENABLE_VALUE_TYPES)
 	struct J9Class *nullRestrictedArrayClass;
+#if defined(J9VM_OPT_VALHALLA_COMPACT_LAYOUTS)
+	UDATA flatFieldSize;
+#endif /* defined(J9VM_OPT_VALHALLA_COMPACT_LAYOUTS) */
 #endif /* defined(J9VM_OPT_VALHALLA_FLATTENABLE_VALUE_TYPES) */
+#if defined(J9VM_OPT_JFR)
+	U_32 classID;
+#if defined(J9VM_ENV_DATA64)
+	U_32 paddingForClassID; /* This is used to preserve alignment under 64 bit. */
+#endif /* defined(J9VM_ENV_DATA64) */
+#endif /* defined(J9VM_OPT_JFR) */
 } J9Class;
 
 /* Interface classes can never be instantiated, so the following fields in J9Class will not be used:
@@ -3800,7 +3909,16 @@ typedef struct J9ArrayClass {
 	 * A null-restricted J9ArrayClass points to its nullable companion, if one exists.
 	 */
 	struct J9Class *companionArray;
+#if defined(J9VM_OPT_VALHALLA_COMPACT_LAYOUTS)
+	UDATA flatFieldSize;
+#endif /* defined(J9VM_OPT_VALHALLA_COMPACT_LAYOUTS) */
 #endif /* defined(J9VM_OPT_VALHALLA_FLATTENABLE_VALUE_TYPES) */
+#if defined(J9VM_OPT_JFR)
+	U_32 classID;
+#if defined(J9VM_ENV_DATA64)
+	U_32 paddingForClassID; /* This is used to preserve alignment under 64 bit. */
+#endif /* defined(J9VM_ENV_DATA64) */
+#endif /* defined(J9VM_OPT_JFR) */
 } J9ArrayClass;
 
 #if defined(LINUX) && defined(J9VM_ARCH_X86) && !defined(OSX)
@@ -3867,7 +3985,7 @@ typedef struct J9ClassLoader {
 	omrthread_monitor_t hotFieldPoolMutex;
 	omrthread_rwmutex_t cpEntriesMutex;
 	UDATA initClassPathEntryCount;
-	UDATA asyncGetCallTraceUsed;
+	UDATA keepJNIIDs;
 	omrthread_monitor_t mapCacheMutex;
 	struct J9HashTable* localmapCache;
 	struct J9HashTable* argsbitsCache;
@@ -3906,6 +4024,7 @@ typedef struct J9ClassLoader {
 	void *outlivingLoaders;
 #if defined(J9VM_OPT_JFR)
 	UDATA loadedClassCount;
+	U_32 classLoaderID;
 #endif /* defined(J9VM_OPT_JFR) */
 } J9ClassLoader;
 
@@ -4294,6 +4413,19 @@ typedef struct J9ClassCastParms {
 	struct J9Class* castClass;
 } J9ClassCastParms;
 
+typedef struct J9JITMemDisclaimInfo {
+	BOOLEAN dataCacheDisclaimEnabled;
+	BOOLEAN iProfilerDisclaimEnabled;
+	BOOLEAN runtimeAssumptionDisclaimEnabled;
+	BOOLEAN codeCacheDisclaimEnabled;
+	BOOLEAN AOTCodeCacheDisclaimEnabled;
+	BOOLEAN sccDisclaimEnabled;
+	BOOLEAN disclaimOnSwap;
+	BOOLEAN disclaimOnFile;
+	const char *disclaimDir;
+	const char *sccDisclaimDir;
+} J9JITMemDisclaimInfo;
+
 /* @ddr_namespace: map_to_type=J9JITConfig */
 
 typedef struct J9JITConfig {
@@ -4567,6 +4699,7 @@ typedef struct J9JITConfig {
 	IDATA verboseOutputLevel;
 	omrthread_monitor_t compilationMonitor;
 	void* compilationInfo;
+	J9JITMemDisclaimInfo memDisclaimInfo;
 	void* aotCompilationInfo;
 	void* pseudoTOC;
 	void* i2jTransition;
@@ -4645,6 +4778,8 @@ typedef struct J9JITConfig {
 	void ( *printAOTHeaderProcessorFeatures)(struct TR_AOTHeader * aotHeaderAddress, char * buff, const size_t BUFF_SIZE);
 	struct OMRProcessorDesc targetProcessor;
 	struct OMRProcessorDesc relocatableTargetProcessor;
+	const char *platformInfo;
+	const char *vendor;
 #if defined(J9VM_OPT_JITSERVER)
 	int32_t (*startJITServer)(struct J9JITConfig *jitConfig);
 	int32_t (*waitJITServerTermination)(struct J9JITConfig *jitConfig);
@@ -4948,6 +5083,7 @@ typedef struct J9MemoryManagerFunctions {
 #if defined(J9VM_GC_FINALIZATION)
 	int  ( *j9gc_finalizer_startup)(struct J9JavaVM * vm) ;
 	void  ( *j9gc_finalizer_shutdown)(struct J9JavaVM * vm) ;
+	void  ( *j9gc_gcThreads_shutdown)(struct J9JavaVM * vm) ;
 	UDATA ( *j9gc_wait_for_reference_processing)(struct J9JavaVM * vm) ;
 	void  ( *runFinalization)(struct J9VMThread *vmThread) ;
 #endif /* defined(J9VM_GC_FINALIZATION) */
@@ -5004,6 +5140,11 @@ typedef struct J9MemoryManagerFunctions {
 	UDATA  ( *j9gc_get_softmx)(struct J9JavaVM *javaVM) ;
 	UDATA  ( *j9gc_get_initial_heap_size)(struct J9JavaVM *javaVM) ;
 	UDATA  ( *j9gc_get_maximum_heap_size)(struct J9JavaVM *javaVM) ;
+	UDATA  ( *j9gc_get_max_tenuring_threshold)(struct J9JavaVM *javaVM) ;
+	UDATA  ( *j9gc_get_initial_tenuring_threshold)(struct J9JavaVM *javaVM) ;
+	UDATA  ( *j9gc_get_tlh_minimum_size)(struct J9JavaVM *javaVM) ;
+	UDATA  ( *j9gc_get_tlh_refill_waste_limit)(struct J9JavaVM *javaVM) ;
+	BOOLEAN  ( *j9gc_is_tlab_enabled)(struct J9JavaVM *javaVM) ;
 	UDATA  ( *j9gc_get_minimum_young_generation_size)(struct J9JavaVM *javaVM) ;
 	UDATA  ( *j9gc_get_maximum_young_generation_size)(struct J9JavaVM *javaVM) ;
 	UDATA  ( *j9gc_objaccess_checkClassLive)(struct J9JavaVM *javaVM, J9Class *classPtr) ;
@@ -5111,6 +5252,8 @@ typedef struct J9MemoryManagerFunctions {
 	U_64  ( *j9gc_get_sum_of_pauses)(struct J9VMThread *vmThread) ;
 	jint  ( *j9gc_register_jfr_hooks)(struct J9JavaVM *javaVM) ;
 	void  ( *j9gc_deregister_jfr_hooks)(struct J9JavaVM *javaVM) ;
+	void*  ( *j9gc_get_heap_base)(struct J9JavaVM *javaVM) ;
+	void*  ( *j9gc_get_heap_top)(struct J9JavaVM *javaVM) ;
 	UDATA  ( *j9gc_modron_global_collect)(struct J9VMThread *vmThread) ;
 	UDATA  ( *j9gc_modron_global_collect_with_overrides)(struct J9VMThread *vmThread, U_32 overrideFlags) ;
 	UDATA  ( *j9gc_modron_local_collect)(struct J9VMThread *vmThread) ;
@@ -5133,11 +5276,14 @@ typedef struct J9MemoryManagerFunctions {
 	UDATA  ( *j9gc_arraylet_getLeafLogSize)(struct J9JavaVM* javaVM) ;
 	void  ( *j9gc_get_offheap_data)(struct J9JavaVM *javaVM, void **offheapControlStructure, void **base, void **top, UDATA *usage);
 	void  ( *j9gc_set_allocation_sampling_interval)(struct J9JavaVM *vm, UDATA samplingInterval);
+	void   ( *j9gc_set_internal_allocation_sampling_interval)(struct J9JavaVM *vm, UDATA samplingInterval);
+	UDATA  ( *j9gc_get_internal_allocation_sampling_interval)(struct J9JavaVM *vm);
 	void  ( *j9gc_set_allocation_threshold)(struct J9VMThread *vmThread, UDATA low, UDATA high) ;
 	void  ( *j9gc_objaccess_recentlyAllocatedObject)(struct J9VMThread *vmThread, J9Object *dstObject) ;
 	void  ( *j9gc_objaccess_postStoreClassToClassLoader)(struct J9VMThread *vmThread, J9ClassLoader *destClassLoader, J9Class *srcClass) ;
 	void  ( *j9gc_objaccess_postStoreModuleToClassLoader)(struct J9VMThread *vmThread, J9ClassLoader *destClassLoader, J9Module *srcModule) ;
 	I_32  ( *j9gc_objaccess_getObjectHashCode)(struct J9JavaVM *vm, J9Object* object) ;
+	UDATA  ( *j9gc_objaccess_getIndexableObjectHashSlotOffset)(struct J9JavaVM *vm, J9IndexableObject *arrayPtr) ;
 	j9object_t  ( *j9gc_createJavaLangString)(struct J9VMThread *vmThread, U_8 *data, UDATA length, UDATA stringFlags) ;
 	j9object_t  ( *j9gc_createJavaLangStringWithUTFCache)(struct J9VMThread *vmThread, struct J9UTF8 *utf) ;
 	j9object_t  ( *j9gc_internString)(struct J9VMThread *vmThread, j9object_t sourceString) ;
@@ -5487,6 +5633,7 @@ typedef struct J9InternalVMFunctions {
 #endif /* defined(J9VM_OPT_METHOD_HANDLE) */
 	void  ( *fatalRecursiveStackOverflow)(struct J9VMThread *currentThread) ;
 	void  ( *setIllegalAccessErrorNonPublicInvokeInterface)(struct J9VMThread *currentThread, J9Method *method) ;
+	BOOLEAN  ( *shouldThrowIllegalAccessForAbstractInvokeInterface)(struct J9VMThread *currentThread, J9ROMMethod *romMethod, J9Class *receiverClass, J9Method **foundMethod) ;
 	IDATA ( *createThreadWithCategory)(omrthread_t* handle, UDATA stacksize, UDATA priority, UDATA suspend, omrthread_entrypoint_t entrypoint, void* entryarg, U_32 category) ;
 	IDATA ( *attachThreadWithCategory)(omrthread_t* handle, U_32 category) ;
 	struct J9Method* ( *searchClassForMethod)(J9Class *clazz, U_8 *name, UDATA nameLength, U_8 *sig, UDATA sigLength) ;
@@ -5538,6 +5685,7 @@ typedef struct J9InternalVMFunctions {
 	BOOLEAN ( *isFieldNullRestricted)(J9ROMFieldShape *field);
 	UDATA ( *getFlattenableFieldOffset)(struct J9Class *fieldOwner, J9ROMFieldShape *field);
 	BOOLEAN ( *isFlattenableFieldFlattened)(J9Class *fieldOwner, J9ROMFieldShape *field);
+	BOOLEAN ( *isFieldFlattened)(J9Class *fieldOwner, J9ROMFieldShape *field);
 	struct J9Class* ( *getFlattenableFieldType)(J9Class *fieldOwner, J9ROMFieldShape *field);
 	UDATA ( *getFlattenableFieldSize)(struct J9VMThread* currentThread, J9Class *fieldOwner, J9ROMFieldShape *field);
 	UDATA ( *arrayElementSize)(J9ArrayClass* arrayClass);
@@ -5545,7 +5693,7 @@ typedef struct J9InternalVMFunctions {
 	j9object_t ( *cloneValueType)(struct J9VMThread *currentThread, struct J9Class *receiverClass, j9object_t original, BOOLEAN fastPath);
 	void ( *putFlattenableField)(struct J9VMThread *currentThread, struct J9RAMFieldRef *cpEntry, j9object_t receiver, j9object_t paramObject);
 #if JAVA_SPEC_VERSION >= 15
-	I_32 (*checkClassBytes) (struct J9VMThread *currentThread, U_8* classBytes, UDATA classBytesLength, U_8* segment, U_32 segmentLength);
+	I_32 (*checkClassBytes) (struct J9VMThread *currentThread, U_8* classBytes, UDATA classBytesLength, U_8* segment, U_32 segmentLength, UDATA availableOSStackSpace);
 #endif /* JAVA_SPEC_VERSION >= 15 */
 	void ( *storeFlattenableArrayElement)(struct J9VMThread *currentThread, j9object_t receiverObject, U_32 index, j9object_t paramObject);
 	j9object_t ( *loadFlattenableArrayElement)(struct J9VMThread *currentThread, j9object_t receiverObject, U_32 index, BOOLEAN fast);
@@ -5614,20 +5762,39 @@ typedef struct J9InternalVMFunctions {
 	I_32 (*invoke31BitJNI_OnXLoad)(struct J9JavaVM *vm, void *handle, jboolean isOnLoad, void *reserved);
 #endif /* defined(J9VM_ZOS_3164_INTEROPERABILITY) && (JAVA_SPEC_VERSION >= 17) */
 #if defined(J9VM_OPT_JFR)
-	jint (*initializeJFR)(struct J9JavaVM *vm, BOOLEAN lateInit);
+	jint (*initializeJFR)(struct J9JavaVM *vm);
+	BOOLEAN (*startJFRRecording)(struct J9JavaVM *vm);
+	void (*stopJFRRecording)(struct J9JavaVM *vm);
 	jboolean (*isJFREnabled)(struct J9JavaVM *vm);
+	jboolean (*isJFRV2SupportEnabled)(struct J9JavaVM *vm);
 	jboolean (*isJFRRecordingStarted)(struct J9JavaVM *vm);
-	void (*jfrDump)(struct J9VMThread *currentThread, BOOLEAN finalWrite);
+	jboolean (*isJFRCreated)(struct J9JavaVM *vm);
+	void (*jfrDump)(struct J9VMThread *currentThread, BOOLEAN newChunk);
+	void (*enableJFRRecordingOnThread)(struct J9VMThread *currentThread, j9object_t threadObject);
+	void (*disableJFRRecordingOnThread)(struct J9VMThread *currentThread, j9object_t threadObject);
+	BOOLEAN (*isJFRRecordingDisabledOnThread)(struct J9VMThread *currentThread, struct J9VMThread *sampleThread);
 	void (*jfrExecutionSample)(struct J9VMThread *currentThread, struct J9VMThread *sampleThread);
 	void  (*jfrOldGarbageCollection)(struct OMR_VMThread *omrVMThread) ;
 	void  (*jfrYoungGarbageCollection)(struct OMR_VMThread *omrVMThread) ;
 	void  (*jfrGarbageCollection)(struct OMR_VMThread *omrVMThread) ;
+	void  (*jfrGCHeapSummary)(struct OMR_VMThread *omrVMThread, U_32 gcWhenID) ;
 	jboolean (*setJFRRecordingFileName)(struct J9JavaVM *vm, char *fileName);
 	void (*tearDownJFR)(struct J9JavaVM *vm);
 	jlong (*getTypeIdUTF8)(struct J9VMThread *currentThread, struct J9ClassLoader *classLoader, struct J9UTF8 *className, BOOLEAN freeName);
 	jlong (*getTypeId)(struct J9VMThread *currentThread, struct J9Class *clazz);
 	void (*jvmUpcallsEagerByteInstrumentation)(struct J9VMThread *currentThread, struct J9Class *superClass, U_8 *className, U_16 classNameLength, struct J9ClassLoader *loader, U_8 *classData, UDATA classDataLength, U_8 **newClassData, UDATA *newClassDataLength);
+	void (*jvmUpcallsOnRetransform)(jvmtiEnv *jvmtiEnv, JNIEnv *jniEnv, jclass classBeingRedefined, jobject loader, const char *name, jobject protectionDomain, jint classDataLen, const unsigned char *classData, jint *newClassDataLen, unsigned char **newClassData);
 	j9object_t (*jvmUpcallTransformArrayToList)(struct J9VMThread *currentThread, j9object_t array);
+	void (*jvmUpcallsTransformJFREventClass)(struct J9VMThread *currentThread, U_8 *classData, UDATA classDataLength, U_8 **newClassData, UDATA *newClassDataLength);
+	jobject (*createNewEventWriter)(struct J9VMThread *currentThread);
+	void (*jfrInitializeInternalStructures)(struct J9VMThread *currentThread);
+	void (*jfrDisableJFRV2Support)(struct J9VMThread *currentThread);
+	void (*jfrEmitDataLoss)(struct J9VMThread *currentThread, U_64 bytes);
+	jboolean (*requestJFREvent)(struct J9VMThread *currentThread, jlong id);
+	BOOLEAN (*setupChunkMonitor)(struct J9VMThread *currentThread);
+	I_64 (*getThreadTID)(struct J9VMThread *currentThread, struct J9VMThread *vmThread);
+	U_32 (*emitStackTrace)(struct J9VMThread *currentThread, I_32 skipCount);
+	void (*flushJavaJFRBuffer)(struct J9VMThread *currentThread, jobject eventWriterRef, I_32 uncommited, I_32 needed);
 #endif /* defined(J9VM_OPT_JFR) */
 #if defined(J9VM_OPT_SNAPSHOTS)
 	void (*initializeSnapshotClassLoaderObject)(struct J9JavaVM *javaVM, struct J9ClassLoader *classLoader, j9object_t classLoaderObject);
@@ -6027,6 +6194,8 @@ typedef struct J9VMThread {
 	struct J9HashTable * volatile utfCache;
 #if defined(J9VM_OPT_JFR)
 	J9JFRBuffer jfrBuffer;
+	J9JFRBuffer jfrJavaEventBuffer;
+	jobject eventWriterRef;
 #endif /* defined(J9VM_OPT_JFR) */
 #if JAVA_SPEC_VERSION >= 16
 	U_64 *ffiArgs;
@@ -6130,6 +6299,78 @@ typedef struct J9VMThread {
 #define J9VMTHREAD_DISCONTIGUOUS_INDEXABLE_HEADER_SIZE(vmThread) ((vmThread)->discontiguousIndexableHeaderSize)
 #define J9VMTHREAD_UNSAFE_INDEXABLE_HEADER_SIZE(vmThread) ((vmThread)->unsafeIndexableHeaderSize)
 
+#if defined(J9VM_OPT_JFR)
+/* This matches jdk.jfr.internal.LogLevel. */
+typedef enum JFRLogLevel {
+	JFRLOG_LEVEL_INVALID = 0,
+	JFRLOG_LEVEL_TRACE   = 1,
+	JFRLOG_LEVEL_DEBUG   = 2,
+	JFRLOG_LEVEL_INFO    = 3,
+	JFRLOG_LEVEL_WARN    = 4,
+	JFRLOG_LEVEL_ERROR   = 5,
+} JFRLogLevel;
+
+/* JFR individual tags */
+typedef enum JFRLogTag {
+	JFRTAG_INVALID    = 0,
+	JFRTAG_JFR        = 0x0001,
+	JFRTAG_SYSTEM     = 0x0002,
+	JFRTAG_EVENT      = 0x0004,
+	JFRTAG_SETTING    = 0x0008,
+	JFRTAG_BYTECODE   = 0x0010,
+	JFRTAG_PARSER     = 0x0020,
+	JFRTAG_METADATA   = 0x0040,
+	JFRTAG_STREAMING  = 0x0080,
+	JFRTAG_THROTTLE   = 0x0100,
+	JFRTAG_DCMD       = 0x0200,
+	JFRTAG_START      = 0x0400
+} JFRLogTag;
+
+/* These are valid tag combinations, and should match jdk.jfr.internal.LogTag. */
+typedef enum JFRLogTagCombination {
+	JFRCOMBINATION_JFRTAG_INVALID       = 0, /* invalid JFR tag */
+	JFRCOMBINATION_JFR                  = JFRTAG_JFR,
+	JFRCOMBINATION_JFR_SYSTEM           = JFRTAG_JFR | JFRTAG_SYSTEM,
+	JFRCOMBINATION_JFR_SYSTEM_EVENT     = JFRTAG_JFR | JFRTAG_SYSTEM | JFRTAG_EVENT,
+	JFRCOMBINATION_JFR_SYSTEM_SETTING   = JFRTAG_JFR | JFRTAG_SYSTEM | JFRTAG_SETTING,
+	JFRCOMBINATION_JFR_SYSTEM_BYTECODE  = JFRTAG_JFR | JFRTAG_SYSTEM | JFRTAG_BYTECODE,
+	JFRCOMBINATION_JFR_SYSTEM_PARSER    = JFRTAG_JFR | JFRTAG_SYSTEM | JFRTAG_PARSER,
+	JFRCOMBINATION_JFR_SYSTEM_METADATA  = JFRTAG_JFR | JFRTAG_SYSTEM | JFRTAG_METADATA,
+	JFRCOMBINATION_JFR_SYSTEM_STREAMING = JFRTAG_JFR | JFRTAG_SYSTEM | JFRTAG_STREAMING,
+	JFRCOMBINATION_JFR_SYSTEM_THROTTLE  = JFRTAG_JFR | JFRTAG_SYSTEM | JFRTAG_THROTTLE,
+	JFRCOMBINATION_JFR_METADATA         = JFRTAG_JFR | JFRTAG_METADATA,
+	JFRCOMBINATION_JFR_EVENT            = JFRTAG_JFR | JFRTAG_EVENT,
+	JFRCOMBINATION_JFR_SETTING          = JFRTAG_JFR | JFRTAG_SETTING,
+	JFRCOMBINATION_JFR_DCMD             = JFRTAG_JFR | JFRTAG_DCMD,
+	JFRCOMBINATION_JFR_START            = JFRTAG_JFR | JFRTAG_START,
+	JFRCOMBINATION_JFRTAG_COUNT         = 14 /* the number of valid log tag combinations */
+} JFRLogTagCombination;
+
+typedef enum JFRLogOutputType {
+	JFROUTPUT_STDOUT,   /* 0 */
+	JFROUTPUT_STDERR,   /* 1 */
+	JFROUTPUT_FILE      /* 2 */
+} JFRLogOutputType;
+
+typedef struct JFRCheckpointEventTables {
+	J9HashTable *classTable;
+	J9HashTable *packageTable;
+	J9HashTable *moduleTable;
+	J9HashTable *classLoaderTable;
+	J9HashTable *methodTable;
+	J9HashTable *stringUTF8Table;
+	J9HashTable *threadGroupTable;
+	U_32 classCount;
+	U_32 packageCount;
+	U_32 moduleCount;
+	U_32 classLoaderCount;
+	U_32 methodCount;
+	U_32 threadGroupCount;
+	void **globalStringTable;
+	U_32 globalStringTableCount;
+	U_32 stackTraceCount;
+} JFRCheckpointEventTables;
+
 typedef struct JFRState {
 	char *jfrFileName;
 	const char *jfrCMDLineOption;
@@ -6138,16 +6379,30 @@ typedef struct JFRState {
 	IDATA blobFileDescriptor;
 	void *jfrWriter;
 	UDATA jfrChunkCount;
+	/* target ObjectAllocationSample events per second (default 150) */
+	UDATA objectAllocationSampleThrottleRate;
+	/* bytes interval between ObjectAllocationSample events per thread */
+	UDATA objectAllocationSampleInterval;
+	/* hires-clock ticks when the last GC cycle ended; 0 if no GC has occurred */
+	uint64_t lastGCCycleEndTicks;
+	U_64 metadataID;
 	I_64 chunkStartTime;
 	I_64 chunkStartTicks;
+	U_8 chunkGeneration;
+	U_64 lastGenerationFileCursor;
+	I_64 lastCheckpointEvent;
+	JFRCheckpointEventTables checkpointEventTables;
 	void *constantEvents;
 	BOOLEAN isConstantEventsInitialized;
 	BOOLEAN isStarted;
+	BOOLEAN isCreated;
 	omrthread_monitor_t isConstantEventsInitializedMutex;
 	omrthread_process_time_t prevProcCPUTimes;
 	int64_t prevProcTimestamp;
 	int64_t prevContextSwitchTimestamp;
 	uint64_t prevContextSwitches;
+	int64_t prevNetworkTimestamp;
+	void *networkInterfaceStatsList;
 	omrthread_monitor_t typeIDMonitor;
 	jlong typeIDcount;
 	char *delay;
@@ -6155,8 +6410,35 @@ typedef struct JFRState {
 	jclass jfrInternalEventClassRef;
 	jclass jfrEventClassRef;
 	J9Method *onRetransformUpcallMethod;
+	J9Method *bytesForEagerInstrumentation;
 	J9Method *transformToListMethod;
+	J9Method *transformJFREventClassMethod;
+	J9Method *constructorEventWriterMethod;
+	J9HashTable *threadObjectJNIRefTable;
+	omrthread_monitor_t threadObjectsMutex;
+	jobject chunkRotationMonitor;
+	jboolean shouldRotateDisk;
+	U_32 stackTraceIDCount;
+	/**
+	 * Enabled-flag array indexed by JFR event/type ID, sized to
+	 * jfrEventEnabledFlagsSize; NULL until allocated.
+	 */
+	U_8 *jfrEventEnabledFlags;
+	jlong jfrEventEnabledFlagsSize;
+	IDATA startPositionOffset;
+	IDATA startPositionAddressOffset;
+	IDATA currentPositionOffset;
+	IDATA maxPositionOffset;
+	jvmtiEnv *jvmtiAgent;
+	JFRLogOutputType jfrLogOutput;
+	char *jfrLogFileName;
+	IDATA logFileDescriptor;
+	/* The array is indexed by jdk.jfr.internal.LogTag ordinals. */
+	JFRLogLevel jfrLogTagSet[JFRCOMBINATION_JFRTAG_COUNT];
+	/* JFR logging is enabled by default; can be disabled via -Xlog:disable. */
+	jboolean jfrLogEnabled;
 } JFRState;
+#endif /* defined(J9VM_OPT_JFR) */
 
 typedef struct J9ReflectFunctionTable {
 	jobject  ( *idToReflectMethod)(struct J9VMThread* vmThread, jmethodID methodID) ;
@@ -6614,6 +6896,9 @@ typedef struct J9JavaVM {
 #endif /* defined(WIN32) */
 #endif /* defined(J9VM_INTERP_ATOMIC_FREE_JNI_USES_FLUSH) */
 	omrthread_monitor_t constantDynamicMutex;
+#if defined(J9VM_OPT_VALHALLA_VALUE_TYPES)
+	UDATA hashMaxRecDepth;
+#endif /* defined(J9VM_OPT_VALHALLA_VALUE_TYPES) */
 #if defined(J9VM_OPT_VALHALLA_FLATTENABLE_VALUE_TYPES)
 	UDATA valueFlatteningThreshold;
 	omrthread_monitor_t valueTypeVerificationMutex;
@@ -6707,6 +6992,10 @@ typedef struct J9JavaVM {
 	UDATA jfrSamplerState;
 	IDATA jfrAsyncKey;
 	IDATA jfrThreadCPULoadAsyncKey;
+	UDATA isJFRExcludedOffset;
+#if JAVA_SPEC_VERSION >= 17
+	IDATA jfrThreadAllocationStatisticsAsyncKey;
+#endif /* JAVA_SPEC_VERSION >= 17 */
 #endif /* defined(J9VM_OPT_JFR) */
 	UDATA unsafeIndexableHeaderSize;
 #if defined(J9VM_OPT_SNAPSHOTS)
@@ -6715,7 +7004,9 @@ typedef struct J9JavaVM {
 	omrthread_monitor_t rcpCacheMutex;
 #endif /* defined(J9VM_OPT_SNAPSHOTS) */
 #if defined(J9VM_OPT_JFR)
-	UDATA loadedClassCount;
+	U_32 loadedClassCount;
+	U_32 classLoaderCount;
+	U_32 moduleCount;
 #endif /* defined(J9VM_OPT_JFR) */
 #if JAVA_SPEC_VERSION >= 24
 	J9VMContinuation *blockedContinuations;

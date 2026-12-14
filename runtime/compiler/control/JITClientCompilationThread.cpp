@@ -253,8 +253,8 @@ static bool handleResponse(JITServer::MessageType response, JITServer::ClientStr
             client->write(response, ranges, unloadedClasses->getMaxRanges(), serializedCHTable, dltedMethods);
 
             if ((previousUID != serverUID) && TR::Options::getVerboseOption(TR_VerboseJITServerConns)) {
-                TR_VerboseLog::writeLineLocked(TR_Vlog_JITServer, "t=%6u Connected to a server (serverUID=%llu)",
-                    (uint32_t)compInfo->getPersistentInfo()->getElapsedTime(), (unsigned long long)serverUID);
+                TR_VerboseLog::writeLineLocked(TR_Vlog_JITServer, "t=%6llu Connected to a server (serverUID=%llu)",
+                    (unsigned long long)compInfo->getPersistentInfo()->getElapsedTime(), (unsigned long long)serverUID);
             }
         } break;
         case MessageType::ClientSessionData_getPermanentLoaders: {
@@ -381,6 +381,38 @@ static bool handleResponse(JITServer::MessageType response, JITServer::ClientStr
             }
             client->write(response, methods, methodsInfo);
         } break;
+        case MessageType::VM_getResolvedMethodsForNameAndMirror: {
+            auto recv = client->getRecvData<TR_OpaqueClassBlock *, std::string>();
+            TR_OpaqueClassBlock *clazz = std::get<0>(recv);
+            auto &methodNameString = std::get<1>(recv);
+
+            auto nameLength = methodNameString.size();
+            J9Method *j9methods = (J9Method *)fe->getMethods(clazz);
+            uint32_t numMethods = fe->getNumMethods(clazz);
+
+            // Create mirrors and put methodInfo for each method in a vector to be sent to the server
+            J9ROMMethod *romMethod = J9ROMCLASS_ROMMETHODS(TR::Compiler->cls.romClassOf(clazz));
+            std::vector<J9Method *> methods;
+            std::vector<TR_ResolvedJ9JITServerMethodInfo> methodsInfo;
+            for (uint32_t i = 0; i < numMethods; i++) {
+                J9Method *method = j9methods + i;
+
+                J9UTF8 *mName = J9ROMMETHOD_NAME(romMethod);
+                if ((J9UTF8_LENGTH(mName) == nameLength)
+                    && (memcmp(utf8Data(mName), methodNameString.c_str(), nameLength) == 0)) {
+                    TR_ResolvedJ9JITServerMethodInfo methodInfo;
+                    TR_ResolvedJ9JITServerMethod::createResolvedMethodMirror(methodInfo, (TR_OpaqueMethodBlock *)method,
+                        0, 0, fe, trMemory);
+
+                    methods.push_back(method);
+                    methodsInfo.push_back(methodInfo);
+                }
+
+                romMethod = nextROMMethod(romMethod);
+            }
+
+            client->write(response, methods, methodsInfo);
+        } break;
         case MessageType::VM_getVMInfo: {
             ClientSessionData::VMInfo vmInfo = {};
             J9JavaVM *javaVM = vmThread->javaVM;
@@ -430,6 +462,7 @@ static bool handleResponse(JITServer::MessageType response, JITServer::ClientStr
             fe->getNurserySpaceBounds(&vmInfo._nurserySpaceBoundsBase, &vmInfo._nurserySpaceBoundsTop);
             vmInfo._lowTenureAddress = fe->getLowTenureAddress();
             vmInfo._highTenureAddress = fe->getHighTenureAddress();
+            vmInfo._valueFlatteningThreshold = TR::Compiler->om.valueTypesFlatteningThreshold();
 
             {
                 TR::VMAccessCriticalSection getVMInfo(fe);
@@ -447,6 +480,7 @@ static bool handleResponse(JITServer::MessageType response, JITServer::ClientStr
                     vmInfo._srConstructorAccessorClass = NULL;
 #endif // J9VM_OPT_SIDECAR
                 vmInfo._extendedRuntimeFlags2 = javaVM->extendedRuntimeFlags2;
+                vmInfo._extendedRuntimeFlags3 = javaVM->extendedRuntimeFlags3;
 #if defined(J9VM_OPT_OPENJDK_METHODHANDLE)
                 // These offsets are initialized later on
                 vmInfo._vmtargetOffset = 0;
@@ -1028,6 +1062,18 @@ static bool handleResponse(JITServer::MessageType response, JITServer::ClientStr
             client->write(response, result, knot->getPointerLocation(mhIndex),
                 knot->getPointerLocation(expectedTypeIndex));
         } break;
+        case MessageType::VM_getConvertedMethodHandle: {
+            auto recv = client->getRecvData<TR::KnownObjectTable::Index, TR::KnownObjectTable::Index>();
+            TR::KnownObjectTable::Index mhIndex = std::get<0>(recv);
+            TR::KnownObjectTable::Index desiredTypeIndex = std::get<1>(recv);
+
+            TR::KnownObjectTable::Index convertedMHIndex
+                = fe->getConvertedMethodHandle(comp, mhIndex, desiredTypeIndex);
+            uintptr_t *mhObj = NULL;
+            if (convertedMHIndex != TR::KnownObjectTable::UNKNOWN)
+                mhObj = knot->getPointerLocation(convertedMHIndex);
+            client->write(response, convertedMHIndex, mhObj);
+        } break;
         case MessageType::VM_getMethodHandleTableEntryIndex: {
             auto recv = client->getRecvData<TR::KnownObjectTable::Index, TR::KnownObjectTable::Index>();
             TR::KnownObjectTable::Index mhIndex
@@ -1050,6 +1096,16 @@ static bool handleResponse(JITServer::MessageType response, JITServer::ClientStr
                 vhObj = knot->getPointerLocation(vhIndex);
             client->write(response, vhIndex, vhObj);
         } break;
+        case MessageType::VM_getLayoutByteOrder: {
+            auto recv = client->getRecvData<TR::KnownObjectTable::Index>();
+            int32_t lbo = (int32_t)fe->getLayoutByteOrder(comp, std::get<0>(recv));
+            client->write(response, lbo);
+        } break;
+        case MessageType::VM_getLayoutByteAlignment: {
+            auto recv = client->getRecvData<TR::KnownObjectTable::Index>();
+            int64_t byteAlignment = fe->getLayoutByteAlignment(comp, std::get<0>(recv));
+            client->write(response, byteAlignment);
+        } break;
         case MessageType::VM_getMethodAccessorIndex: {
             auto recv = client->getRecvData<TR::KnownObjectTable::Index>();
             TR::KnownObjectTable::Index maIndex = fe->getMethodAccessorIndex(comp, std::get<0>(recv));
@@ -1059,6 +1115,14 @@ static bool handleResponse(JITServer::MessageType response, JITServer::ClientStr
             client->write(response, maIndex, maObj);
         } break;
 #endif // J9VM_OPT_OPENJDK_METHODHANDLE
+        case MessageType::VM_getFieldAccessorIndex: {
+            auto recv = client->getRecvData<TR::KnownObjectTable::Index>();
+            TR::KnownObjectTable::Index faIndex = fe->getFieldAccessorIndex(comp, std::get<0>(recv));
+            uintptr_t *faObj = NULL;
+            if (faIndex != TR::KnownObjectTable::UNKNOWN)
+                faObj = knot->getPointerLocation(faIndex);
+            client->write(response, faIndex, faObj);
+        } break;
         case MessageType::VM_isStable: {
             auto recv = client->getRecvData<J9Class *, int>();
             J9Class *fieldClass = std::get<0>(recv);
@@ -2949,8 +3013,8 @@ void updateCompThreadActivationPolicy(TR::CompilationInfoPerThreadBase *compInfo
     if (curPolicy != newPolicy
         && (TR::Options::getCmdLineOptions()->getVerboseOption(TR_VerboseCompilationThreads)
             || TR::Options::getCmdLineOptions()->getVerboseOption(TR_VerboseJITServer))) {
-        TR_VerboseLog::writeLineLocked(TR_Vlog_JITServer, "t=%6u client has begun %s activation policy",
-            (uint32_t)compInfo->getPersistentInfo()->getElapsedTime(),
+        TR_VerboseLog::writeLineLocked(TR_Vlog_JITServer, "t=%6llu client has begun %s activation policy",
+            (unsigned long long)compInfo->getPersistentInfo()->getElapsedTime(),
             JITServer::compThreadActivationPolicyNames[newPolicy]);
     }
 }

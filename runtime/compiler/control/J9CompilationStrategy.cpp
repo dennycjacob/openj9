@@ -136,6 +136,30 @@ TR_OptimizationPlan *J9::CompilationStrategy::processEvent(TR_MethodEvent *event
                 hotnessLevel = bodyInfo->getHotness();
                 plan = TR_OptimizationPlan::alloc(hotnessLevel);
                 *newPlanCreated = true;
+            } else if (methodInfo->getReasonForRecompilation() == TR_PersistentMethodInfo::RecompDueToPhaseChange) {
+                bool profilingDisabled = methodInfo->profilingDisabled();
+
+                TR_Hotness currentHotnessLevel = bodyInfo->getHotness();
+                hotnessLevel = currentHotnessLevel;
+                bool insertInstrumentation = false;
+                if (currentHotnessLevel == scorching) {
+                    hotnessLevel = profilingDisabled ? scorching : veryHot;
+                    insertInstrumentation = true;
+                } else if (currentHotnessLevel == veryHot) {
+                    hotnessLevel = profilingDisabled ? veryHot : hot;
+                    insertInstrumentation = true;
+                }
+                insertInstrumentation = insertInstrumentation && !profilingDisabled;
+                plan = TR_OptimizationPlan::alloc(hotnessLevel);
+                // Recompilation of the method due to phase change is a one-time
+                // event per method. Update persistent method info to prevent
+                // inserting the recompilation trigger due to phase change
+                // repeatedly.
+                methodInfo->setHasRecompiledDueToPhaseChange();
+                if (insertInstrumentation) {
+                    plan->setInsertInstrumentation(true);
+                }
+                *newPlanCreated = true;
             } else {
                 hotnessLevel = TR::Recompilation::getNextCompileLevel(event->_oldStartPC);
                 plan = TR_OptimizationPlan::alloc(hotnessLevel);
@@ -671,6 +695,8 @@ bool J9::CompilationStrategy::ProcessJittedSample::shouldProcessSample()
             != -1) // prevent recompilation when opt level is specified
     {
         shouldProcess = false;
+    } else if (_methodInfo->inhibitRecompilation()) {
+        shouldProcess = false;
     } else {
         _isAlreadyBeingCompiled
             = TR::Recompilation::isAlreadyBeingCompiled(_methodInfo->getMethodInfo(), _startPC, _fe);
@@ -931,7 +957,6 @@ void J9::CompilationStrategy::ProcessJittedSample::determineWhetherToRecompileBa
             hotStartCountDelta = 0xffff;
         _bodyInfo->setHotStartCountDelta(hotStartCountDelta);
     }
-
     if (_recompile) {
         // One more test
         if (!_isAlreadyBeingCompiled) {
@@ -1205,7 +1230,7 @@ TR_OptimizationPlan *J9::CompilationStrategy::processHWPSample(TR_MethodEvent *e
 
     methodInfo = bodyInfo->getMethodInfo();
     hotnessLevel = bodyInfo->getHotness();
-    if (bodyInfo->getIsProfilingBody() && !bodyInfo->getUsesJProfiling()) {
+    if ((bodyInfo->getIsProfilingBody() && !bodyInfo->getUsesJProfiling()) || (methodInfo->inhibitRecompilation())) {
         // We rely on a count-based recompilation for profiled methods.
         return NULL;
     }

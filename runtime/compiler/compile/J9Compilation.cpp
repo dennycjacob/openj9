@@ -35,7 +35,7 @@
 #include "compile/Compilation_inlines.hpp"
 #include "compile/CompilationTypes.hpp"
 #include "env/DependencyTable.hpp"
-#include "compile/ResolvedMethod.hpp"
+#include "compile/TRResolvedMethod.hpp"
 #include "control/OptimizationPlan.hpp"
 #include "control/Options.hpp"
 #include "control/Options_inlines.hpp"
@@ -73,7 +73,7 @@
  * To catch cases that we miss, we define global operator new and delete here.
  * (xlC won't link statically with the -noe flag when we override these.)
  */
-bool firstCompileStarted = false;
+static bool firstCompileStarted = false;
 
 // JITSERVER_TODO: disabled to allow for JITServer
 #if !defined(J9VM_OPT_JITSERVER)
@@ -93,16 +93,22 @@ void *operator new(size_t size)
     return malloc(size);
 }
 
-// Avoid -Wimplicit-exception-spec-mismatch error on platforms that specify the global delete operator with throw()
-#ifndef _NOEXCEPT
-#define _NOEXCEPT
-#endif
+// Avoid -Wimplicit-exception-spec-mismatch error on platforms that specify the global delete operator with throw().
+#if defined(_NOEXCEPT)
+#define J9_NOEXCEPT _NOEXCEPT
+#elif defined(AIXPPC) || defined(OSX) || (defined(J9ZOS390) && !defined(__open_xl__))
+#define J9_NOEXCEPT
+#elif __cplusplus < 201103L /* defined(AIXPPC) || defined(OSX) || (defined(J9ZOS390) && !defined(__open_xl__)) */
+#define J9_NOEXCEPT throw()
+#else /* __cplusplus < 201103L */
+#define J9_NOEXCEPT noexcept
+#endif /* defined(_NOEXCEPT) */
 
 /**
  * Since we are using arena allocation, heap deletions must be a no-op, and
  * can't be used by JIT code, so we inject an assertion here.
  */
-void operator delete(void *) _NOEXCEPT { TR_ASSERT(0, "Invalid use of global operator delete"); }
+void operator delete(void *) J9_NOEXCEPT { TR_ASSERT(0, "Invalid use of global operator delete"); }
 #endif /* !defined(J9VM_OPT_JITSERVER) */
 
 uint64_t J9::Compilation::_maxYieldIntervalS = 0;
@@ -193,6 +199,7 @@ J9::Compilation::Compilation(int32_t id, J9VMThread *j9vmThread, TR_FrontEnd *fe
     , _constProvenanceGraph(new(heapMemoryRegion) J9::ConstProvenanceGraph(self()))
     , _osrProhibitedOverRangeOfTrees(false)
     , _wasFearPointAnalysisDone(false)
+    , _isFearPointPlacementUnrestricted(false)
     , _permanentLoadersInitialized(false)
     , _crashedDueToOrphanedConstRefs(false)
 {
@@ -246,6 +253,19 @@ J9::Compilation::Compilation(int32_t id, J9VMThread *j9vmThread, TR_FrontEnd *fe
             parm0->setKnownObjectIndex(index);
         }
     }
+
+    // Determine whether fear point placement is to remain unrestricted. This
+    // can allow transformations that would otherwise be impractical due to the
+    // difficulty of avoiding OSR prohibitions. However, it also prevents any
+    // transformation that requires OSR prohibition.
+#if defined(J9VM_OPT_OPENJDK_METHODHANDLE)
+    _isFearPointPlacementUnrestricted
+        = self()->canAddOSRAssumptions() && TR::TransformUtil::enableEarlyGuardedStaticFinalFieldFolding();
+#else
+    // J9 method handles necessarily prohibit OSR and therefore it's not always
+    // possible to avoid restricting fear point placement.
+    _isFearPointPlacementUnrestricted = false;
+#endif
 }
 
 J9::Compilation::~Compilation() { _profileInfo->~TR_AccessedProfileInfo(); }
@@ -472,6 +492,15 @@ bool J9::Compilation::canTransformConverterMethod(TR::RecognizedMethod rm)
         default:
             return false;
     }
+}
+
+bool J9::Compilation::canTransformUnsafeSetMemory()
+{
+    if (!self()->getOptions()->realTimeGC() && !TR::Compiler->om.canGenerateArraylets()
+        && !self()->getOption(TR_DisableUnsafe) && self()->cg()->canTransformUnsafeSetMemory())
+        return true;
+
+    return false;
 }
 
 bool J9::Compilation::useCompressedPointers()
@@ -1138,6 +1167,27 @@ void J9::Compilation::addAsMonitorAuto(TR::SymbolReference *symRef, bool dontAdd
             // so initializing the symRef later in the block can overwrite the first store.
             if (!self()->isDLT() && siteIndex == -1)
                 self()->getMonitorAutoSymRefsInCompiledMethod()->push_front(symRef);
+        }
+    }
+}
+
+void J9::Compilation::removeMonitorAuto(TR::RegisterMappedSymbol *sym)
+{
+    TR_Array<List<TR::RegisterMappedSymbol> *> &monitorAutos = self()->getMonitorAutos();
+    for (uint32_t i = 0; i < monitorAutos.size(); i++) {
+        List<TR::RegisterMappedSymbol> *autos = monitorAutos.element(i);
+        if (autos && autos->remove(sym) != NULL) {
+            // remove all possible duplicates that may have been added
+            while (autos->remove(sym) != NULL) {
+            }
+
+            if (self()->getOption(TR_TraceLiveMonitorMetadata)) {
+                self()->log()->printf("removed monitor auto %p from caller index %d\n", sym, (int32_t)i - 1);
+            }
+
+            if (autos->isEmpty()) {
+                monitorAutos.element(i) = NULL;
+            }
         }
     }
 }

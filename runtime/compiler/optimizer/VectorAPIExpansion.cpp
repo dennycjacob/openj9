@@ -25,7 +25,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "compile/ResolvedMethod.hpp"
+#include "compile/TRResolvedMethod.hpp"
 #include "compiler/infra/String.hpp"
 #include "env/StackMemoryRegion.hpp"
 #include "env/TypeLayout.hpp"
@@ -46,9 +46,22 @@ int32_t TR_VectorAPIExpansion::perform()
 {
     bool disableVectorAPIExpansion = comp()->getOption(TR_DisableVectorAPIExpansion);
     bool traceVectorAPIExpansion = comp()->getOption(TR_TraceVectorAPIExpansion);
+    _trace = traceVectorAPIExpansion;
+
     _boxingAllowed = !comp()->getOption(TR_DisableVectorAPIBoxing);
 
-    _trace = traceVectorAPIExpansion;
+    _useDefBasedAliasing = comp()->getOption(TR_EnableUseDefBasedVectorAPIExpansion);
+
+    if (_useDefBasedAliasing) {
+        _useDefInfo = optimizer()->getUseDefInfo();
+
+        if (!_useDefInfo) {
+            logprints(_trace, comp()->log(), "Can't perform VectorAPIExpansion based on UseDef\n");
+            _useDefBasedAliasing = false;
+        }
+    }
+
+    _aliasTableSize = getAliasTableSize();
 
     if (J2SE_VERSION(TR::Compiler->javaVM) >= J2SE_V17 && !disableVectorAPIExpansion
         && !TR::Compiler->om.canGenerateArraylets() && findVectorMethods(comp()))
@@ -63,7 +76,7 @@ bool TR_VectorAPIExpansion::isVectorAPIMethod(TR::MethodSymbol *methodSymbol, bo
     TR::RecognizedMethod index = methodSymbol->getRecognizedMethod();
 
     if (index >= _firstMethod && index <= _lastMethod) {
-        return (reportAllMethods || (methodTable[index - _firstMethod]._returnType != Invalid));
+        return (reportAllMethods || (methodTable[index - _firstMethod]._methodHandler != unsupportedHandler));
     } else {
         return false;
     }
@@ -127,20 +140,28 @@ int32_t TR_VectorAPIExpansion::getNumLanesIndex(TR::MethodSymbol *methodSymbol)
     return methodTable[index - _firstMethod]._numLanesIndex;
 }
 
-int32_t TR_VectorAPIExpansion::getFirstOperandIndex(TR::MethodSymbol *methodSymbol)
+int32_t TR_VectorAPIExpansion::getFirstOperandIndex(TR::MethodSymbol *methodSymbol, vapiObjType objectType)
 {
     TR_ASSERT_FATAL(isVectorAPIMethod(methodSymbol), "getFirstOperandIndex should be called on VectorAPI method");
 
     TR::RecognizedMethod index = methodSymbol->getRecognizedMethod();
 
+    // For compressExpandOp, if object is Mask, first operand is 6th parameter. See VectorSupport.java
+    if (index == TR::jdk_internal_vm_vector_VectorSupport_compressExpandOp && objectType == Mask)
+        return 6;
+
     return methodTable[index - _firstMethod]._firstOperandIndex;
 }
 
-int32_t TR_VectorAPIExpansion::getNumOperands(TR::MethodSymbol *methodSymbol)
+int32_t TR_VectorAPIExpansion::getNumOperands(TR::MethodSymbol *methodSymbol, vapiObjType objectType)
 {
     TR_ASSERT_FATAL(isVectorAPIMethod(methodSymbol), "getNumOperands should be called on VectorAPI method");
 
     TR::RecognizedMethod index = methodSymbol->getRecognizedMethod();
+
+    // For compressExpandOp, if object is Mask, number of parameters is 1. See VectorSupport.java
+    if (index == TR::jdk_internal_vm_vector_VectorSupport_compressExpandOp && objectType == Mask)
+        return 1;
 
     return methodTable[index - _firstMethod]._numOperands;
 }
@@ -163,41 +184,45 @@ void TR_VectorAPIExpansion::getElementTypeAndNumLanes(TR::Node *node, TR::DataTy
 
     int32_t i = getElementTypeIndex(methodSymbol);
     TR::Node *elementTypeNode = node->getChild(i);
-    elementType = getDataTypeFromClassNode(comp(), elementTypeNode);
+    elementType = getDataTypeFromNode(comp(), elementTypeNode);
 
     i = getNumLanesIndex(methodSymbol);
     TR::Node *numLanesNode = node->getChild(i);
     numLanes = numLanesNode->get32bitIntegralValue();
 }
 
-void TR_VectorAPIExpansion::invalidateSymRef(TR::SymbolReference *symRef)
+void TR_VectorAPIExpansion::invalidateNode(TR::Node *node)
 {
-    int32_t id = symRef->getReferenceNumber();
-    _aliasTable[id]._classId = -1;
+    int32_t id = nodeAliasId(node);
+
+    if (!_useDefBasedAliasing) // We don't create "whole" web with useDefAliasing
+        _aliasTable[id]._classId = -1;
+
     _aliasTable[id]._tempClassId = -1;
 }
 
 void TR_VectorAPIExpansion::alias(TR::Node *node1, TR::Node *node2, bool aliasTemps)
 {
+    if (_useDefBasedAliasing)
+        return;
+
     TR_ASSERT_FATAL(node1->getOpCode().hasSymbolReference() && node2->getOpCode().hasSymbolReference(),
         "%s nodes should have symbol references %p %p", OPT_DETAILS_VECTOR, node1, node2);
 
-    int32_t id1 = node1->getSymbolReference()->getReferenceNumber();
-    int32_t id2 = node2->getSymbolReference()->getReferenceNumber();
+    int32_t id1 = nodeAliasId(node1);
+    int32_t id2 = nodeAliasId(node2);
 
     // TODO: box here
     if (id1 == TR_prepareForOSR || id2 == TR_prepareForOSR)
         return;
 
-    int32_t symRefCount = comp()->getSymRefTab()->getNumSymRefs();
-
     if (_aliasTable[id1]._aliases == NULL)
         _aliasTable[id1]._aliases
-            = new (comp()->trStackMemory()) TR_BitVector(symRefCount, comp()->trMemory(), stackAlloc);
+            = new (comp()->trStackMemory()) TR_BitVector(_aliasTableSize, comp()->trMemory(), stackAlloc);
 
     if (_aliasTable[id2]._aliases == NULL)
         _aliasTable[id2]._aliases
-            = new (comp()->trStackMemory()) TR_BitVector(symRefCount, comp()->trMemory(), stackAlloc);
+            = new (comp()->trStackMemory()) TR_BitVector(_aliasTableSize, comp()->trMemory(), stackAlloc);
 
     logprintf(_trace, comp()->log(), "%s aliasing symref #%d to symref #%d (nodes %p %p) for the whole class\n",
         OPT_DETAILS_VECTOR, id1, id2, node1, node2);
@@ -208,17 +233,99 @@ void TR_VectorAPIExpansion::alias(TR::Node *node1, TR::Node *node2, bool aliasTe
     if (aliasTemps) {
         if (_aliasTable[id1]._tempAliases == NULL)
             _aliasTable[id1]._tempAliases
-                = new (comp()->trStackMemory()) TR_BitVector(symRefCount, comp()->trMemory(), stackAlloc);
+                = new (comp()->trStackMemory()) TR_BitVector(_aliasTableSize, comp()->trMemory(), stackAlloc);
 
         if (_aliasTable[id2]._tempAliases == NULL)
             _aliasTable[id2]._tempAliases
-                = new (comp()->trStackMemory()) TR_BitVector(symRefCount, comp()->trMemory(), stackAlloc);
+                = new (comp()->trStackMemory()) TR_BitVector(_aliasTableSize, comp()->trMemory(), stackAlloc);
 
         logprintf(_trace, comp()->log(), "%s aliasing symref #%d to symref #%d (nodes %p %p) as temps\n",
             OPT_DETAILS_VECTOR, id1, id2, node1, node2);
 
         _aliasTable[id1]._tempAliases->set(id2);
         _aliasTable[id2]._tempAliases->set(id1);
+    }
+}
+
+void TR_VectorAPIExpansion::aliasDefNode(TR::Node *defNode, bool rhsHasKnownType)
+{
+    if (!_useDefBasedAliasing)
+        return;
+
+    TR_ASSERT_FATAL(defNode && defNode->getOpCode().isStoreDirect(), "aliasDefNode should be called for astore");
+
+    int32_t defId = nodeAliasId(defNode);
+    int32_t defIndex = defNode->getUseDefIndex();
+
+    logprintf(_trace, comp()->log(), "aliasDefNode: Processing def node %p (id %d, def index %d)\n", defNode, defId,
+        defIndex);
+
+    TR_ASSERT_FATAL(defId != 0 && defId == defIndex, "defId should be a valid def index");
+
+    // Initialize alias bitvectors if needed
+    if (_aliasTable[defId]._tempAliases == NULL)
+        _aliasTable[defId]._tempAliases
+            = new (comp()->trStackMemory()) TR_BitVector(_aliasTableSize, comp()->trMemory(), stackAlloc);
+
+    // Get the RHS of the astore
+    TR::Node *rhsNode = defNode->getFirstChild();
+
+    // Check if RHS is an aload
+    if (rhsNode->getOpCode().isLoadVarDirect() && rhsNode->getSymbolReference()->getSymbol()->isAuto()) {
+        int32_t rhsId = nodeAliasId(rhsNode);
+
+        TR_ASSERT_FATAL(rhsId != 0, "rhs should have a valid useDef index");
+
+        // Alias def with RHS
+        if (_aliasTable[rhsId]._tempAliases == NULL)
+            _aliasTable[rhsId]._tempAliases
+                = new (comp()->trStackMemory()) TR_BitVector(_aliasTableSize, comp()->trMemory(), stackAlloc);
+
+        _aliasTable[defId]._tempAliases->set(rhsId);
+        _aliasTable[rhsId]._tempAliases->set(defId);
+
+        logprintf(_trace, comp()->log(), "aliasDefNode: aliased defNode %p with rhsNode %p (id %d with id %d)\n",
+            defNode, rhsNode, defId, rhsId);
+
+    } else if (!rhsHasKnownType) {
+        // RHS is not an aload - invalidate the def node, unless we already know exact type
+        logprintf(_trace, comp()->log(),
+            "aliasDefNode:: RHS is not an aload (node %p, opcode %s) - invalidating def node %p\n", rhsNode,
+            rhsNode ? rhsNode->getOpCode().getName() : "null", defNode);
+
+        invalidateNode(defNode);
+    }
+
+    // Get all uses of this definition
+    TR_UseDefInfo::BitVector uses(comp()->allocator());
+
+    if (!_useDefInfo->getUsesFromDef(uses, defIndex)) {
+        logprintf(_trace, comp()->log(), "aliasDefNode: no uses found for defNode %p\n", defNode);
+        return;
+    }
+
+    // Alias def with all its uses
+    int32_t firstUseIndex = _useDefInfo->getFirstUseIndex();
+    TR_UseDefInfo::BitVector::Cursor useCursor(uses);
+    for (useCursor.SetToFirstOne(); useCursor.Valid(); useCursor.SetToNextOne()) {
+        int32_t useIndex = useCursor + firstUseIndex;
+        TR::Node *useNode = _useDefInfo->getNode(useIndex);
+
+        if (!useNode || useNode->getReferenceCount() == 0)
+            continue;
+
+        int32_t useId = nodeAliasId(useNode);
+        TR_ASSERT_FATAL(useId != 0, "use should have a valid useDef index");
+
+        if (_aliasTable[useId]._tempAliases == NULL)
+            _aliasTable[useId]._tempAliases
+                = new (comp()->trStackMemory()) TR_BitVector(_aliasTableSize, comp()->trMemory(), stackAlloc);
+
+        _aliasTable[defId]._tempAliases->set(useId);
+        _aliasTable[useId]._tempAliases->set(defId);
+
+        logprintf(_trace, comp()->log(), "aliasDefNode: aliased defNode %p with useNode %p (#%d with #%d)\n", defNode,
+            useNode, defId, useId);
     }
 }
 
@@ -257,8 +364,9 @@ void TR_VectorAPIExpansion::visitNodeToBuildVectorAliases(TR::Node *node, bool v
     TR::ILOpCode opCode = node->getOpCode();
     TR::ILOpCodes opCodeValue = node->getOpCodeValue();
 
-    if (opCodeValue == TR::astore && !node->chkStoredValueIsIrrelevant()) {
-        int32_t id1 = node->getSymbolReference()->getReferenceNumber();
+    if (opCodeValue == TR::astore && !node->chkStoredValueIsIrrelevant()
+        && node->getSymbolReference()->getSymbol()->isAuto()) {
+        int32_t id1 = nodeAliasId(node);
         TR::Node *rhs = node->getFirstChild();
 
         TR_ASSERT_FATAL(rhs->getDataType() == TR::Address, "Child %p of node %p should have address type", rhs, node);
@@ -266,94 +374,84 @@ void TR_VectorAPIExpansion::visitNodeToBuildVectorAliases(TR::Node *node, bool v
             return;
 
         if (rhs->getOpCode().hasSymbolReference()) {
-            int32_t id2 = rhs->getSymbolReference()->getReferenceNumber();
+            int32_t id2 = nodeAliasId(rhs);
 
             bool aliasTemps = false;
+
+            // Only an aload of an auto can hold a vector value in a temp, so only such a load is aliased
+            // into the temp class to build the web that validateSymRef() later validates.
+            bool isLoadOfAuto = rhs->getOpCodeValue() == TR::aload && rhs->getSymbolReference()->getSymbol()->isAuto();
 
             if (rhs->getOpCode().isFunctionCall()
                 && isVectorAPIMethod(rhs->getSymbolReference()->getSymbol()->castToMethodSymbol())) {
                 // propagate vector info from VectorAPI call to temp
-                TR::DataType elementType;
-                int32_t numLanes;
+                vectorInfo &rhsVectorInfo = _nodeTable[rhs->getGlobalIndex()]._vinfo;
 
-                getElementTypeAndNumLanes(rhs, elementType, numLanes);
+                TR_ASSERT_FATAL(rhsVectorInfo.isSet(), "RHS (%p) of node %p should've been parsed since it's a call",
+                    rhs, node);
 
-                vapiObjType objectType = getReturnType(rhs->getSymbolReference()->getSymbol()->castToMethodSymbol());
-
-                if (objectType == Mask && (elementType == TR::Float || elementType == TR::Double))
-                    elementType = (elementType == TR::Float) ? TR::Int32 : TR::Int64;
-
-                int32_t elementSize = OMR::DataType::getSize(elementType);
-                int32_t bitsLength = numLanes * elementSize * 8;
-
-                if ((_aliasTable[id1]._elementType != TR::NoType && _aliasTable[id1]._elementType != elementType)
-                    || (_aliasTable[id1]._vecLen != vec_len_default && _aliasTable[id1]._vecLen != bitsLength)) {
+                if (_aliasTable[id1]._vinfo.isSet() && _aliasTable[id1]._vinfo != rhsVectorInfo) {
                     logprintf(_trace, log, "Invalidating/Boxing1 #%d due to rhs %p in node %p\n", id1, rhs, node);
 
                     if (boxingAllowed()) {
                         dontVectorizeNode(node);
                     } else {
-                        invalidateSymRef(node->getSymbolReference());
+                        invalidateNode(node);
                     }
                 } else {
-                    _aliasTable[id1]._elementType = elementType;
-                    _aliasTable[id1]._vecLen = bitsLength;
-                    _aliasTable[id1]._objectType = objectType;
+                    _aliasTable[id1]._vinfo = rhsVectorInfo;
 
                     if (boxingAllowed() && !_nodeTable[rhs->getGlobalIndex()]._canVectorize)
                         dontVectorizeNode(node);
-                }
-            } else if (boxingAllowed() && rhs->getOpCodeValue() != TR::aload) {
-                _aliasTable[id1]._elementType = TR::Address;
+                } // end of Vector API call as RHS
+            } else if (boxingAllowed() && !isLoadOfAuto) {
                 dontVectorizeNode(node);
 
                 logprintf(_trace, log, "Making #%d a box of unknown type due to node %p\n", id1, node);
             }
 
-            if (rhs->getOpCodeValue() == TR::aload)
+            if (isLoadOfAuto)
                 aliasTemps = true;
 
             alias(node, rhs, aliasTemps);
 
-            if (_aliasTable[id1]._objectType == Unknown && _aliasTable[id2]._objectType == Unknown) {
-                _aliasTable[id1]._objectType = Invalid;
-                _aliasTable[id2]._objectType = Invalid;
-            } else if (_aliasTable[id1]._objectType == Unknown) {
-                _aliasTable[id1]._objectType = _aliasTable[id2]._objectType;
-            } else if (_aliasTable[id2]._objectType == Unknown) {
-                _aliasTable[id2]._objectType = _aliasTable[id1]._objectType;
-            } else if (_aliasTable[id1]._objectType != _aliasTable[id2]._objectType) {
-                _aliasTable[id1]._objectType = Invalid;
-                _aliasTable[id2]._objectType = Invalid;
-            }
         } else {
             logprintf(_trace, log, "Invalidating/Boxing2 #%d due to rhs %p in node %p\n", id1, rhs, node);
 
             if (boxingAllowed()) {
                 dontVectorizeNode(node);
             } else {
-                invalidateSymRef(node->getSymbolReference());
+                invalidateNode(node);
             }
         }
+
+        bool hasKnownType = _aliasTable[id1]._vinfo.isSet() && !_aliasTable[id1]._vinfo.isUnknown();
+        aliasDefNode(node, hasKnownType);
+
     } else if (opCode.isFunctionCall()) {
         TR::MethodSymbol *methodSymbol = node->getSymbolReference()->getSymbol()->castToMethodSymbol();
         TR::DataType methodElementType = TR::NoType;
         int32_t methodNumLanes = 0;
-        int32_t methodRefNum = node->getSymbolReference()->getReferenceNumber();
+        int32_t methodRefNum = nodeAliasId(node);
         int32_t numChildren = node->getNumChildren();
         bool isVectorAPICall = isVectorAPIMethod(methodSymbol);
         ncount_t nodeIndex = node->getGlobalIndex();
         vapiObjType objectType = getReturnType(methodSymbol); // get object type statically if known
+        bool classMax = false;
+
+        _nodeTable[nodeIndex]._vinfo.setIsUnknown();
 
         // Find object type
         if (isVectorAPICall) {
             // find result type and cache first class in case it's needed for boxing/unboxing
             vapiObjType objectTypeFromClass
-                = getObjectTypeFromClassNode(comp(), node->getChild(getFirstClassIndex(methodSymbol)));
+                = getObjectTypeFromClassNode(comp(), node->getChild(getFirstClassIndex(methodSymbol)), classMax);
 
             // cache second class (if exists) in case it's needed for boxing/unboxing
-            if (getSecondClassIndex(methodSymbol) != -1)
-                getObjectTypeFromClassNode(comp(), node->getChild(getSecondClassIndex(methodSymbol)));
+            if (getSecondClassIndex(methodSymbol) != -1) {
+                bool tmpClassMax = false;
+                getObjectTypeFromClassNode(comp(), node->getChild(getSecondClassIndex(methodSymbol)), tmpClassMax);
+            }
 
             if (methodSymbol->getRecognizedMethod() == TR::jdk_internal_vm_vector_VectorSupport_compressExpandOp) {
                 if (!node->getFirstChild()->getOpCode().isLoadConst()) {
@@ -368,15 +466,17 @@ void TR_VectorAPIExpansion::visitNodeToBuildVectorAliases(TR::Node *node, bool v
             }
         }
 
-        _aliasTable[methodRefNum]._objectType = objectType;
-        _nodeTable[nodeIndex]._objectType = objectType;
+        _aliasTable[methodRefNum]._vinfo._objectType = objectType;
+        _nodeTable[nodeIndex]._vinfo._objectType = objectType;
+        _aliasTable[methodRefNum]._vinfo._classMax = classMax;
+        _nodeTable[nodeIndex]._vinfo._classMax = classMax;
 
         for (int32_t i = 0; i < numChildren; i++) {
             bool isMask = false;
 
             if (!isVectorAPICall
-                || (i >= getFirstOperandIndex(methodSymbol)
-                    && i < (getFirstOperandIndex(methodSymbol) + getNumOperands(methodSymbol)))
+                || (i >= getFirstOperandIndex(methodSymbol, objectType)
+                    && i < (getFirstOperandIndex(methodSymbol, objectType) + getNumOperands(methodSymbol, objectType)))
                 || (isMask = (i == getMaskIndex(methodSymbol)))) {
                 TR::Node *child = node->getChild(i);
                 bool hasSymbolReference = child->getOpCode().hasSymbolReference();
@@ -392,7 +492,7 @@ void TR_VectorAPIExpansion::visitNodeToBuildVectorAliases(TR::Node *node, bool v
                 bool constOperandOfBroadcastInt = false;
 
                 if (methodSymbol->getRecognizedMethod() == TR::jdk_internal_vm_vector_VectorSupport_broadcastInt
-                    && i == (getFirstOperandIndex(methodSymbol) + 1))
+                    && i == (getFirstOperandIndex(methodSymbol, objectType) + 1))
                     constOperandOfBroadcastInt = true;
 
                 if (hasSymbolReference && child->getDataType() == TR::Address
@@ -407,7 +507,7 @@ void TR_VectorAPIExpansion::visitNodeToBuildVectorAliases(TR::Node *node, bool v
                     if (boxingAllowed()) {
                         dontVectorizeNode(node);
                     } else {
-                        invalidateSymRef(node->getSymbolReference());
+                        invalidateNode(node);
                     }
                 }
             }
@@ -420,29 +520,29 @@ void TR_VectorAPIExpansion::visitNodeToBuildVectorAliases(TR::Node *node, bool v
 
                 logprintf(_trace, log, "Invalidating4 #%d since it's not a vector API method in node %p\n",
                     node->getSymbolReference()->getReferenceNumber(), node);
-                invalidateSymRef(node->getSymbolReference());
+                invalidateNode(node);
                 continue;
             }
 
             // Update method element type and vector length
             if (i == getElementTypeIndex(methodSymbol)) {
                 TR::Node *elementTypeNode = node->getChild(i);
-                methodElementType = getDataTypeFromClassNode(comp(), elementTypeNode);
-                _aliasTable[methodRefNum]._elementType = methodElementType;
-                _nodeTable[nodeIndex]._elementType = methodElementType;
+                methodElementType = getDataTypeFromNode(comp(), elementTypeNode);
+                _aliasTable[methodRefNum]._vinfo._elementType = methodElementType;
+                _nodeTable[nodeIndex]._vinfo._elementType = methodElementType;
             } else if (i == getNumLanesIndex(methodSymbol)) {
                 TR::Node *numLanesNode = node->getChild(i);
 
-                _aliasTable[methodRefNum]._vecLen = vec_len_unknown;
-                _nodeTable[nodeIndex]._vecLen = vec_len_unknown;
+                _aliasTable[methodRefNum]._vinfo._vecLen = vec_len_unknown;
+                _nodeTable[nodeIndex]._vinfo._vecLen = vec_len_unknown;
 
                 if (numLanesNode->getOpCode().isLoadConst()) {
                     methodNumLanes = numLanesNode->get32bitIntegralValue();
                     if (methodElementType != TR::NoType) // type was seen but could've been non-const
                     {
                         int32_t elementSize = OMR::DataType::getSize(methodElementType);
-                        _aliasTable[methodRefNum]._vecLen = methodNumLanes * 8 * elementSize;
-                        _nodeTable[nodeIndex]._vecLen = methodNumLanes * 8 * elementSize;
+                        _aliasTable[methodRefNum]._vinfo._vecLen = methodNumLanes * 8 * elementSize;
+                        _nodeTable[nodeIndex]._vinfo._vecLen = methodNumLanes * 8 * elementSize;
                     }
                 }
             }
@@ -462,7 +562,7 @@ void TR_VectorAPIExpansion::visitNodeToBuildVectorAliases(TR::Node *node, bool v
             if (boxingAllowed()) {
                 dontVectorizeNode(node);
             } else {
-                invalidateSymRef(node->getSymbolReference());
+                invalidateNode(node);
             }
         } else {
             int32_t elementSize = OMR::DataType::getSize(methodElementType);
@@ -472,11 +572,11 @@ void TR_VectorAPIExpansion::visitNodeToBuildVectorAliases(TR::Node *node, bool v
 
             if (supportedOnPlatform(comp(), bitsLength) != TR::NoVectorLength) {
                 canVectorize = methodTable[handlerIndex]._methodHandler(this, NULL, node, methodElementType,
-                    vectorLength, _nodeTable[nodeIndex]._objectType, methodNumLanes, checkVectorization);
+                    vectorLength, _nodeTable[nodeIndex]._vinfo._objectType, methodNumLanes, checkVectorization);
             }
 
             bool canScalarize = methodTable[handlerIndex]._methodHandler(this, NULL, node, methodElementType,
-                vectorLength, _nodeTable[nodeIndex]._objectType, methodNumLanes, checkScalarization);
+                vectorLength, _nodeTable[nodeIndex]._vinfo._objectType, methodNumLanes, checkScalarization);
 
             if (boxingAllowed())
                 canScalarize = false; // TODO: enable
@@ -498,7 +598,7 @@ void TR_VectorAPIExpansion::visitNodeToBuildVectorAliases(TR::Node *node, bool v
                     if (boxingAllowed()) {
                         dontVectorizeNode(node);
                     } else {
-                        invalidateSymRef(node->getSymbolReference());
+                        invalidateNode(node);
                     }
                 }
             } else if (!canScalarize) {
@@ -509,9 +609,9 @@ void TR_VectorAPIExpansion::visitNodeToBuildVectorAliases(TR::Node *node, bool v
         }
 
         if (isVectorAPICall) {
-            logprintf(_trace, log, "Parsed intrinsic call node %p: elementType=%s vecLen=%d objectType=%s\n", node,
-                TR::DataType::getName(_nodeTable[nodeIndex]._elementType), _nodeTable[nodeIndex]._vecLen,
-                vapiObjTypeNames[_nodeTable[nodeIndex]._objectType]);
+            logprintf(_trace, log, "Parsed intrinsic call node %p: ", node);
+            _nodeTable[nodeIndex]._vinfo.print(_trace, log);
+            logprintf(_trace, log, "\n");
         }
 
     } else if (opCode.isLoadAddr()) {
@@ -521,7 +621,7 @@ void TR_VectorAPIExpansion::visitNodeToBuildVectorAliases(TR::Node *node, bool v
         if (boxingAllowed()) {
             dontVectorizeNode(node);
         } else {
-            invalidateSymRef(node->getSymbolReference());
+            invalidateNode(node);
         }
     } else if (opCode.isArrayRef() || opCode.isLoadIndirect()) {
         TR::Node *child = node->getFirstChild();
@@ -530,7 +630,7 @@ void TR_VectorAPIExpansion::visitNodeToBuildVectorAliases(TR::Node *node, bool v
                 logprintf(_trace, log, "Invalidating8 #%d due to its address used by %p\n",
                     child->getSymbolReference()->getReferenceNumber(), node);
 
-                invalidateSymRef(child->getSymbolReference());
+                invalidateNode(child);
             }
         }
     } else if (node->getOpCodeValue() == TR::areturn || node->getOpCodeValue() == TR::aRegStore) {
@@ -539,7 +639,7 @@ void TR_VectorAPIExpansion::visitNodeToBuildVectorAliases(TR::Node *node, bool v
             if (!boxingAllowed()) {
                 logprintf(_trace, log, "Invalidating9 #%d due to its address used by %p\n",
                     child->getSymbolReference()->getReferenceNumber(), node);
-                invalidateSymRef(child->getSymbolReference());
+                invalidateNode(child);
             }
         }
     } else if (boxingAllowed()
@@ -558,22 +658,22 @@ void TR_VectorAPIExpansion::visitNodeToBuildVectorAliases(TR::Node *node, bool v
                 }
 
                 if (boxingAllowed()) {
-                    logprintf(_trace, log, "Making #%d boxed since it's used by unsupported node %p (%s)\n",
-                        child->getSymbolReference()->getReferenceNumber(), node, node->getOpCode().getName());
-
+                    logprintf(_trace, log, "Making child %p (#%d) boxed since it's used by unsupported node %p (%s)\n",
+                        child, child->getSymbolReference()->getReferenceNumber(), node, node->getOpCode().getName());
 #if 0
-               if (TR::Options::getVerboseOption(TR_VerboseVectorAPI))
-                  {
-                  TR_VerboseLog::writeLine(TR_Vlog_VECTOR_API, "Not vectorizing node since it's used by %s",
+                    if (TR::Options::getVerboseOption(TR_VerboseVectorAPI))
+                        {
+                        TR_VerboseLog::writeLine(TR_Vlog_VECTOR_API, "Not vectorizing node since it's used by %s",
                                         node->getOpCode().getName());
-                  }
-               comp()->setVectorApiTransformationPerformed(true);
+                        }
+                    comp()->setVectorApiTransformationPerformed(true);
 #endif
                     dontVectorizeNode(child);
+
                 } else {
                     logprintf(_trace, log, "Invalidating10 #%d since it's used by unsupported node %p (%s)\n",
                         child->getSymbolReference()->getReferenceNumber(), node, node->getOpCode().getName());
-                    invalidateSymRef(child->getSymbolReference());
+                    invalidateNode(child);
                 }
             }
         }
@@ -631,7 +731,7 @@ void TR_VectorAPIExpansion::findAllAliases(int32_t classId, int32_t id,
             if (boxingAllowed()) {
                 logprintf(_trace, log, "Boxing %s class #%d since #%d is already boxed\n",
                     tempAliases ? "temp" : "whole", classId, i);
-                _aliasTable[classId]._vecLen = vec_len_boxed_unknown;
+                _aliasTable[classId]._vinfo.setIsUnknown();
             } else {
                 logprintf(_trace, log, "Invalidating11 %s class #%d since #%d is already invalid\n",
                     tempAliases ? "temp" : "whole", classId, i);
@@ -653,12 +753,10 @@ void TR_VectorAPIExpansion::buildAliasClasses()
 {
     logprintf(_trace, comp()->log(), "%s Building alias classes\n", OPT_DETAILS_VECTOR);
 
-    int32_t symRefCount = comp()->getSymRefTab()->getNumSymRefs();
-
     TR_BitVector *vectorAliasTableElement::*aliasesField = &vectorAliasTableElement::_aliases;
     int32_t vectorAliasTableElement::*classField = &vectorAliasTableElement::_classId;
 
-    for (int32_t i = 0; i < symRefCount; i++) {
+    for (int32_t i = 0; i < _aliasTableSize; i++) {
         if (_aliasTable[i].*classField <= 0)
             findAllAliases(i, i, aliasesField, classField);
     }
@@ -668,7 +766,7 @@ void TR_VectorAPIExpansion::buildAliasClasses()
     aliasesField = &vectorAliasTableElement::_tempAliases;
     classField = &vectorAliasTableElement::_tempClassId;
 
-    for (int32_t i = 0; i < symRefCount; i++) {
+    for (int32_t i = 0; i < _aliasTableSize; i++) {
         if (_aliasTable[i].*classField <= 0)
             findAllAliases(i, i, aliasesField, classField);
     }
@@ -756,19 +854,42 @@ TR_OpaqueClassBlock *TR_VectorAPIExpansion::getOpaqueClassBlockFromClassNode(TR:
     return clazz;
 }
 
-TR::DataType TR_VectorAPIExpansion::getDataTypeFromClassNode(TR::Compilation *comp, TR::Node *classNode)
+TR::DataType TR_VectorAPIExpansion::getDataTypeFromNode(TR::Compilation *comp, TR::Node *elementTypeNode)
 {
-    TR_OpaqueClassBlock *clazz = getOpaqueClassBlockFromClassNode(comp, classNode);
+#if JAVA_SPEC_VERSION >= 27
+    if (elementTypeNode->getOpCodeValue() != TR::iconst)
+        return TR::NoType;
+
+    switch (elementTypeNode->getConstValue()) {
+        case LT_FLOAT:
+            return TR::Float;
+        case LT_DOUBLE:
+            return TR::Double;
+        case LT_BYTE:
+            return TR::Int8;
+        case LT_SHORT:
+            return TR::Int16;
+        case LT_INT:
+            return TR::Int32;
+        case LT_LONG:
+            return TR::Int64;
+        case LT_FLOAT16: // TODO: add support for Float16
+        default:
+            return TR::NoType;
+    }
+#else /* JAVA_SPEC_VERSION >= 27 */
+    TR_OpaqueClassBlock *clazz = getOpaqueClassBlockFromClassNode(comp, elementTypeNode);
 
     if (!clazz)
         return TR::NoType;
 
     TR_J9VMBase *fej9 = comp->fej9();
     return fej9->getClassPrimitiveDataType(clazz);
+#endif /* JAVA_SPEC_VERSION >= 27 */
 }
 
 TR_VectorAPIExpansion::vapiObjType TR_VectorAPIExpansion::getObjectTypeFromClassNode(TR::Compilation *comp,
-    TR::Node *classNode)
+    TR::Node *classNode, bool &classMax)
 {
     TR_OpaqueClassBlock *clazz = getOpaqueClassBlockFromClassNode(comp, classNode);
 
@@ -785,6 +906,7 @@ TR_VectorAPIExpansion::vapiObjType TR_VectorAPIExpansion::getObjectTypeFromClass
     char *classNameChars = (char *)J9UTF8_DATA(className);
     TR::VectorLength vectorLength = TR::NoVectorLength;
     TR::DataType elementType = TR::NoType;
+    classMax = false;
 
     // Currently, classNode can be one of the following types
     // jdk/incubator/vector/<species name>Vector
@@ -792,6 +914,34 @@ TR_VectorAPIExpansion::vapiObjType TR_VectorAPIExpansion::getObjectTypeFromClass
     // jdk/incubator/vector/<species name>Vector$<species name>Shuffle
 
     char *cursor = classNameChars + length;
+
+#if JAVA_SPEC_VERSION >= 27
+    /*
+     * In jdk27+, the vector length is at the end of the type name, for example:
+     *   DoubleVector512
+     *   DoubleVector512$DoubleMask512
+     *   DoubleVector512$DoubleShuffle512
+     */
+    if (!strncmp(cursor - 2, "64", 2)) {
+        vectorLength = TR::VectorLength64;
+        cursor -= 2;
+    } else if (!strncmp(cursor - 3, "128", 3)) {
+        vectorLength = TR::VectorLength128;
+        cursor -= 3;
+    } else if (!strncmp(cursor - 3, "256", 3)) {
+        vectorLength = TR::VectorLength256;
+        cursor -= 3;
+    } else if (!strncmp(cursor - 3, "512", 3)) {
+        vectorLength = TR::VectorLength512;
+        cursor -= 3;
+    } else if (!strncmp(cursor - 3, "Max", 3)) {
+        vectorLength = TR::NoVectorLength;
+        classMax = true;
+        cursor -= 3;
+    } else {
+        return Unknown;
+    }
+#endif /* JAVA_SPEC_VERSION >= 27 */
 
     if (!strncmp(cursor - 6, "Vector", 6)) {
         objectType = Vector;
@@ -806,6 +956,13 @@ TR_VectorAPIExpansion::vapiObjType TR_VectorAPIExpansion::getObjectTypeFromClass
         return Unknown;
     }
 
+#if JAVA_SPEC_VERSION < 27
+    /*
+     * Before jdk27, the vector length is at the end of the species name, for example:
+     *   Double512Vector
+     *   Double512Vector$Double512Mask
+     *   Double512Vector$Double512Shuffle
+     */
     if (!strncmp(cursor - 2, "64", 2)) {
         vectorLength = TR::VectorLength64;
         cursor -= 2;
@@ -821,6 +978,7 @@ TR_VectorAPIExpansion::vapiObjType TR_VectorAPIExpansion::getObjectTypeFromClass
     } else {
         return Unknown;
     }
+#endif /* JAVA_SPEC_VERSION < 27 */
 
     if (!strncmp(cursor - 4, "Byte", 4)) {
         elementType = TR::Int8;
@@ -840,18 +998,18 @@ TR_VectorAPIExpansion::vapiObjType TR_VectorAPIExpansion::getObjectTypeFromClass
 
     if (_boxingClasses[objectType - 1] == NULL) {
         _boxingClasses[objectType - 1] = new (comp->trStackMemory())
-            TR_Array<TR_Array<TR_OpaqueClassBlock *> *>(comp->trMemory(), TR::NumVectorLengths, true, stackAlloc);
+            TR_Array<TR_Array<TR_OpaqueClassBlock *> *>(comp->trMemory(), TR::NumVectorLengths + 1, true, stackAlloc);
     }
 
-    if ((*_boxingClasses[objectType - 1])[vectorLength - 1] == NULL) {
-        (*_boxingClasses[objectType - 1])[vectorLength - 1]
+    if ((*_boxingClasses[objectType - 1])[vectorLength] == NULL) {
+        (*_boxingClasses[objectType - 1])[vectorLength]
             = new (comp->trStackMemory()) TR_Array<TR_OpaqueClassBlock *>(comp->trMemory(), 6, true, stackAlloc);
     }
 
-    if ((*(*_boxingClasses[objectType - 1])[vectorLength - 1])[elementType - 1] == NULL) {
+    if ((*(*_boxingClasses[objectType - 1])[vectorLength])[elementType - 1] == NULL) {
         logprintf(_trace, comp->log(), "Caching class for boxing: %d %d %d", objectType, vectorLength, elementType);
 
-        (*(*_boxingClasses[objectType - 1])[vectorLength - 1])[elementType - 1] = clazz;
+        (*(*_boxingClasses[objectType - 1])[vectorLength])[elementType - 1] = clazz;
     }
 
     return objectType;
@@ -903,13 +1061,13 @@ bool TR_VectorAPIExpansion::findVectorMethods(TR::Compilation *comp, bool report
     return false;
 }
 
-bool TR_VectorAPIExpansion::validateSymRef(int32_t id, int32_t i, vec_sz_t &classLength, TR::DataType &classType,
+bool TR_VectorAPIExpansion::validateSymRef(int32_t id, int32_t i, vectorInfo &classVectorInfo,
     int32_t vectorAliasTableElement::*classField)
 {
     OMR::Logger *log = comp()->log();
     bool tempClasses = &vectorAliasTableElement::_tempClassId == classField;
 
-    TR::SymbolReference *symRef = comp()->getSymRefTab()->getSymRef(i);
+    TR::SymbolReference *symRef = getSymRefFromAliasId(i);
 
     if (!symRef || !symRef->getSymbol())
         return false;
@@ -917,10 +1075,10 @@ bool TR_VectorAPIExpansion::validateSymRef(int32_t id, int32_t i, vec_sz_t &clas
     if (_aliasTable[i].*classField == -1) {
         logprintf(_trace, log, "%s invalidating12 class #%d due to symref #%d\n", OPT_DETAILS_VECTOR, id, i);
         return false;
-    } else if (symRef->getSymbol()->isShadow() || symRef->getSymbol()->isStatic() || symRef->getSymbol()->isParm()) {
+    } else if (!symRef->getSymbol()->isMethod() && !symRef->getSymbol()->isAuto()) {
         if (boxingAllowed()) {
-            _aliasTable[i]._vecLen = vec_len_boxed_unknown;
-            _aliasTable[id]._vecLen = vec_len_boxed_unknown;
+            _aliasTable[i]._vinfo.setIsUnknown();
+            _aliasTable[id]._vinfo.setIsUnknown();
             return true;
         }
 
@@ -937,42 +1095,25 @@ bool TR_VectorAPIExpansion::validateSymRef(int32_t id, int32_t i, vec_sz_t &clas
             }
         }
     } else if (tempClasses) {
-        vec_sz_t tempLength = _aliasTable[i]._vecLen;
-        TR::DataType tempType = _aliasTable[i]._elementType;
-        // TODO: object type?
-
         symRef = comp()->getSymRefTab()->getSymRef(i);
+        vectorInfo tempVectorInfo = _aliasTable[i]._vinfo;
 
-        // Check length
-        if (tempLength == vec_len_boxed_unknown) {
-            // Treat the whole class as a box of unknown length
-            classLength = vec_len_boxed_unknown;
-
+        if (tempVectorInfo.isUnknown()) {
             logprintf(_trace, log, "%s making temp class #%d boxed due to symref #%d\n", OPT_DETAILS_VECTOR, id, i);
-        } else if (classLength == vec_len_default) {
-            logprintf(_trace, log, "%s assigning length to temp class #%d from symref #%d of length %d\n",
-                OPT_DETAILS_VECTOR, id, i, tempLength);
+            classVectorInfo.setIsUnknown();
+        } else if (tempVectorInfo.isSet()) {
+            if (!classVectorInfo.isSet()) {
+                logprintf(_trace, log, "%s assigning to temp class #%d from symref #%d: ", OPT_DETAILS_VECTOR, id, i);
+                tempVectorInfo.print(_trace, log);
+                logprintf(_trace, log, "\n");
 
-            classLength = tempLength;
-        } else if (tempLength != vec_len_default && tempLength != classLength) {
-            logprintf(_trace, log, "%s invalidating15 class #%d due to symref #%d temp length %d, class length %d\n",
-                OPT_DETAILS_VECTOR, id, i, tempLength, classLength);
-            return false;
-        }
-
-        // Check type
-        if (tempLength == vec_len_boxed_unknown) {
-            // Treat the whole class as a box of unknown type
-            classType = TR::Address;
-        } else if (classType == TR::NoType) {
-            logprintf(_trace, log, "%s assigning element type to temp class #%d from symref #%d of type %s\n",
-                OPT_DETAILS_VECTOR, id, i, TR::DataType::getName(tempType));
-
-            classType = tempType;
-        } else if (tempType != TR::NoType && tempType != classType) {
-            logprintf(_trace, log, "%s invalidating16 class #%d due to symref #%d temp type %s, class type %s\n",
-                OPT_DETAILS_VECTOR, id, i, TR::DataType::getName(tempType), TR::DataType::getName(classType));
-            return false;
+                classVectorInfo = tempVectorInfo;
+            } else if (tempVectorInfo != classVectorInfo) {
+                logprintf(_trace, log,
+                    "%s invalidating15 class #%d due to symref #%d temp with different vector info\n",
+                    OPT_DETAILS_VECTOR, id, i);
+                return false;
+            }
         }
     }
 
@@ -988,10 +1129,11 @@ void TR_VectorAPIExpansion::validateVectorAliasClasses(TR_BitVector *vectorAlias
     logprintf(_trace, log, "\n%s ***Verifying all %s alias classes***\n", OPT_DETAILS_VECTOR,
         tempClasses ? "temp" : "whole");
 
-    int32_t symRefCount = comp()->getSymRefTab()->getNumSymRefs();
+    for (int32_t id = 1; id < _aliasTableSize; id++) {
+        TR::SymbolReference *symRef = getSymRefFromAliasId(id);
 
-    for (int32_t id = 1; id < symRefCount; id++) {
-        TR::SymbolReference *symRef = comp()->getSymRefTab()->getSymRef(id);
+        if (!symRef)
+            continue;
 
         if (tempClasses && symRef && symRef->getSymbol() && symRef->getSymbol()->isMethod())
             continue; // classes of temps should not include methods
@@ -1014,12 +1156,11 @@ void TR_VectorAPIExpansion::validateVectorAliasClasses(TR_BitVector *vectorAlias
         }
 
         bool vectorClass = true;
-        vec_sz_t classLength = vec_len_default;
-        TR::DataType classType = TR::NoType;
+        vectorInfo classVectorInfo; // default values
 
         if (!(_aliasTable[id].*aliasesField)) {
             // class might consist of just the symref itself
-            vectorClass = validateSymRef(id, id, classLength, classType, classField);
+            vectorClass = validateSymRef(id, id, classVectorInfo, classField);
 
             logprintf(_trace, log, "   Validating #%d: %s\n", id, vectorClass ? "OK" : "X");
         } else {
@@ -1027,23 +1168,13 @@ void TR_VectorAPIExpansion::validateVectorAliasClasses(TR_BitVector *vectorAlias
             while (bvi.hasMoreElements()) {
                 int32_t i = bvi.getNextElement();
 
-                vectorClass = validateSymRef(id, i, classLength, classType, classField);
+                vectorClass = validateSymRef(id, i, classVectorInfo, classField);
 
-                logprintf(_trace, log, "   Validating #%d: %s\n", i, vectorClass ? "OK" : "X");
+                logprintf(_trace, log, "   Validated #%d: %s\n", i, vectorClass ? "OK" : "X");
 
                 if (!vectorClass) {
                     logprintf(_trace, log, "Class #%d can't be vectorized or scalarized due to invalid symRef #%d\n",
                         id, i);
-                    break;
-                }
-
-                if (_aliasTable[i]._objectType == Invalid && (!boxingAllowed() || tempClasses)) {
-                    logprintf(_trace, log,
-                        "Class #%d can't be vectorized or scalarized due to invalid object type of #%d\n", id, i);
-
-                    _aliasTable[id]._cantVectorize = true;
-                    _aliasTable[id]._cantScalarize = true;
-                    vectorClass = false;
                     break;
                 }
 
@@ -1078,15 +1209,13 @@ void TR_VectorAPIExpansion::validateVectorAliasClasses(TR_BitVector *vectorAlias
             continue;
 
         // update class vector length and element type
-        logprintf(_trace, log, "Setting length and type for %s class #%d to %d and %s\n",
-            tempClasses ? "temp" : "whole", id, classLength, TR::DataType::getName(classType));
+        logprintf(_trace, log, "Setting length and type for %s class #%d to ", tempClasses ? "temp" : "whole", id);
+        classVectorInfo.print(_trace, log);
+        logprintf(_trace, log, "\n");
 
-        _aliasTable[id]._vecLen = classLength;
-        _aliasTable[id]._elementType = classType;
+        _aliasTable[id]._vinfo = classVectorInfo;
 
-        if (vectorClass
-            && ((classLength != vec_len_unknown && classLength != vec_len_default)
-                || classLength == vec_len_boxed_unknown))
+        if (vectorClass && classVectorInfo.isSet() && (!classVectorInfo.isUnknown() || boxingAllowed()))
             continue;
 
         // invalidate the whole class
@@ -1135,23 +1264,18 @@ void TR_VectorAPIExpansion::dontVectorizeNode(TR::Node *node)
 
     if (node->getOpCodeValue() == TR::aload || node->getOpCodeValue() == TR::astore
         || node->getOpCodeValue() == TR::loadaddr) {
-        _aliasTable[node->getSymbolReference()->getReferenceNumber()]._vecLen = vec_len_boxed_unknown;
+        _aliasTable[nodeAliasId(node)]._vinfo.setIsUnknown();
     } else if (node->getOpCode().isFunctionCall()) {
-        _nodeTable[node->getGlobalIndex()]._vecLen = vec_len_boxed_unknown;
+        _nodeTable[node->getGlobalIndex()]._vinfo.setIsUnknown();
     } else {
         TR_ASSERT_FATAL(false, "Incorrect node passed to dontVectorizeNode: %s", node->getOpCode().getName());
     }
 }
 
-bool TR_VectorAPIExpansion::isVectorizedOrScalarizedNode(TR::Node *node, TR::DataType &elementType,
-    vec_sz_t &bitsLength, vapiObjType &objectType, bool &scalarized, bool sourceType)
+bool TR_VectorAPIExpansion::isVectorizedOrScalarizedNode(TR::Node *node, vectorInfo &vInfo, bool &scalarized,
+    bool sourceType)
 {
-    // TODO: do not override if not vectorized
-    elementType = TR::NoType;
-    bitsLength = vec_len_default;
-    objectType = Unknown;
     scalarized = false;
-
     int32_t refId = -1;
 
     if (node->getOpCodeValue() == TR::aload || node->getOpCodeValue() == TR::astore
@@ -1161,26 +1285,32 @@ bool TR_VectorAPIExpansion::isVectorizedOrScalarizedNode(TR::Node *node, TR::Dat
                 || node->getOpCode().getVectorOperation() == TR::mload
                 || node->getOpCode().getVectorOperation() == TR::mstore))) {
         if (node->getOpCodeValue() == TR::aload || node->getOpCodeValue() == TR::astore) {
-            refId = node->getSymbolReference()->getReferenceNumber();
+            refId = nodeAliasId(node);
+
         } else {
             TR::SymbolReference *origSymRef = _nodeTable[node->getGlobalIndex()]._origSymRef;
 
             if (!origSymRef)
                 return false; // was vectorized earlier by auto-SIMD or another pass of VectorAPIExpansion
 
-            refId = origSymRef->getReferenceNumber();
+            refId = _useDefBasedAliasing ? nodeAliasId(node) : origSymRef->getReferenceNumber();
         }
 
-        if (_aliasTable[refId]._vecLen == vec_len_boxed_unknown)
+        if (_aliasTable[refId]._vinfo.isUnknown())
             return false;
 
-        int32_t classId = _aliasTable[refId]._classId;
+        if (!_useDefBasedAliasing) {
+            int32_t classId = _aliasTable[refId]._classId;
 
-        if (classId <= 0)
-            return false;
+            if (classId <= 0)
+                return false;
 
-        if (_aliasTable[classId]._classId <= 0)
-            return false;
+            if (_aliasTable[classId]._classId <= 0)
+                return false;
+
+            if (_aliasTable[classId]._cantVectorize && !_aliasTable[classId]._cantScalarize)
+                scalarized = true;
+        }
 
         refId = _aliasTable[refId]._tempClassId;
 
@@ -1190,35 +1320,41 @@ bool TR_VectorAPIExpansion::isVectorizedOrScalarizedNode(TR::Node *node, TR::Dat
         if (_aliasTable[refId]._tempClassId <= 0)
             return false;
 
-        if (_aliasTable[classId]._cantVectorize && !_aliasTable[classId]._cantScalarize)
-            scalarized = true;
     } else if (node->getOpCode().isFunctionCall()
         && isVectorAPIMethod(node->getSymbolReference()->getSymbol()->castToMethodSymbol())) {
         ncount_t nodeIndex = node->getGlobalIndex();
-        if (_nodeTable[nodeIndex]._vecLen == vec_len_boxed_unknown)
+
+        if (_nodeTable[nodeIndex]._vinfo.isUnknown())
             return false;
 
-        refId = node->getSymbolReference()->getReferenceNumber();
-        int32_t classId = _aliasTable[refId]._classId;
+        refId = nodeAliasId(node);
 
-        if (classId <= 0)
-            return false;
+        logprintf(_trace, comp()->log(), "Function node %p has nodeAliasId %d\n", node, refId);
 
-        if (_aliasTable[classId]._classId <= 0)
-            return false;
+        if (!_useDefBasedAliasing) {
+            int32_t classId = _aliasTable[refId]._classId;
 
-        objectType = _nodeTable[nodeIndex]._objectType;
+            if (classId <= 0)
+                return false;
+
+            if (_aliasTable[classId]._classId <= 0)
+                return false;
+        }
 
         TR::MethodSymbol *methodSymbol = node->getSymbolReference()->getSymbol()->castToMethodSymbol();
 
         if (sourceType && methodSymbol->getRecognizedMethod() == TR::jdk_internal_vm_vector_VectorSupport_convert) {
             // source type of two-type opcodes is not stored in the _nodeTable
             // so we need to analyze the node again
+            TR::DataType elementType = TR::NoType;
+            vec_sz_t bitsLength = vec_len_default;
             bool result = getConvertSourceType(this, node, elementType, bitsLength);
             TR_ASSERT_FATAL(result, "Conversion source type should be known\n");
+            vapiObjType objectType = _nodeTable[nodeIndex]._vinfo._objectType;
+            bool classMax = _nodeTable[nodeIndex]._vinfo._classMax;
+            vInfo = vectorInfo(bitsLength, elementType, objectType, classMax);
         } else {
-            elementType = _nodeTable[nodeIndex]._elementType;
-            bitsLength = _nodeTable[nodeIndex]._vecLen;
+            vInfo = _nodeTable[nodeIndex]._vinfo;
         }
 
         if (!_nodeTable[nodeIndex]._canVectorize)
@@ -1232,33 +1368,24 @@ bool TR_VectorAPIExpansion::isVectorizedOrScalarizedNode(TR::Node *node, TR::Dat
             return false; // was vectorized earlier by auto-SIMD or another pass of VectorAPIExpansion
 
         if (origSymRef->getSymbol()->isMethod()) {
-            ncount_t nodeIndex = node->getGlobalIndex();
-
-            objectType = _nodeTable[nodeIndex]._objectType;
-
-            TR::MethodSymbol *methodSymbol = origSymRef->getSymbol()->castToMethodSymbol();
-
             TR_ASSERT_FATAL(!sourceType, "Node could not be vectorized if we are asking for its source type\n");
-
-            elementType = _nodeTable[nodeIndex]._elementType;
-            bitsLength = _nodeTable[nodeIndex]._vecLen;
-
+            ncount_t nodeIndex = node->getGlobalIndex();
+            vInfo = _nodeTable[nodeIndex]._vinfo;
             return true;
         }
 
-        refId = origSymRef->getReferenceNumber();
+        refId = _useDefBasedAliasing ? nodeAliasId(node) : origSymRef->getReferenceNumber();
+
     } else // TODO: check if node was already scalarized
     {
         return false;
     }
 
-    elementType = _aliasTable[refId]._elementType;
-    bitsLength = _aliasTable[refId]._vecLen;
-    objectType = _aliasTable[refId]._objectType;
+    vInfo = _aliasTable[refId]._vinfo;
 
-    logprintf(_trace, comp()->log(), "#%d bitsLength=%d\n", refId, bitsLength);
+    logprintf(_trace, comp()->log(), "#%d bitsLength=%d\n", refId, vInfo._vecLen);
 
-    if (bitsLength != vec_len_unknown && bitsLength != vec_len_default && bitsLength != vec_len_boxed_unknown) {
+    if (vInfo.isSet() && !vInfo.isUnknown()) {
         return true;
     }
 
@@ -1267,16 +1394,19 @@ bool TR_VectorAPIExpansion::isVectorizedOrScalarizedNode(TR::Node *node, TR::Dat
 }
 
 TR_OpaqueClassBlock *TR_VectorAPIExpansion::getClassForBoxing(TR::Node *node, TR::DataType elementType,
-    vec_sz_t bitsLength, vapiObjType objectType)
+    vec_sz_t bitsLength, vapiObjType objectType, bool classMax)
 {
     TR::VectorLength vectorLength = OMR::DataType::bitsToVectorLength(bitsLength);
 
+    if (classMax)
+        vectorLength = TR::NoVectorLength;
+
     logprintf(_trace, comp()->log(), "Getting class for boxing: %d %d %d\n", objectType, vectorLength, elementType);
 
-    if (_boxingClasses[objectType - 1] == NULL || (*_boxingClasses[objectType - 1])[vectorLength - 1] == NULL) {
+    if (_boxingClasses[objectType - 1] == NULL || (*_boxingClasses[objectType - 1])[vectorLength] == NULL) {
         return NULL;
     } else {
-        return (*(*_boxingClasses[objectType - 1])[vectorLength - 1])[elementType - 1];
+        return (*(*_boxingClasses[objectType - 1])[vectorLength])[elementType - 1];
     }
 }
 
@@ -1284,16 +1414,19 @@ bool TR_VectorAPIExpansion::boxChild(TR::TreeTop *treeTop, TR::Node *node, uint3
 {
     TR::Node *child = node->getChild(i);
 
-    TR::DataType elementType;
-    vec_sz_t bitsLength;
-    vapiObjType objectType;
     bool scalarized;
     TR::ILOpCodes maskStoreOpCode;
     TR::ILOpCodes maskConv;
     bool boxingSupported = true;
+    vectorInfo vInfo;
 
-    if (!isVectorizedOrScalarizedNode(child, elementType, bitsLength, objectType, scalarized))
+    if (!isVectorizedOrScalarizedNode(child, vInfo, scalarized))
         return true;
+
+    vec_sz_t bitsLength = vInfo._vecLen;
+    TR::DataType elementType = vInfo._elementType;
+    vapiObjType objectType = vInfo._objectType;
+    bool classMax = vInfo._classMax;
 
     TR::VectorLength vectorLength = OMR::DataType::bitsToVectorLength(bitsLength);
     int32_t elementSize = OMR::DataType::getSize(elementType);
@@ -1311,7 +1444,7 @@ bool TR_VectorAPIExpansion::boxChild(TR::TreeTop *treeTop, TR::Node *node, uint3
     TR_OpaqueClassBlock *vecClass;
 
     if (boxingSupported) {
-        vecClass = getClassForBoxing(child, elementType, bitsLength, objectType);
+        vecClass = getClassForBoxing(child, elementType, bitsLength, objectType, classMax);
         if (!vecClass) {
             logprintf(_trace, comp()->log(), "Missing class for boxing of %d child of node %p\n", i, node);
 
@@ -1322,7 +1455,7 @@ bool TR_VectorAPIExpansion::boxChild(TR::TreeTop *treeTop, TR::Node *node, uint3
     if (!boxingSupported || !performTransformation(comp(), "Validating boxing of child %d of node %p\n", i, node)) {
         TR_ASSERT_FATAL(checkBoxing, "Incorrect boxing type can only be encountered during check mode");
 
-        int32_t classId = _aliasTable[child->getSymbolReference()->getReferenceNumber()]._classId;
+        int32_t classId = _aliasTable[nodeAliasId(child)]._classId;
 
         _aliasTable[classId]._classId = -1;
 
@@ -1416,12 +1549,13 @@ bool TR_VectorAPIExpansion::boxChild(TR::TreeTop *treeTop, TR::Node *node, uint3
 TR::Node *TR_VectorAPIExpansion::unboxNode(TR::Node *parentNode, TR::Node *operand, vapiObjType operandObjectType,
     bool checkBoxing)
 {
-    TR::DataType elementType;
-    vec_sz_t bitsLength;
-    vapiObjType parentType;
+    vectorInfo vInfo;
     bool parentScalarized;
-    bool parentVectorizedOrScalarized
-        = isVectorizedOrScalarizedNode(parentNode, elementType, bitsLength, parentType, parentScalarized, true);
+    bool parentVectorizedOrScalarized = isVectorizedOrScalarizedNode(parentNode, vInfo, parentScalarized, true);
+
+    TR::DataType elementType = vInfo._elementType;
+    vec_sz_t bitsLength = vInfo._vecLen;
+    bool classMax = vInfo._classMax;
 
     TR_ASSERT_FATAL(parentVectorizedOrScalarized,
         "Node %p should be vectorized or scalarized since we are trying to unbox its operand %p", parentNode, operand);
@@ -1446,7 +1580,7 @@ TR::Node *TR_VectorAPIExpansion::unboxNode(TR::Node *parentNode, TR::Node *opera
     TR_OpaqueClassBlock *vecClass;
 
     if (unboxingSupported) {
-        vecClass = getClassForBoxing(operand, elementType, bitsLength, operandObjectType);
+        vecClass = getClassForBoxing(operand, elementType, bitsLength, operandObjectType, classMax);
         if (!vecClass) {
             logprintf(_trace, comp()->log(), "Missing class for unboxing of operand %p of node %p\n", operand,
                 parentNode);
@@ -1458,7 +1592,7 @@ TR::Node *TR_VectorAPIExpansion::unboxNode(TR::Node *parentNode, TR::Node *opera
     if (!unboxingSupported) {
         TR_ASSERT_FATAL(checkBoxing, "Incorrect unboxing type can only be encountered during check mode");
 
-        int32_t classId = _aliasTable[operand->getSymbolReference()->getReferenceNumber()]._classId;
+        int32_t classId = _aliasTable[nodeAliasId(operand)]._classId;
 
         if (classId > 0)
             _aliasTable[classId]._classId = -1;
@@ -1523,24 +1657,35 @@ int32_t TR_VectorAPIExpansion::expandVectorAPI()
 
     buildVectorAliases(false);
     buildAliasClasses();
-    validateVectorAliasClasses(&vectorAliasTableElement::_aliases, &vectorAliasTableElement::_classId);
+
+    if (!_useDefBasedAliasing)
+        validateVectorAliasClasses(&vectorAliasTableElement::_aliases, &vectorAliasTableElement::_classId);
+
     validateVectorAliasClasses(&vectorAliasTableElement::_tempAliases, &vectorAliasTableElement::_tempClassId);
 
-    if (boxingAllowed())
-        transformIL(true);
+    bool checksPassed = true;
 
-    transformIL(false);
+    if (boxingAllowed()) {
+        checksPassed = transformIL(true);
+    }
 
-    if (boxingAllowed())
-        buildVectorAliases(true);
+    if (checksPassed || !_useDefBasedAliasing) {
+        transformIL(false);
 
-    if (_trace)
-        comp()->dumpMethodTrees(comp()->log(), "After Vectorization");
+        if (boxingAllowed())
+            buildVectorAliases(true);
+
+        if (_trace)
+            comp()->dumpMethodTrees(comp()->log(), "After Vectorization");
+    } else {
+        logprintf(_trace, comp()->log(), "%s Transformation abandonded since boxing/unboxing was not possible\n",
+            OPT_DETAILS_VECTOR);
+    }
 
     return 1;
 }
 
-void TR_VectorAPIExpansion::transformIL(bool checkBoxing)
+bool TR_VectorAPIExpansion::transformIL(bool checkBoxing)
 {
     OMR::Logger *log = comp()->log();
     logprintf(_trace, log, "%s Starting Expansion checkBoxing=%d\n", OPT_DETAILS_VECTOR, checkBoxing);
@@ -1560,20 +1705,24 @@ void TR_VectorAPIExpansion::transformIL(bool checkBoxing)
             node = node->getFirstChild();
         }
 
-        visitNodeToTransformIL(treeTop, node, parent, checkBoxing);
+        if (!visitNodeToTransformIL(treeTop, node, parent, checkBoxing))
+            return false;
     }
+
+    return true;
 }
 
-void TR_VectorAPIExpansion::visitNodeToTransformIL(TR::TreeTop *treeTop, TR::Node *node, TR::Node *parent,
+bool TR_VectorAPIExpansion::visitNodeToTransformIL(TR::TreeTop *treeTop, TR::Node *node, TR::Node *parent,
     bool checkBoxing)
 {
     if (_visitedNodes.isSet(node->getGlobalIndex()))
-        return;
+        return true;
 
     _visitedNodes.set(node->getGlobalIndex());
 
     for (int32_t i = 0; i < node->getNumChildren(); i++) {
-        visitNodeToTransformIL(treeTop, node->getChild(i), node, checkBoxing);
+        if (!visitNodeToTransformIL(treeTop, node->getChild(i), node, checkBoxing))
+            return false;
     }
 
     OMR::Logger *log = comp()->log();
@@ -1582,19 +1731,20 @@ void TR_VectorAPIExpansion::visitNodeToTransformIL(TR::TreeTop *treeTop, TR::Nod
     TR::MethodSymbol *methodSymbol = NULL;
 
     if (node->chkStoredValueIsIrrelevant())
-        return;
+        return true;
 
     TR::ILOpCode opCode = node->getOpCode();
 
     if (opCode.isFunctionCall() && node->getSymbolReference()->getReferenceNumber() == TR_prepareForOSR) // TODO
-        return;
+        return true;
 
     bool scalarized;
-    TR::DataType elementType;
-    vec_sz_t bitsLength;
-    vapiObjType objectType;
-    bool vectorizedOrScalarizedNode
-        = isVectorizedOrScalarizedNode(node, elementType, bitsLength, objectType, scalarized);
+    vectorInfo vInfo;
+    bool vectorizedOrScalarizedNode = isVectorizedOrScalarizedNode(node, vInfo, scalarized);
+
+    TR::DataType elementType = vInfo._elementType;
+    vec_sz_t bitsLength = vInfo._vecLen;
+    vapiObjType objectType = vInfo._objectType;
 
     logprintf(_trace, comp()->log(),
         "Node %p (%s) vectorizedOrScalarized=%d elementType=%d bitsLength=%d objectType=%d scalarized=%d\n", node,
@@ -1603,21 +1753,24 @@ void TR_VectorAPIExpansion::visitNodeToTransformIL(TR::TreeTop *treeTop, TR::Nod
     // Vectorize intrinsic if its operands are known
     if (boxingAllowed() && !vectorizedOrScalarizedNode && opCode.isFunctionCall()) {
         methodSymbol = node->getSymbolReference()->getSymbol()->castToMethodSymbol();
+
         if (isVectorAPIMethod(methodSymbol)) {
-            if (methodSymbol->getRecognizedMethod() == TR::jdk_internal_vm_vector_VectorSupport_compare) {
+            // Disabled since currently does not work.
+            // The node can be used by some parent that does not know it needs to box this call
+            // TODO: make the check for boxing node's children more general
+            if (false && methodSymbol->getRecognizedMethod() == TR::jdk_internal_vm_vector_VectorSupport_compare) {
                 // compare has 2 operands that we can use
                 for (int i = 0; i < 2; i++) {
-                    TR::Node *operand = node->getChild(getFirstOperandIndex(methodSymbol) + i);
+                    TR::Node *operand = node->getChild(getFirstOperandIndex(methodSymbol, objectType) + i);
 
                     bool operandScalarized;
-                    TR::DataType operandElementType;
-                    vec_sz_t operandBitsLength;
-                    vapiObjType operandObjectType;
-
-                    bool operandVectorizedOrScalarized = isVectorizedOrScalarizedNode(operand, operandElementType,
-                        operandBitsLength, operandObjectType, operandScalarized);
+                    vectorInfo operandVectorInfo;
+                    bool operandVectorizedOrScalarized
+                        = isVectorizedOrScalarizedNode(operand, operandVectorInfo, operandScalarized);
 
                     if (operandVectorizedOrScalarized && !operandScalarized) {
+                        TR::DataType operandElementType = operandVectorInfo._elementType;
+                        vec_sz_t operandBitsLength = operandVectorInfo._vecLen;
                         TR::RecognizedMethod index = methodSymbol->getRecognizedMethod();
                         int32_t handlerIndex = static_cast<int32_t>(index) - _firstMethod;
 
@@ -1625,18 +1778,16 @@ void TR_VectorAPIExpansion::visitNodeToTransformIL(TR::TreeTop *treeTop, TR::Nod
                         int32_t operandElementSize = OMR::DataType::getSize(operandElementType);
                         int32_t operandNumLanes = bitsLength / 8 / operandElementSize;
 
-                        bool canVectorizeMethod
-                            = methodTable[handlerIndex]._methodHandler(this, NULL, node, operandElementType,
-                                operandVectorLength, operandObjectType, operandNumLanes, checkVectorization);
+                        bool canVectorizeMethod = methodTable[handlerIndex]._methodHandler(this, NULL, node,
+                            operandElementType, operandVectorLength, operandVectorInfo._objectType, operandNumLanes,
+                            checkVectorization);
 
                         if (canVectorizeMethod) {
                             ncount_t nodeIndex = node->getGlobalIndex();
 
                             _nodeTable[nodeIndex]._canVectorize = true;
-                            _nodeTable[nodeIndex]._elementType = operandElementType;
-                            _nodeTable[nodeIndex]._vecLen = operandBitsLength;
-                            _nodeTable[nodeIndex]._objectType = Mask;
-
+                            _nodeTable[nodeIndex]._vinfo = operandVectorInfo;
+                            _nodeTable[nodeIndex]._vinfo._objectType = Mask;
                             vectorizedOrScalarizedNode = true;
                             scalarized = false;
                             elementType = operandElementType;
@@ -1666,37 +1817,43 @@ void TR_VectorAPIExpansion::visitNodeToTransformIL(TR::TreeTop *treeTop, TR::Nod
             numChildren = 1;
 
         for (int32_t i = 0; i < numChildren; i++) {
-            if (!boxChild(treeTop, node, i, checkBoxing))
-                break;
+            if (!boxChild(treeTop, node, i, checkBoxing)) {
+                if (_useDefBasedAliasing)
+                    return false; // need to stop the whole transformation
+                else
+                    break;
+            }
         }
-        return;
+        return true;
     }
 
     if (opCodeValue != TR::astore && !opCode.isFunctionCall())
-        return;
+        return true;
 
     if (opCode.isFunctionCall()) {
         methodSymbol = node->getSymbolReference()->getSymbol()->castToMethodSymbol();
 
         if (!isVectorAPIMethod(methodSymbol))
-            return;
+            return true;
     }
 
     TR_ASSERT_FATAL(node->getOpCode().hasSymbolReference(), "Node %p should have symbol reference\n", node);
 
-    int32_t symRefId = node->getSymbolReference()->getReferenceNumber();
+    int32_t symRefId = nodeAliasId(node);
     int32_t classId = _aliasTable[symRefId]._classId;
     int32_t tempClassId = _aliasTable[symRefId]._tempClassId;
 
     logprintf(_trace, log, "#%d classId = %d\n", symRefId, classId);
 
-    if (classId <= 0)
-        return;
+    if (!_useDefBasedAliasing) {
+        if (classId <= 0)
+            return true;
 
-    logprintf(_trace, log, "#%d classId._classId = %d\n", symRefId, _aliasTable[classId]._classId);
+        logprintf(_trace, log, "#%d classId._classId = %d\n", symRefId, _aliasTable[classId]._classId);
 
-    if (_aliasTable[classId]._classId == -1) // class was invalidated
-        return;
+        if (_aliasTable[classId]._classId == -1) // class was invalidated
+            return true;
+    }
 
     TR_ASSERT_FATAL(!boxingAllowed() || vectorizedOrScalarizedNode,
         "Node %p should be either a candidate for vectorization or already vectorized", node);
@@ -1721,7 +1878,7 @@ void TR_VectorAPIExpansion::visitNodeToTransformIL(TR::TreeTop *treeTop, TR::Nod
         if (!performTransformation(comp(), "%s Starting to %s class #%d\n", optDetailString(),
                 doMode == doVectorization ? "vectorize" : "scalarize", classId)) {
             _aliasTable[classId]._classId = -1; // invalidate the whole class
-            return;
+            return true;
         }
     }
 
@@ -1738,12 +1895,10 @@ void TR_VectorAPIExpansion::visitNodeToTransformIL(TR::TreeTop *treeTop, TR::Nod
             vapiObjTypeNames[objectType]);
 
         if (boxingAllowed()) {
-            TR::DataType rhsElementType;
-            vec_sz_t rhsBitsLength;
-            vapiObjType rhsObjectType;
+            vectorInfo rhsVectorInfo;
             bool rhsScalarized;
-            bool rhsVectorizedOrScalarized = isVectorizedOrScalarizedNode(node->getFirstChild(), rhsElementType,
-                rhsBitsLength, rhsObjectType, rhsScalarized);
+            bool rhsVectorizedOrScalarized
+                = isVectorizedOrScalarizedNode(node->getFirstChild(), rhsVectorInfo, rhsScalarized);
 
             TR_ASSERT_FATAL(rhsVectorizedOrScalarized, "RHS (%s) of vectorized astore should be vectorized too",
                 node->getFirstChild()->getOpCode().getName());
@@ -1779,20 +1934,19 @@ void TR_VectorAPIExpansion::visitNodeToTransformIL(TR::TreeTop *treeTop, TR::Nod
 
             for (int32_t i = 0; i < numChildren; i++) {
                 // TO DO: check Mask type through the method table
-                if ((i >= getFirstOperandIndex(methodSymbol)
-                        && i < (getFirstOperandIndex(methodSymbol) + getNumOperands(methodSymbol))
+                if ((i >= getFirstOperandIndex(methodSymbol, objectType)
+                        && i < (getFirstOperandIndex(methodSymbol, objectType)
+                               + getNumOperands(methodSymbol, objectType))
                         && (getArgumentType(methodSymbol, i) == Vector || getArgumentType(methodSymbol, i) == Mask))
                     || (i == getMaskIndex(methodSymbol) && node->getChild(i)->getOpCodeValue() != TR::aconst)) {
                     TR::Node *operand = node->getChild(i);
                     bool vectorizedOrScalarized = false;
 
-                    TR::DataType operandElementType;
-                    vec_sz_t operandBitsLength;
-                    vapiObjType operandObjectType;
+                    vectorInfo operandVectorInfo;
                     bool operandScalarized;
 
-                    vectorizedOrScalarized = isVectorizedOrScalarizedNode(operand, operandElementType,
-                        operandBitsLength, operandObjectType, operandScalarized);
+                    vectorizedOrScalarized
+                        = isVectorizedOrScalarizedNode(operand, operandVectorInfo, operandScalarized);
 
                     if (!vectorizedOrScalarized) {
                         TR_ASSERT_FATAL(operand->getDataType() == TR::Address,
@@ -1804,14 +1958,18 @@ void TR_VectorAPIExpansion::visitNodeToTransformIL(TR::TreeTop *treeTop, TR::Nod
                         } else if (index == TR::jdk_internal_vm_vector_VectorSupport_binaryOp) {
                             // override argument type for methods for which Vector can actually be Mask
                             // TODO: use Uknown in the table
-                            if (_nodeTable[node->getGlobalIndex()]._objectType == Mask)
+                            if (_nodeTable[node->getGlobalIndex()]._vinfo._objectType == Mask)
                                 operandObjectType = Mask;
                         }
 
                         TR::Node *unboxedOperand = unboxNode(node, operand, operandObjectType, checkBoxing);
 
-                        if (!unboxedOperand)
-                            break; // don't try to unbox other operands if one failed
+                        if (!unboxedOperand) {
+                            if (_useDefBasedAliasing)
+                                return false; // need to stop the whole transformation
+                            else
+                                break; // don't try to unbox other operands if one failed
+                        }
 
                         if (!checkBoxing) {
                             treeTop->insertBefore(
@@ -1847,6 +2005,8 @@ void TR_VectorAPIExpansion::visitNodeToTransformIL(TR::TreeTop *treeTop, TR::Nod
             prevTreeTop = newTreeTop;
         }
     }
+
+    return true;
 }
 
 //
@@ -1862,12 +2022,39 @@ TR::Node *TR_VectorAPIExpansion::vectorizeLoadOrStore(TR_VectorAPIExpansion *opt
         OPT_DETAILS_VECTOR, node);
 
     TR::SymbolReference *symRef = node->getSymbolReference();
-    TR::SymbolReference *vecSymRef = (opt->_aliasTable)[symRef->getReferenceNumber()]._vecSymRef;
+    TR::SymbolReference *vecSymRef = NULL;
+
+    // Search for existing vecSymRef with matching type
+    TR_Array<TR::SymbolReference *> *vecSymRefs = (opt->_symRefTable)[symRef->getReferenceNumber()]._vecSymRefs;
+
+    if (vecSymRefs != NULL) {
+        // Linear search through the list to find matching type
+        int32_t i;
+        for (i = 0; i < vecSymRefs->size(); i++) {
+            if ((*vecSymRefs)[i] && (*vecSymRefs)[i]->getSymbol()->getDataType() == opCodeType) {
+                vecSymRef = (*vecSymRefs)[i];
+                break;
+            }
+        }
+
+        TR_ASSERT_FATAL(i == 0 || opt->_useDefBasedAliasing, "Symref #%d is assigned more than one vector type",
+            symRef->getReferenceNumber());
+    }
+
     if (vecSymRef == NULL) {
+        // Create new vectorized symRef for this type
         vecSymRef = comp->cg()->allocateLocalTemp(opCodeType);
-        (opt->_aliasTable)[symRef->getReferenceNumber()]._vecSymRef = vecSymRef;
-        logprintf(opt->_trace, comp->log(), "   created new vector symRef #%d for #%d\n",
-            vecSymRef->getReferenceNumber(), symRef->getReferenceNumber());
+
+        if (vecSymRefs == NULL) {
+            vecSymRefs
+                = new (comp->trStackMemory()) TR_Array<TR::SymbolReference *>(comp->trMemory(), 2, true, stackAlloc);
+            (opt->_symRefTable)[symRef->getReferenceNumber()]._vecSymRefs = vecSymRefs;
+        }
+
+        vecSymRefs->add(vecSymRef);
+
+        logprintf(opt->_trace, comp->log(), "   created new vector symRef #%d (type %s) for #%d\n",
+            vecSymRef->getReferenceNumber(), opCodeType.toString(), symRef->getReferenceNumber());
     }
 
     TR::ILOpCodes opcode;
@@ -1904,7 +2091,7 @@ void TR_VectorAPIExpansion::scalarizeLoadOrStore(TR_VectorAPIExpansion *opt, TR:
 
     TR::SymbolReference *nodeSymRef = node->getSymbolReference();
     TR_Array<TR::SymbolReference *> *scalarSymRefs
-        = (opt->_aliasTable)[nodeSymRef->getReferenceNumber()]._scalarSymRefs;
+        = (opt->_symRefTable)[nodeSymRef->getReferenceNumber()]._scalarSymRefs;
 
     if (scalarSymRefs == NULL) {
         scalarSymRefs
@@ -1916,7 +2103,7 @@ void TR_VectorAPIExpansion::scalarizeLoadOrStore(TR_VectorAPIExpansion *opt, TR:
                 (*scalarSymRefs)[i]->getReferenceNumber(), nodeSymRef->getReferenceNumber());
         }
 
-        (opt->_aliasTable)[nodeSymRef->getReferenceNumber()]._scalarSymRefs = scalarSymRefs;
+        (opt->_symRefTable)[nodeSymRef->getReferenceNumber()]._scalarSymRefs = scalarSymRefs;
     }
 
     // transform the node
@@ -2006,7 +2193,7 @@ void TR_VectorAPIExpansion::aloadHandler(TR_VectorAPIExpansion *opt, TR::TreeTop
 
         scalarizeLoadOrStore(opt, node, elementType, numLanes);
 
-        TR_Array<TR::SymbolReference *> *scalarSymRefs = (opt->_aliasTable)[id]._scalarSymRefs;
+        TR_Array<TR::SymbolReference *> *scalarSymRefs = (opt->_symRefTable)[id]._scalarSymRefs;
         TR_ASSERT_FATAL(scalarSymRefs, "scalar references array should not be NULL");
 
         for (int32_t i = 1; i < numLanes; i++) {
@@ -2017,9 +2204,10 @@ void TR_VectorAPIExpansion::aloadHandler(TR_VectorAPIExpansion *opt, TR::TreeTop
         }
     } else if (mode == doVectorization) {
         TR::DataType opCodeType = TR::DataType::createVectorType(elementType, vectorLength);
+        int32_t tempClassId = opt->_aliasTable[opt->nodeAliasId(node)]._tempClassId;
 
-        if (opt->_aliasTable[node->getSymbolReference()->getReferenceNumber()]._objectType == Mask)
-            opCodeType = TR::DataType::createMaskType(elementType, vectorLength);
+        if (opt->_aliasTable[tempClassId]._vinfo._objectType == Mask)
+            opCodeType = TR::DataType::createMaskType(opt->_aliasTable[tempClassId]._vinfo._elementType, vectorLength);
 
         vectorizeLoadOrStore(opt, node, opCodeType);
     }
@@ -2041,7 +2229,7 @@ void TR_VectorAPIExpansion::astoreHandler(TR_VectorAPIExpansion *opt, TR::TreeTo
         TR::ILOpCodes storeOpCode = comp->il.opCodeForDirectStore(elementType);
         scalarizeLoadOrStore(opt, node, elementType, numLanes);
 
-        TR_Array<TR::SymbolReference *> *scalarSymRefs = (opt->_aliasTable)[id]._scalarSymRefs;
+        TR_Array<TR::SymbolReference *> *scalarSymRefs = (opt->_symRefTable)[id]._scalarSymRefs;
         TR_ASSERT_FATAL(scalarSymRefs, "reference should not be NULL");
 
         TR::SymbolReference *rhsSymRef = rhs->getSymbolReference();
@@ -2058,9 +2246,10 @@ void TR_VectorAPIExpansion::astoreHandler(TR_VectorAPIExpansion *opt, TR::TreeTo
         }
     } else if (mode == doVectorization) {
         TR::DataType opCodeType = TR::DataType::createVectorType(elementType, vectorLength);
+        int32_t tempClassId = opt->_aliasTable[opt->nodeAliasId(node)]._tempClassId;
 
-        if (opt->_aliasTable[node->getSymbolReference()->getReferenceNumber()]._objectType == Mask)
-            opCodeType = TR::DataType::createMaskType(elementType, vectorLength);
+        if (opt->_aliasTable[tempClassId]._vinfo._objectType == Mask)
+            opCodeType = TR::DataType::createMaskType(opt->_aliasTable[tempClassId]._vinfo._elementType, vectorLength);
 
         vectorizeLoadOrStore(opt, node, opCodeType);
 
@@ -2200,6 +2389,7 @@ TR::Node *TR_VectorAPIExpansion::loadIntrinsicHandler(TR_VectorAPIExpansion *opt
             return node;
         }
 
+        logprintf(opt->_trace, log, "Load of unknown object type with numLanes %d in node %p\n", numLanes, node);
         return NULL; // TODO: support other types of loads
     }
 
@@ -2270,7 +2460,6 @@ TR::Node *TR_VectorAPIExpansion::transformLoadFromArray(TR_VectorAPIExpansion *o
             node->setSymbolReference(symRef);
         } else if (objectType == Mask) {
             TR::ILOpCodes loadOpCode;
-
             op = getLoadToMaskConversion(comp, numLanes, TR::DataType::createMaskType(elementType, vectorLength),
                 loadOpCode);
 
@@ -2321,7 +2510,6 @@ TR::Node *TR_VectorAPIExpansion::storeIntrinsicHandler(TR_VectorAPIExpansion *op
             return node;
         } else if (objectType == Mask) {
             logprintf(opt->_trace, comp->log(), "Mask store with numLanes %d in node %p\n", numLanes, node);
-
             TR::DataType sourceType = TR::DataType::createMaskType(elementType, vectorLength);
             TR::ILOpCodes unused;
             TR::ILOpCodes maskConversionOpCode = getMaskToStoreConversion(comp, numLanes, sourceType, unused);
@@ -2530,7 +2718,7 @@ bool TR_VectorAPIExpansion::getConvertSourceType(TR_VectorAPIExpansion *opt, TR:
 
     // For convert, source vector type info is in children 2 and 3
     TR::Node *sourceElementTypeNode = node->getChild(2);
-    sourceElementType = getDataTypeFromClassNode(comp, sourceElementTypeNode);
+    sourceElementType = getDataTypeFromNode(comp, sourceElementTypeNode);
 
     TR::Node *sourceNumLanesNode = node->getChild(3);
 
@@ -3259,18 +3447,19 @@ TR::Node *TR_VectorAPIExpansion::transformNary(TR_VectorAPIExpansion *opt, TR::T
 
             if (operand->getOpCodeValue() == TR::aload) {
                 TR::DataType opCodeType = vectorType;
-                TR::SymbolReference *operandSymRef = operand->getSymbolReference();
-                int32_t operandId = operandSymRef->getReferenceNumber();
+                int32_t tempClassId = opt->_aliasTable[opt->nodeAliasId(operand)]._tempClassId;
 
-                if (opt->_aliasTable[operandId]._objectType == Mask) {
-                    opCodeType = TR::DataType::createMaskType(elementType, vectorLength);
+                if (opt->_aliasTable[tempClassId]._vinfo._objectType == Mask) {
+                    opCodeType
+                        = TR::DataType::createMaskType(opt->_aliasTable[tempClassId]._vinfo._elementType, vectorLength);
                 }
                 vectorizeLoadOrStore(opt, operand, opCodeType);
             } else if (operand->getOpCodeValue() == TR::acall) {
                 TR::DataType opCodeType = vectorType;
 
-                if (opt->_nodeTable[operand->getGlobalIndex()]._objectType == Mask) {
-                    opCodeType = TR::DataType::createMaskType(elementType, vectorLength);
+                if (opt->_nodeTable[operand->getGlobalIndex()]._vinfo._objectType == Mask) {
+                    opCodeType = TR::DataType::createMaskType(
+                        opt->_nodeTable[operand->getGlobalIndex()]._vinfo._elementType, vectorLength);
                 }
                 vectorizeLoadOrStore(opt, operand, opCodeType);
             }
@@ -3352,105 +3541,81 @@ TR::Node *TR_VectorAPIExpansion::transformNary(TR_VectorAPIExpansion *opt, TR::T
 }
 
 const char *TR_VectorAPIExpansion::vapiObjTypeNames[]
-    = { "Unknown", "Vector", "Mask", "Shuffle", "Species", "ElementType", "NumLanes", "Scalar", "Invalid" };
+    = { "Unknown", "Vector", "Mask", "Shuffle", "Species", "ElementType", "NumLanes", "Scalar", "NotSet" };
 
 const char *TR_VectorAPIExpansion::vapiOpCodeTypeNames[] = { "Compare", "MaskReduction", "Reduction", "Test", "Blend",
     "BroadcastInt", "Convert", "Compress", "Unary", "Binary", "Ternary" };
 
-const char *TR_VectorAPIExpansion::vapiElementTypeNames[] = {
-    "Byte",
-    "Short",
-    "Int",
-    "Long",
-    "Float",
-    "Double",
-};
-
 // high level methods are disabled because they require exception handling
+
+// clang-format off
 TR_VectorAPIExpansion::methodTableEntry TR_VectorAPIExpansion::methodTable[] = {
-    { loadIntrinsicHandler, Unknown, 0, -1, 1, 2, -1, 0, -1,
-     { Unknown, ElementType, NumLanes } }, // jdk_internal_vm_vector_VectorSupport_load
+    { loadIntrinsicHandler, Unknown,                0, -1, 1, 2, -1, 0, -1, { Unknown, ElementType, NumLanes } }, // jdk_internal_vm_vector_VectorSupport_load
 #if JAVA_SPEC_VERSION <= 21
-    { storeIntrinsicHandler, Unknown, 0, -1, 1, 2, 5, 1, -1,
-     { Unknown, ElementType, NumLanes, Unknown, Unknown, Vector } }, // jdk_internal_vm_vector_VectorSupport_store
+    { storeIntrinsicHandler, Unknown,               0, -1, 1, 2,  5, 1, -1, { Unknown, ElementType, NumLanes, Unknown, Unknown, Vector } }, // jdk_internal_vm_vector_VectorSupport_store
 #else
-    { storeIntrinsicHandler, Unknown, 0, -1, 1, 2, 6, 1, -1,
-        { Unknown, ElementType, NumLanes, Unknown, Unknown, Unknown,
-            Vector } }, // jdk_internal_vm_vector_VectorSupport_store
+    { storeIntrinsicHandler, Unknown,               0, -1, 1, 2,  6, 1, -1, { Unknown, ElementType, NumLanes, Unknown, Unknown, Unknown, Vector } }, // jdk_internal_vm_vector_VectorSupport_store
 #endif
-    { binaryIntrinsicHandler, Unknown, 1, 2, 3, 4, 5, 2, 7,
-     { Unknown, Unknown, Unknown, ElementType, NumLanes, Vector, Vector,
-            Mask } }, // jdk_internal_vm_vector_VectorSupport_binaryOp
-    { blendIntrinsicHandler, Vector, 0, 1, 2, 3, 4, 3, -1,
-     { Unknown, Unknown, ElementType, NumLanes, Vector, Vector, Mask,
-            Unknown } }, // jdk_internal_vm_vector_VectorSupport_blend
-    { broadcastIntIntrinsicHandler, Vector, 1, 2, 3, 4, 5, 2, 7,
-     { Unknown, Unknown, Unknown, ElementType, NumLanes, Vector, Unknown,
-            Mask } }, //  jdk_internal_vm_vector_VectorSupport_broadcastInt
-    { compareIntrinsicHandler, Mask, 1, 2, 3, 4, 5, 2, 7,
-     { Unknown, Unknown, Unknown, ElementType, NumLanes, Vector, Vector,
-            Mask } }, // jdk_internal_vm_vector_VectorSupport_compare
-    { compressExpandOpIntrinsicHandler, Unknown, 1, 2, 3, 4, 5, 2, -1,
-     { Unknown, Unknown, Unknown, ElementType, NumLanes, Vector,
-            Mask } }, // jdk_internal_vm_vector_VectorSupport_compressExpandOp
-    { convertIntrinsicHandler, Unknown, 1, 4, 5, 6, 7, 1, -1,
-     { Unknown, Unknown, ElementType, NumLanes, Unknown, Unknown, Unknown,
-            Vector } }, // jdk_internal_vm_vector_VectorSupport_convert
-    { unsupportedHandler, Invalid }, // jdk_internal_vm_vector_VectorSupport_extract
-    { fromBitsCoercedIntrinsicHandler, Unknown, 0, -1, 1, 2, -1, 0, -1,
-     { Unknown, ElementType, NumLanes, Unknown, Unknown,
-            Unknown } }, // jdk_internal_vm_vector_VectorSupport_fromBitsCoerced
-    { unsupportedHandler, Invalid }, // jdk_internal_vm_vector_VectorSupport_indexPartiallyInUpperRange
-    { unsupportedHandler, Invalid }, // jdk_internal_vm_vector_VectorSupport_indexVector
-    { unsupportedHandler, Invalid }, // jdk_internal_vm_vector_VectorSupport_insert
-    { unsupportedHandler, Invalid }, // jdk_internal_vm_vector_VectorSupport_loadMasked
-    { unsupportedHandler, Invalid }, // jdk_internal_vm_vector_VectorSupport_loadWithMap
-    { maskReductionCoercedIntrinsicHandler, Scalar, 1, -1, 2, 3, 4, 1, -1,
-     { Unknown, Unknown, ElementType, NumLanes,
-            Mask } }, // jdk_internal_vm_vector_VectorSupport_maskReductionCoerced
-    { unsupportedHandler, Invalid }, // jdk_internal_vm_vector_VectorSupport_rearrangeOp
-    { reductionCoercedIntrinsicHandler, Scalar, 1, 2, 3, 4, 5, 1, 6,
-     { Unknown, Unknown, Unknown, ElementType, NumLanes, Vector,
-            Mask } }, // jdk_internal_vm_vector_VectorSupport_reductionCoerced
-    { unsupportedHandler, Invalid }, // jdk_internal_vm_vector_VectorSupport_selectFromOp
-    { unsupportedHandler, Invalid }, // jdk_internal_vm_vector_VectorSupport_selectFromTwoVectorOp
-    { unsupportedHandler, Invalid }, // jdk_internal_vm_vector_VectorSupport_shuffleIota
-    { unsupportedHandler, Invalid }, // jdk_internal_vm_vector_VectorSupport_shuffleToVector
-    { unsupportedHandler, Invalid }, // jdk_internal_vm_vector_VectorSupport_storeMasked
-    { unsupportedHandler, Invalid }, // jdk_internal_vm_vector_VectorSupport_storeWithMap
-    { ternaryIntrinsicHandler, Vector, 1, 2, 3, 4, 5, 3, 8,
-     { Unknown, Unknown, Unknown, ElementType, NumLanes, Vector, Vector, Vector,
-            Mask } }, // jdk_internal_vm_vector_VectorSupport_ternaryOp
-    { testIntrinsicHandler, Scalar, 1, -1, 2, 3, 4, 1, 5,
-     { Unknown, Unknown, ElementType, NumLanes, Mask, Mask, Unknown } }, // jdk_internal_vm_vector_VectorSupport_test
-    { unaryIntrinsicHandler, Vector, 1, 2, 3, 4, 5, 1, 6,
-     { Unknown, Unknown, Unknown, ElementType, NumLanes, Vector,
-            Mask } }, // jdk_internal_vm_vector_VectorSupport_unaryOp
-    { unsupportedHandler, Invalid }, // jdk_internal_vm_vector_VectorSupport_wrapShuffleIndexes
+    { binaryIntrinsicHandler, Unknown,              1,  2, 3, 4,  5, 2,  7, { Unknown, Unknown, Unknown, ElementType, NumLanes, Vector, Vector, Mask } }, // jdk_internal_vm_vector_VectorSupport_binaryOp
+    { blendIntrinsicHandler, Vector,                0,  1, 2, 3,  4, 3, -1, { Unknown, Unknown, ElementType, NumLanes, Vector, Vector, Mask, Unknown } }, // jdk_internal_vm_vector_VectorSupport_blend
+    { broadcastIntIntrinsicHandler, Vector,         1,  2, 3, 4,  5, 2,  7, { Unknown, Unknown, Unknown, ElementType, NumLanes, Vector, Unknown, Mask } }, //  jdk_internal_vm_vector_VectorSupport_broadcastInt
+    { compareIntrinsicHandler, Mask,                1,  2, 3, 4,  5, 2,  7, { Unknown, Unknown, Unknown, ElementType, NumLanes, Vector, Vector, Mask } }, // jdk_internal_vm_vector_VectorSupport_compare
+    { compressExpandOpIntrinsicHandler, Unknown,    1,  2, 3, 4,  5, 2, -1, { Unknown, Unknown, Unknown, ElementType, NumLanes, Vector, Mask } }, // jdk_internal_vm_vector_VectorSupport_compressExpandOp
+    { convertIntrinsicHandler, Unknown,             1,  4, 5, 6,  7, 1, -1, { Unknown, Unknown, ElementType, NumLanes, Unknown, Unknown, Unknown, Vector } }, // jdk_internal_vm_vector_VectorSupport_convert
+    { unsupportedHandler}, // jdk_internal_vm_vector_VectorSupport_extract
+    { fromBitsCoercedIntrinsicHandler, Unknown,     0, -1, 1, 2, -1, 0, -1, { Unknown, ElementType, NumLanes, Unknown, Unknown, Unknown } }, // jdk_internal_vm_vector_VectorSupport_fromBitsCoerced
+    { unsupportedHandler }, // jdk_internal_vm_vector_VectorSupport_indexPartiallyInUpperRange
+    { unsupportedHandler }, // jdk_internal_vm_vector_VectorSupport_indexVector
+    { unsupportedHandler }, // jdk_internal_vm_vector_VectorSupport_insert
+    { unsupportedHandler }, // jdk_internal_vm_vector_VectorSupport_loadMasked
+    { unsupportedHandler }, // jdk_internal_vm_vector_VectorSupport_loadWithMap
+    { maskReductionCoercedIntrinsicHandler, Scalar, 1, -1, 2, 3,  4, 1, -1, { Unknown, Unknown, ElementType, NumLanes, Mask } }, // jdk_internal_vm_vector_VectorSupport_maskReductionCoerced
+    { unsupportedHandler }, // jdk_internal_vm_vector_VectorSupport_rearrangeOp
+    { reductionCoercedIntrinsicHandler, Scalar,     1,  2, 3, 4,  5, 1,  6, { Unknown, Unknown, Unknown, ElementType, NumLanes, Vector, Mask } }, // jdk_internal_vm_vector_VectorSupport_reductionCoerced
+    { unsupportedHandler }, // jdk_internal_vm_vector_VectorSupport_selectFromOp
+    { unsupportedHandler }, // jdk_internal_vm_vector_VectorSupport_selectFromTwoVectorOp
+    { unsupportedHandler }, // jdk_internal_vm_vector_VectorSupport_shuffleIota
+    { unsupportedHandler }, // jdk_internal_vm_vector_VectorSupport_shuffleToVector
+    { unsupportedHandler }, // jdk_internal_vm_vector_VectorSupport_storeMasked
+    { unsupportedHandler }, // jdk_internal_vm_vector_VectorSupport_storeWithMap
+    { ternaryIntrinsicHandler, Vector,              1,  2, 3, 4,  5, 3,  8, { Unknown, Unknown, Unknown, ElementType, NumLanes, Vector, Vector, Vector, Mask } }, // jdk_internal_vm_vector_VectorSupport_ternaryOp
+    { testIntrinsicHandler, Scalar,                 1, -1, 2, 3,  4, 1,  5, { Unknown, Unknown, ElementType, NumLanes, Mask, Mask, Unknown } }, // jdk_internal_vm_vector_VectorSupport_test
+    { unaryIntrinsicHandler, Vector,                1,  2, 3, 4,  5, 1,  6, { Unknown, Unknown, Unknown, ElementType, NumLanes, Vector, Mask } }, // jdk_internal_vm_vector_VectorSupport_unaryOp
+    { unsupportedHandler }, // jdk_internal_vm_vector_VectorSupport_wrapShuffleIndexes
 };
+// clang-format on
 
 TR_VectorAPIExpansion::TR_VectorAPIExpansion(TR::OptimizationManager *manager)
     : TR::Optimization(manager)
     , _trace(false)
+    , _symRefTable(trMemory())
     , _aliasTable(trMemory())
     , _nodeTable(trMemory())
     , _boxingClasses(trMemory())
+    , _useDefBasedAliasing(false)
+    , _useDefInfo(NULL)
+    , _aliasTableSize(0)
 {
     static_assert(sizeof(methodTable) / sizeof(methodTable[0]) == _numMethods,
         "methodTable should contain recognized methods between TR::FirstVectorMethod and TR::LastVectorMethod");
+}
+
+void TR_VectorAPIExpansion::vectorInfo::print(bool trace, OMR::Logger *log) const
+{
+    logprintf(trace, log, "vecLen=%d elementType=%s objectType=%s classMax=%d", _vecLen,
+        TR::DataType::getName(_elementType), TR_VectorAPIExpansion::vapiObjTypeNames[_objectType], _classMax);
 }
 
 // TODOs:
 //  1) Use getFirstOperandIndex in all handlers instead of the hardcoded numbers
 //  4) handle OSR guards
 //  6) make scalarization and vectorization coexist in one web
-//  7) handle all intrinsics
+//  7) handle all intrinsics: Add maybeRebox?
 //  8) Boxing:
 //      - handle compare opcodes properly (mask result)
 //      - box masks for Float and Double using correct element type (vs. Int32 or Int64)
 //  10) cost-benefit analysis for boxing
 //  11) implement useDef based approach
-//  12) handle methods that return vector type different from the argument
 //  13) OPT: optimize java/util/Objects.checkIndex
 //  15) OPT: too many aliased temps (reused privatized args) that cause over-aliasing after GVP
 //  16) OPT: add to other opt levels

@@ -128,10 +128,15 @@ private:
 
 	volatile uintptr_t _doneIndex;	/**< Incremented when _cacheScanLists are empty and we want all threads to fall out of *_workQueueMonitorPtr */
 
+	volatile uintptr_t _preservedGcReadBarrierType; /**< RB value before we set it to ALWAYS for Clearable phase */
+
 	MM_MarkMap *_markMap;  /**< Cached reference to the previous mark map */
 
 	void *_heapBase;  /**< Cached base pointer of heap */
 	void *_heapTop;  /**< Cached top pointer of heap */
+
+	bool _singleAllocationContext; /**< In cases there is only one context, some calculation could be skipped */
+	uint8_t _regionShift;
 
 	volatile bool _abortFlag;  /**< Flag indicating whether the current copy forward cycle should be aborted due to insufficient heap to complete */
 	bool _abortInProgress;  /**< Flag indicating that the copy forward mechanism is now operating in abort mode, which is attempting to secure integrity of the heap to continue execution */
@@ -160,6 +165,8 @@ private:
 	const uintptr_t _objectAlignmentInBytes;	/**< Run-time objects alignment in bytes */
 
 	uintptr_t *_compressedSurvivorTable;	/**< start address of compressed survivor table (1 bit presents CARD_SIZE of Heap) */
+
+	bool *_regionShouldMark;	/**< Array of region _shouldMark values to improve access time by caching */
 
 protected:
 public:
@@ -538,11 +545,11 @@ private:
 	 * Reserve the specified number of bytes to accommodate an object copy.
 	 * @param env The GC thread requesting the heap memory to be allocated.
 	 * @param objectToEvacuate Object being copied.
-	 * @param reservingContext[in] The context to which we would prefer to copy any objects discovered in this method
+	 * @param reservingContext[in/out] The context to which we would prefer to copy any objects discovered in this method
 	 * @param objectReserveSizeInBytes Amount of bytes to be reserved (can be greater than the original object size) for copying.
 	 * @return a CopyScanCache which contains the reserved memory or NULL if the reserve was not successful.
 	 */
-	MMINLINE MM_CopyScanCacheVLHGC *reserveMemoryForCopy(MM_EnvironmentVLHGC *env, J9Object *objectToEvacuate, MM_AllocationContextTarok *reservingContext, uintptr_t objectReserveSizeInBytes);
+	MMINLINE MM_CopyScanCacheVLHGC *reserveMemoryForCopy(MM_EnvironmentVLHGC *env, J9Object *objectToEvacuate, MM_AllocationContextTarok **reservingContext, uintptr_t objectReserveSizeInBytes);
 
 	void flushCaches(MM_CopyScanCacheVLHGC *cache);
 
@@ -938,13 +945,6 @@ private:
 	 */
 	void copyLeafChildren(MM_EnvironmentVLHGC *env, MM_AllocationContextTarok *reservingContext, J9Object *objectPtr);
 #endif /* J9VM_GC_LEAF_BITS */
-
-	/**
-	 * Calculate estimation for allocation age based on compact group and set it to the merged region
-	 * @param[in] env The current thread
-	 * @param[in] region The region to adjust age to
-	 */
-	void setAllocationAgeForMergedRegion(MM_EnvironmentVLHGC *env, MM_HeapRegionDescriptorVLHGC *region);
 
 	/**
 	 * check if the Object in jni critical region

@@ -930,6 +930,9 @@ jobject JNICALL Java_java_lang_Class_getNestMembersImpl(JNIEnv *env, jobject rec
 #if JAVA_SPEC_VERSION >= 26
 jint JNICALL Java_java_lang_Class_getClassFileAccessFlags(JNIEnv *env, jobject recv);
 #endif /* JAVA_SPEC_VERSION >= 26 */
+#if JAVA_SPEC_VERSION >= 28
+jboolean JNICALL Java_java_lang_Class_hasBeenRedefined(JNIEnv *env, jobject recv);
+#endif /* JAVA_SPEC_VERSION >= 28 */
 
 /* sun_misc_Perf.c */
 void JNICALL Java_sun_misc_Perf_registerNatives(JNIEnv *env, jclass klass);
@@ -1303,10 +1306,16 @@ jstring JNICALL
 Java_com_ibm_oti_vm_VM_getJfrDuration(JNIEnv *env, jclass clazz);
 jobject JNICALL
 Java_com_ibm_oti_vm_VM_getUnnamedModuleForSystemLoader(JNIEnv *env, jclass clazz);
+void JNICALL
+Java_com_ibm_oti_vm_VM_initializeInternalJFRStructures(JNIEnv *env, jclass clazz);
+void JNICALL
+Java_com_ibm_oti_vm_VM_disableJFRV2Support(JNIEnv *env, jclass clazz);
 jboolean JNICALL
 Java_com_ibm_oti_vm_VM_isStartFlightRecordingSpecified(JNIEnv *env, jclass clazz);
 jboolean JNICALL
 Java_com_ibm_oti_vm_VM_isJFREnabled(JNIEnv *env, jclass unused);
+jboolean JNICALL
+Java_com_ibm_oti_vm_VM_isJFRV2SupportEnabled(JNIEnv *env, jclass unused);
 jboolean JNICALL
 Java_com_ibm_oti_vm_VM_isJFRRecordingStarted(JNIEnv *env, jclass unused);
 void JNICALL

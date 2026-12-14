@@ -949,7 +949,7 @@ generateJ9RtvExceptionDetails(J9BytecodeVerificationData* verifyData, U_8* initM
 		break;
 #if defined(J9VM_OPT_VALHALLA_STRICT_FIELDS)
 	case BCV_ERR_STRICT_FIELDS_UNASSIGNED:
-		printMessage(&msgBuf, "All strict final fields must be initialized before super().");
+		printMessage(&msgBuf, "All strict fields must be initialized before super().");
 		break;
 	case BCV_ERR_STRICT_FIELD_NOT_VALID:
 		printMessage(&msgBuf, "Strict fields not a subset of initial strict instance fields.");
@@ -957,10 +957,15 @@ generateJ9RtvExceptionDetails(J9BytecodeVerificationData* verifyData, U_8* initM
 	case BCV_ERR_STRICT_FIELD_STACK_MAP_INCONSISTENT:
 		printMessage(&msgBuf, "Inconsistent stackmap frames at branch target.");
 		break;
-	case BCV_ERR_INVALID_USE_STRICT_INSTANCE_FIELDS:
-		printMessage(&msgBuf, "Invalid use of strict instance fields, field is strict static.");
+	case BCV_ERR_EARLY_LARVAL_NO_UNINIT_THIS:
+		printMessage(&msgBuf, "Invalid use of strict instance fields");
 		break;
 #endif /* defined(J9VM_OPT_VALHALLA_STRICT_FIELDS) */
+#if JAVA_SPEC_VERSION >= 27
+	case BCV_ERR_ILLEGAL_WITH_UNINITIALIZED_OBJECT:
+		printMessage(&msgBuf, "Illegal bytecode with uninitialized object.");
+		break;
+#endif /* JAVA_SPEC_VERSION >= 27 */
 	default:
 		Assert_VRB_ShouldNeverHappen();
 		break;

@@ -22,7 +22,7 @@
 
 #include "optimizer/RecognizedCallTransformer.hpp"
 
-#include "compile/ResolvedMethod.hpp"
+#include "compile/TRResolvedMethod.hpp"
 #include "env/CompilerEnv.hpp"
 #include "env/VMJ9.h"
 #include "env/jittypes.h"
@@ -117,6 +117,554 @@ static void substituteNode(TR::NodeChecklist &visited, TR::Node *subOld, TR::Nod
         }
     }
 }
+
+#if JAVA_SPEC_VERSION >= 21
+/*
+ * Match a call-site MethodSymbol to its corresponding RecognizedMethod.
+ * This must mirror the recognizers implemented in TR_ResolvedJ9Method::construct.
+ *
+ * This is necessary because the recognizers in TR_ResolvedJ9Method::construct would
+ * not actually set the recognized method info for the MethodSymbol of unresolved
+ * invokeinterface calls that MemorySegment accessors often end up as.
+ */
+static TR::RecognizedMethod recognizeMemorySegmentGetSet(TR::MethodSymbol *methodSymbol)
+{
+    if (methodSymbol == NULL)
+        return TR::unknownMethod;
+    TR::Method *method = methodSymbol->getMethod();
+    if (method == NULL)
+        return TR::unknownMethod;
+
+    const char *cls = method->classNameChars();
+    uint16_t clsLen = method->classNameLength();
+    if (cls == NULL || clsLen != 31 || strncmp(cls, "java/lang/foreign/MemorySegment", 31) != 0)
+        return TR::unknownMethod;
+
+    const char *name = method->nameChars();
+    uint16_t nameLen = method->nameLength();
+    if (name == NULL || nameLen != 3)
+        return TR::unknownMethod;
+
+    const char *sig = method->signatureChars();
+    uint16_t sigLen = method->signatureLength();
+    if (sig == NULL)
+        return TR::unknownMethod;
+
+    if (!strncmp(name, "get", 3)) {
+        if (sigLen == 42 && !strncmp(sig, "(Ljava/lang/foreign/ValueLayout$OfByte;J)B", 42))
+            return TR::java_lang_foreign_MemorySegment_get_OfByte;
+        if (sigLen == 42 && !strncmp(sig, "(Ljava/lang/foreign/ValueLayout$OfChar;J)C", 42))
+            return TR::java_lang_foreign_MemorySegment_get_OfChar;
+        if (sigLen == 43 && !strncmp(sig, "(Ljava/lang/foreign/ValueLayout$OfShort;J)S", 43))
+            return TR::java_lang_foreign_MemorySegment_get_OfShort;
+        if (sigLen == 41 && !strncmp(sig, "(Ljava/lang/foreign/ValueLayout$OfInt;J)I", 41))
+            return TR::java_lang_foreign_MemorySegment_get_OfInt;
+        if (sigLen == 42 && !strncmp(sig, "(Ljava/lang/foreign/ValueLayout$OfLong;J)J", 42))
+            return TR::java_lang_foreign_MemorySegment_get_OfLong;
+        if (sigLen == 43 && !strncmp(sig, "(Ljava/lang/foreign/ValueLayout$OfFloat;J)F", 43))
+            return TR::java_lang_foreign_MemorySegment_get_OfFloat;
+        if (sigLen == 44 && !strncmp(sig, "(Ljava/lang/foreign/ValueLayout$OfDouble;J)D", 44))
+            return TR::java_lang_foreign_MemorySegment_get_OfDouble;
+    } else if (!strncmp(name, "set", 3)) {
+        if (sigLen == 43 && !strncmp(sig, "(Ljava/lang/foreign/ValueLayout$OfByte;JB)V", 43))
+            return TR::java_lang_foreign_MemorySegment_set_OfByte;
+        if (sigLen == 43 && !strncmp(sig, "(Ljava/lang/foreign/ValueLayout$OfChar;JC)V", 43))
+            return TR::java_lang_foreign_MemorySegment_set_OfChar;
+        if (sigLen == 44 && !strncmp(sig, "(Ljava/lang/foreign/ValueLayout$OfShort;JS)V", 44))
+            return TR::java_lang_foreign_MemorySegment_set_OfShort;
+        if (sigLen == 42 && !strncmp(sig, "(Ljava/lang/foreign/ValueLayout$OfInt;JI)V", 42))
+            return TR::java_lang_foreign_MemorySegment_set_OfInt;
+        if (sigLen == 43 && !strncmp(sig, "(Ljava/lang/foreign/ValueLayout$OfLong;JJ)V", 43))
+            return TR::java_lang_foreign_MemorySegment_set_OfLong;
+        if (sigLen == 44 && !strncmp(sig, "(Ljava/lang/foreign/ValueLayout$OfFloat;JF)V", 44))
+            return TR::java_lang_foreign_MemorySegment_set_OfFloat;
+        if (sigLen == 45 && !strncmp(sig, "(Ljava/lang/foreign/ValueLayout$OfDouble;JD)V", 45))
+            return TR::java_lang_foreign_MemorySegment_set_OfDouble;
+    }
+    return TR::unknownMethod;
+}
+
+/*
+ * Decode the access implied by a fine-grained MemorySegment recognizer.
+ * Returns false for methods the transformer does not support (eg. boolean types).
+ */
+static bool decodeMemorySegmentAccess(TR::RecognizedMethod rm, bool &isStore, TR::DataType &dataType, bool &isChar)
+{
+    isStore = false;
+    isChar = false;
+    switch (rm) {
+        case TR::java_lang_foreign_MemorySegment_set_OfByte:
+            isStore = true;
+        case TR::java_lang_foreign_MemorySegment_get_OfByte:
+            dataType = TR::Int8;
+            return true;
+        case TR::java_lang_foreign_MemorySegment_set_OfChar:
+            isStore = true;
+        case TR::java_lang_foreign_MemorySegment_get_OfChar:
+            dataType = TR::Int16;
+            isChar = true;
+            return true;
+        case TR::java_lang_foreign_MemorySegment_set_OfShort:
+            isStore = true;
+        case TR::java_lang_foreign_MemorySegment_get_OfShort:
+            dataType = TR::Int16;
+            return true;
+        case TR::java_lang_foreign_MemorySegment_set_OfInt:
+            isStore = true;
+        case TR::java_lang_foreign_MemorySegment_get_OfInt:
+            dataType = TR::Int32;
+            return true;
+        case TR::java_lang_foreign_MemorySegment_set_OfLong:
+            isStore = true;
+        case TR::java_lang_foreign_MemorySegment_get_OfLong:
+            dataType = TR::Int64;
+            return true;
+        case TR::java_lang_foreign_MemorySegment_set_OfFloat:
+            isStore = true;
+        case TR::java_lang_foreign_MemorySegment_get_OfFloat:
+            dataType = TR::Float;
+            return true;
+        case TR::java_lang_foreign_MemorySegment_set_OfDouble:
+            isStore = true;
+        case TR::java_lang_foreign_MemorySegment_get_OfDouble:
+            dataType = TR::Double;
+            return true;
+        default:
+            return false;
+    }
+    return false;
+}
+
+/*
+ * Direct-lowering of MemorySegment.get(OfX, J)X / set(OfX, J, X)V primitive
+ * accessors on JDK 21+.
+ *
+ * These accessors otherwise dispatch through a deep VarHandle / MethodHandle /
+ * LambdaForm / VarHandleSegmentAsX / ScopedMemoryAccess chain. Even fully
+ * inlined, that chain leaves per-access guards that cost a compare + branch and
+ * cannot be hoisted out of loops. When the layout argument is a known object,
+ * bypass the chain with:
+ *
+ *   NULLCHK segment;
+ *   if ( segment.vft not in {Native, Mapped}                  // wrong class
+ *        || offset < 0 || offset > length - accessSize        // out of bounds
+ *        || (min + offset) & (byteAlignment - 1)  [aligned]   // misaligned
+ *        || segment.scope.state < 0   [volatile load]         // closed
+ *        || (owner != null && owner != currentThread)         // wrong thread
+ *        || segment.readOnly          [stores only] )         // read-only
+ *       MemorySegment.get/set(segment, layout, offset[, value]);  // slow path
+ *   else
+ *       direct load/store at segment.min + offset, byte-swapped when the
+ *       layout's order differs from the host's (both known at compile time);
+ *
+ * The conditions are OR'd into one ificmpne so loop opts hoist the invariant
+ * parts (class, length, owner) while the volatile state load is re-evaluated on
+ * every access. The slow path is the unmodified original call, preserving the
+ * exact behaviour in the interpreted path, including exceptions. Only the
+ * NativeMemorySegmentImpl hierarchy (NativeMemorySegmentImpl and its final
+ * subclass MappedMemorySegmentImpl) is targeted; heap segments fail the vft
+ * guard. AOT/relocatable compiles are skipped, as the guard's class-pointer
+ * constants would need shared class cache support.
+ *
+ * Memory safety (why no Reference.reachabilityFence is needed): the state load
+ * is a volatile load and there is no yield point between it and the access, and
+ * native segment memory is freed only after ScopedMemoryAccess.closeScope0 has
+ * taken exclusive VM access. A racing close therefore either lets an in-flight
+ * access finish before the thread parks at a yield point, or is observed as
+ * state < 0 on the next access and diverted to the slow path. This also covers
+ * Cleaner-managed implicit arenas.
+ */
+void J9::RecognizedCallTransformer::process_java_lang_foreign_MemorySegment_getset(TR::TreeTop *treetop, TR::Node *node,
+    TR::RecognizedMethod rm)
+{
+    TR_J9VMBase *fej9 = static_cast<TR_J9VMBase *>(comp()->fe());
+    OMR::Logger *log = comp()->log();
+    bool enableTrace = trace();
+
+    if (comp()->compileRelocatableCode()) {
+        logprintf(enableTrace, log, "MemorySegment.get/set: skipping for AOT compilation\n");
+        return;
+    }
+
+    bool isStore = false;
+    bool isChar = false;
+    TR::DataType dataType = TR::NoType;
+    if (!decodeMemorySegmentAccess(rm, isStore, dataType, isChar)) {
+        logprintf(enableTrace, log, "MemorySegment.get/set: unsupported recognized method on call %p, skipping\n",
+            node);
+        return;
+    }
+
+    // The interface call has the shape (X: data type)
+    //   Xcalli MemorySegment.get(OfX, J)X        / calli MemorySegment.set(OfX, J, X)V
+    //     <vft load>           // child 0  (indirect only)
+    //     segment              // child 1
+    //     layout               // child 2
+    //     offset               // child 3
+    //     [value]              // child 4  (set only)
+    int receiverIdx = node->getOpCode().isIndirect() ? 1 : 0;
+    int layoutIdx = receiverIdx + 1;
+    int offsetIdx = receiverIdx + 2;
+    int valueIdx = offsetIdx + 1;
+    int requiredChildren = isStore ? valueIdx : offsetIdx;
+    if (node->getNumChildren() <= requiredChildren) {
+        logprintf(enableTrace, log, "MemorySegment.get/set: unexpected child count %d on call %p, skipping\n",
+            node->getNumChildren(), node);
+        return;
+    }
+
+    TR::Node *layoutNode = node->getChild(layoutIdx);
+
+    TR::KnownObjectTable *knot = comp()->getKnownObjectTable();
+    if (knot == NULL) {
+        logprintf(enableTrace, log, "MemorySegment.get/set: no KnownObjectTable, skipping\n");
+        return;
+    }
+    TR::KnownObjectTable::Index layoutKOI = layoutNode->getKnownObjectIndex();
+    // Static final field folding of layout object may have set the
+    // knot index to the symref of the aload rather than the layout node itself.
+    if (layoutKOI == TR::KnownObjectTable::UNKNOWN && layoutNode->getOpCode().hasSymbolReference())
+        layoutKOI = layoutNode->getSymbolReference()->getKnownObjectIndex();
+    if (layoutKOI == TR::KnownObjectTable::UNKNOWN || knot->isNull(layoutKOI)) {
+        logprintf(enableTrace, log, "MemorySegment.get/set: layout is not a known object, skipping\n");
+        return;
+    }
+
+    // Determine the layout's byte order relative to the host. Single-byte accesses do not matter.
+    bool reversed = false;
+    if (dataType != TR::Int8) {
+        TR_J9VMBase::LayoutByteOrder lbo = fej9->getLayoutByteOrder(comp(), layoutKOI);
+        if (lbo == TR_J9VMBase::LayoutByteOrder::UNKNOWN) {
+            logprintf(enableTrace, log, "MemorySegment.get/set: cannot determine layout byte order, skipping\n");
+            return;
+        }
+        reversed = (lbo == TR_J9VMBase::LayoutByteOrder::REVERSED);
+    }
+
+    // The layout's alignment constraint decides whether the guard needs an alignment check. Alignment-checked layouts
+    // like JAVA_INT must throw IllegalArgumentException on a misaligned offset through the slow path.
+    int64_t byteAlignment = fej9->getLayoutByteAlignment(comp(), layoutKOI);
+    if (byteAlignment <= 0) {
+        logprintf(enableTrace, log, "MemorySegment.get/set: cannot determine layout byte alignment, skipping\n");
+        return;
+    }
+
+    // The fast path is only valid for native segments. Check for both concrete classes in the
+    // NativeMemorySegmentImpl hierarchy. If neither is loaded yet we can not construct the vft guard.
+    static const char * const kNativeImplName = "jdk/internal/foreign/NativeMemorySegmentImpl";
+    static const char * const kMappedImplName = "jdk/internal/foreign/MappedMemorySegmentImpl";
+    TR_OpaqueClassBlock *nativeClass
+        = fej9->getSystemClassFromClassName(kNativeImplName, (int32_t)strlen(kNativeImplName));
+    TR_OpaqueClassBlock *mappedClass
+        = fej9->getSystemClassFromClassName(kMappedImplName, (int32_t)strlen(kMappedImplName));
+    if (nativeClass == NULL && mappedClass == NULL) {
+        logprintf(enableTrace, log,
+            "MemorySegment.get/set: neither native nor mapped segment class loaded yet, skipping\n");
+        return;
+    }
+
+    // Also check if AbstractMemorySegmentImpl and MemorySessionImpl are loaded
+    TR_OpaqueClassBlock *abstractSegClass
+        = fej9->getSystemClassFromClassName("jdk/internal/foreign/AbstractMemorySegmentImpl",
+            (int32_t)strlen("jdk/internal/foreign/AbstractMemorySegmentImpl"));
+    TR_OpaqueClassBlock *sessionImplClass = fej9->getSystemClassFromClassName("jdk/internal/foreign/MemorySessionImpl",
+        (int32_t)strlen("jdk/internal/foreign/MemorySessionImpl"));
+    if (abstractSegClass == NULL || sessionImplClass == NULL) {
+        logprintf(enableTrace, log,
+            "MemorySegment.get/set: AbstractMemorySegmentImpl or MemorySessionImpl class not loaded, skipping\n");
+        return;
+    }
+    TR_OpaqueClassBlock *minLookupClass = (nativeClass != NULL) ? nativeClass : mappedClass;
+    uint32_t lengthFieldOffset = fej9->getInstanceFieldOffset(abstractSegClass, "length", 6, "J", 1);
+    uint32_t readOnlyFieldOffset = fej9->getInstanceFieldOffset(abstractSegClass, "readOnly", 8, "Z", 1);
+    uint32_t scopeFieldOffset
+        = fej9->getInstanceFieldOffset(abstractSegClass, "scope", 5, "Ljdk/internal/foreign/MemorySessionImpl;", 40);
+    uint32_t minFieldOffset = fej9->getInstanceFieldOffset(minLookupClass, "min", 3, "J", 1);
+    uint32_t stateFieldOffset = fej9->getInstanceFieldOffset(sessionImplClass, "state", 5, "I", 1);
+    uint32_t ownerFieldOffset = fej9->getInstanceFieldOffset(sessionImplClass, "owner", 5, "Ljava/lang/Thread;", 18);
+    if (lengthFieldOffset == (uint32_t)~0 || scopeFieldOffset == (uint32_t)~0 || minFieldOffset == (uint32_t)~0
+        || stateFieldOffset == (uint32_t)~0 || ownerFieldOffset == (uint32_t)~0
+        || (isStore && readOnlyFieldOffset == (uint32_t)~0)) {
+        logprintf(enableTrace, log,
+            "MemorySegment.get/set: a required field not found: length/scope/min/state/owner/readOnly, skipping\n");
+        return;
+    }
+    int32_t headerSize = (int32_t)fej9->getObjectHeaderSizeInBytes();
+    int32_t lengthOff = (int32_t)lengthFieldOffset + headerSize;
+    int32_t readOnlyOff = (int32_t)readOnlyFieldOffset + headerSize;
+    int32_t scopeOff = (int32_t)scopeFieldOffset + headerSize;
+    int32_t minOff = (int32_t)minFieldOffset + headerSize;
+    int32_t stateOff = (int32_t)stateFieldOffset + headerSize;
+    int32_t ownerOff = (int32_t)ownerFieldOffset + headerSize;
+
+    // accessSize is implied by the recognized signature (byte=1, char,short=2, int,float=4, J,double=8).
+    int32_t accessSize = (int32_t)TR::DataType::getSize(dataType);
+
+    logprintf(enableTrace, log,
+        "MemorySegment.get/set: transforming call %p (rm=%d isStore=%d dataType=%s accessSize=%d align=%lld "
+        "reversed=%d)\n",
+        node, (int)rm, (int)isStore, TR::DataType::getName(dataType), accessSize, (long long)byteAlignment,
+        (int)reversed);
+
+    TR::SymbolReferenceTable *srTab = comp()->getSymRefTab();
+
+    // Begin setting things up for transformation. Create temps so the fast and slow trees can each load them
+    // independently.
+    TR::TransformUtil::createTempsForCall(this, treetop);
+
+    TR::Node *segmentNode = node->getChild(receiverIdx);
+    TR::Node *offsetNode = node->getChild(offsetIdx);
+    TR::Node *valueNode = isStore ? node->getChild(valueIdx) : NULL;
+
+    // ---  Compare tree: OR'd compound guard ---
+    TR::SymbolReference *vftSR = srTab->findOrCreateVftSymbolRef();
+    TR::Node *segVft = TR::Node::createWithSymRef(node, TR::aloadi, 1, segmentNode->duplicateTree(), vftSR);
+
+    // Wrong class check: If vft doesn't match Native AND vft doesn't match Mapped, fail. acmpne returns int 0/1.
+    // When only one class is loaded, the other compare is omitted entirely.
+    TR::Node *acmpneNative = NULL;
+    if (nativeClass != NULL) {
+        TR::Node *expectedNative = TR::Node::aconst(node, (uintptr_t)nativeClass);
+        expectedNative->setIsClassPointerConstant(true);
+        acmpneNative = TR::Node::create(node, TR::acmpne, 2, segVft->duplicateTree(), expectedNative);
+    }
+    TR::Node *acmpneMapped = NULL;
+    if (mappedClass != NULL) {
+        TR::Node *expectedMapped = TR::Node::aconst(node, (uintptr_t)mappedClass);
+        expectedMapped->setIsClassPointerConstant(true);
+        acmpneMapped = TR::Node::create(node, TR::acmpne, 2, segVft->duplicateTree(), expectedMapped);
+    }
+    TR::Node *fail;
+    if (acmpneNative != NULL && acmpneMapped != NULL)
+        fail = TR::Node::create(node, TR::iand, 2, acmpneNative, acmpneMapped);
+    else
+        fail = (acmpneNative != NULL) ? acmpneNative : acmpneMapped;
+
+    // Bounds check: offset < 0 OR offset > length - accessSize, fail.
+    TR::SymbolReference *lengthSR = srTab->findOrFabricateShadowSymbol(abstractSegClass, TR::Int64, (uint32_t)lengthOff,
+        /*isVolatile*/ false, /*isPrivate*/ false, /*isFinal*/ true, "length", "J");
+    TR::Node *lengthLoad = TR::Node::createWithSymRef(node, TR::lloadi, 1, segmentNode->duplicateTree(), lengthSR);
+    TR::Node *bound = TR::Node::create(node, TR::lsub, 2, lengthLoad, TR::Node::lconst(node, (int64_t)accessSize));
+    TR::Node *oobLow = TR::Node::create(node, TR::lcmplt, 2, offsetNode->duplicateTree(), TR::Node::lconst(node, 0));
+    TR::Node *oobHigh = TR::Node::create(node, TR::lcmpgt, 2, offsetNode->duplicateTree(), bound);
+    fail = TR::Node::create(node, TR::ior, 2, fail, oobLow);
+    fail = TR::Node::create(node, TR::ior, 2, fail, oobHigh);
+
+    // Load segment.min once for the alignment test and the access address.
+    TR::SymbolReference *minSR = srTab->findOrFabricateShadowSymbol(minLookupClass, TR::Int64, (uint32_t)minOff,
+        /*isVolatile*/ false, /*isPrivate*/ false, /*isFinal*/ true, "min", "J");
+
+    // Alignment check, only for alignment-constrained layouts: the access address must be a multiple of byteAlignment,
+    // otherwise the slow path throws IllegalArgumentException. Unaligned layouts (byteAlignment == 1) skip the test
+    // entirely.
+    if (byteAlignment > 1) {
+        TR::Node *alignMinLoad = TR::Node::createWithSymRef(node, TR::lloadi, 1, segmentNode->duplicateTree(), minSR);
+        TR::Node *alignAddr = TR::Node::create(node, TR::ladd, 2, alignMinLoad, offsetNode->duplicateTree());
+        TR::Node *alignBits = TR::Node::create(node, TR::land, 2, alignAddr, TR::Node::lconst(node, byteAlignment - 1));
+        TR::Node *misaligned = TR::Node::create(node, TR::lcmpne, 2, alignBits, TR::Node::lconst(node, 0));
+        fail = TR::Node::create(node, TR::ior, 2, fail, misaligned);
+    }
+
+    // Scope checks: the state load is to be set up as volatile so it is re-evaluated on every
+    // access (refer to the memory safety note in the block comment above).
+    //
+    // MemorySessionImpl.state is declared non-volatile and is also read directly by
+    // methods such as checkValidStateRaw(), so a fabricated volatile shadow would clash
+    // with the non-volatile shadow those reads create for the same field if such methods
+    // get inlined. Therefore, load it through an unsafe symref with volatile ordering instead.
+    TR::SymbolReference *scopeSR = srTab->findOrFabricateShadowSymbol(abstractSegClass, TR::Address, (uint32_t)scopeOff,
+        /*isVolatile*/ false, /*isPrivate*/ false, /*isFinal*/ true, "scope",
+        "Ljdk/internal/foreign/MemorySessionImpl;");
+    TR::SymbolReference *stateSR = srTab->findOrCreateUnsafeSymbolRef(TR::Int32, /*javaObjectReference*/ true,
+        /*javaStaticReference*/ false, TR::Symbol::MemoryOrdering::Volatile);
+    TR::Node *scopeLoadForState
+        = TR::Node::createWithSymRef(node, TR::aloadi, 1, segmentNode->duplicateTree(), scopeSR);
+    TR::Node *stateAddr = comp()->target().is64Bit()
+        ? TR::Node::create(node, TR::aladd, 2, scopeLoadForState, TR::Node::lconst(node, stateOff))
+        : TR::Node::create(node, TR::aiadd, 2, scopeLoadForState, TR::Node::iconst(node, stateOff));
+    stateAddr->setIsInternalPointer(true);
+    TR::Node *stateLoad = TR::Node::createWithSymRef(node, TR::iloadi, 1, stateAddr, stateSR);
+    TR::Node *scopeClosed = TR::Node::create(node, TR::icmplt, 2, stateLoad, TR::Node::iconst(node, 0));
+    fail = TR::Node::create(node, TR::ior, 2, fail, scopeClosed);
+
+    // Confinement check: if scope.owner != null (confined session) and owner != currentThread, fail. The slow path
+    // throws WrongThreadException. Shared, global, and implicit sessions have owner == null and stay on the fast path.
+    TR::SymbolReference *ownerSR = srTab->findOrFabricateShadowSymbol(sessionImplClass, TR::Address, (uint32_t)ownerOff,
+        /*isVolatile*/ false, /*isPrivate*/ false, /*isFinal*/ true, "owner", "Ljava/lang/Thread;");
+    TR::Node *scopeLoadForOwner
+        = TR::Node::createWithSymRef(node, TR::aloadi, 1, segmentNode->duplicateTree(), scopeSR);
+    TR::Node *ownerLoad = TR::Node::createWithSymRef(node, TR::aloadi, 1, scopeLoadForOwner, ownerSR);
+    cg()->setInlinedGetCurrentThreadMethod();
+    TR::Node *currentThread
+        = TR::Node::createWithSymRef(node, TR::aload, 0, srTab->findOrCreateCurrentThreadSymbolRef());
+    TR::Node *ownerNonNull = TR::Node::create(node, TR::acmpne, 2, ownerLoad, TR::Node::aconst(node, 0));
+    TR::Node *ownerNotCurrent = TR::Node::create(node, TR::acmpne, 2, ownerLoad->duplicateTree(), currentThread);
+    TR::Node *wrongThread = TR::Node::create(node, TR::iand, 2, ownerNonNull, ownerNotCurrent);
+    fail = TR::Node::create(node, TR::ior, 2, fail, wrongThread);
+
+    // Stores must divert read-only segments to the slow path, which throws UnsupportedOperationException.
+    // readOnly is a final boolean, so its zero-extended value can be used directly.
+    //
+    // Load it through an unsafe symref rather than a fabricated field shadow. A fabricated
+    // shadow gets cpIndex -1. AbstractMemorySegmentImpl.readOnly is an Int8 field, so if a segment
+    // constructor is inlined into the same compilation after the transformer has already run,
+    // it would reuse the fabricated shadow with cpIndex -1, resulting in crashes attempting to read from
+    // cpIndex -1 slot.
+    if (isStore) {
+        TR::SymbolReference *readOnlySR = srTab->findOrCreateUnsafeSymbolRef(TR::Int8, /*javaObjectReference*/ true);
+        TR::Node *readOnlyAddr = comp()->target().is64Bit()
+            ? TR::Node::create(node, TR::aladd, 2, segmentNode->duplicateTree(), TR::Node::lconst(node, readOnlyOff))
+            : TR::Node::create(node, TR::aiadd, 2, segmentNode->duplicateTree(), TR::Node::iconst(node, readOnlyOff));
+        readOnlyAddr->setIsInternalPointer(true);
+        TR::Node *readOnlyLoad = TR::Node::createWithSymRef(node, TR::bloadi, 1, readOnlyAddr, readOnlySR);
+        TR::Node *readOnlyBit = TR::Node::create(node, TR::bu2i, 1, readOnlyLoad);
+        fail = TR::Node::create(node, TR::ior, 2, fail, readOnlyBit);
+    }
+
+    TR::Node *cmp = TR::Node::createif(TR::ificmpne, fail, TR::Node::iconst(node, 0),
+        /*target to be set by createDiamondForCall*/ NULL);
+    TR::TreeTop *cmpTT = TR::TreeTop::create(comp(), cmp);
+
+    // --- Fast tree: direct access at min + offset ---
+    TR::Node *minLoad = TR::Node::createWithSymRef(node, TR::lloadi, 1, segmentNode->duplicateTree(), minSR);
+    TR::Node *addr = TR::Node::create(node, TR::ladd, 2, minLoad, offsetNode->duplicateTree());
+    if (!comp()->target().is64Bit())
+        addr = TR::Node::create(node, TR::l2i, 1, addr);
+
+    // The unsafe symref has the proper aliasing/no-GC semantics for raw native memory. When a reversed-order
+    // float/double access goes through integer byte-swaps, the access itself is integer-typed.
+    TR::DataType accessType = dataType;
+    if (reversed && dataType == TR::Float)
+        accessType = TR::Int32;
+    else if (reversed && dataType == TR::Double)
+        accessType = TR::Int64;
+    TR::SymbolReference *unsafeSR = srTab->findOrCreateUnsafeSymbolRef(accessType);
+    // opCodeForIndirectLoad cannot be used here as it returns iloadi for Int8 and Int16
+    TR::TreeTop *fastTT = NULL;
+    if (!isStore) {
+        TR::ILOpCodes loadOp = TR::BadILOp;
+        switch (accessType) {
+            case TR::Int8:
+                loadOp = TR::bloadi;
+                break;
+            case TR::Int16:
+                loadOp = TR::sloadi;
+                break;
+            case TR::Int32:
+                loadOp = TR::iloadi;
+                break;
+            case TR::Int64:
+                loadOp = TR::lloadi;
+                break;
+            case TR::Float:
+                loadOp = TR::floadi;
+                break;
+            case TR::Double:
+                loadOp = TR::dloadi;
+                break;
+            default:
+                TR_ASSERT_FATAL(false, "unexpected MemorySegment access type");
+        }
+        TR::Node *value = TR::Node::createWithSymRef(node, loadOp, 1, addr, unsafeSR);
+        if (reversed) {
+            switch (accessType) {
+                case TR::Int16:
+                    value = TR::Node::create(node, TR::sbyteswap, 1, value);
+                    break;
+                case TR::Int32:
+                    value = TR::Node::create(node, TR::ibyteswap, 1, value);
+                    break;
+                case TR::Int64:
+                    value = TR::Node::create(node, TR::lbyteswap, 1, value);
+                    break;
+                default:
+                    break;
+            }
+        }
+        // Match the original call's data type on the VM stack: data types narrower than int must be widened to int
+        // (char unsigned, byte/short signed). Reversed float/double accesses should be converted from their swapped
+        // integer bits.
+        if (dataType == TR::Int8)
+            value = TR::Node::create(node, TR::b2i, 1, value);
+        else if (dataType == TR::Int16)
+            value = TR::Node::create(node, isChar ? TR::su2i : TR::s2i, 1, value);
+        else if (reversed && dataType == TR::Float)
+            value = TR::Node::create(node, TR::ibits2f, 1, value);
+        else if (reversed && dataType == TR::Double)
+            value = TR::Node::create(node, TR::lbits2d, 1, value);
+
+        fastTT = TR::TreeTop::create(comp(), TR::Node::create(node, TR::treetop, 1, value));
+    } else {
+        // Convert the incoming stack value to the stored representation,
+        // byte-swapping for reversed-order layouts.
+        TR::Node *value = valueNode->duplicateTree();
+        TR::ILOpCodes storeOp = TR::BadILOp;
+        switch (dataType) {
+            case TR::Int8:
+                value = TR::Node::create(node, TR::i2b, 1, value);
+                storeOp = TR::bstorei;
+                break;
+            case TR::Int16:
+                value = TR::Node::create(node, TR::i2s, 1, value);
+                if (reversed)
+                    value = TR::Node::create(node, TR::sbyteswap, 1, value);
+                storeOp = TR::sstorei;
+                break;
+            case TR::Int32:
+                if (reversed)
+                    value = TR::Node::create(node, TR::ibyteswap, 1, value);
+                storeOp = TR::istorei;
+                break;
+            case TR::Int64:
+                if (reversed)
+                    value = TR::Node::create(node, TR::lbyteswap, 1, value);
+                storeOp = TR::lstorei;
+                break;
+            case TR::Float:
+                if (reversed) {
+                    value = TR::Node::create(node, TR::fbits2i, 1, value);
+                    value = TR::Node::create(node, TR::ibyteswap, 1, value);
+                    storeOp = TR::istorei;
+                } else {
+                    storeOp = TR::fstorei;
+                }
+                break;
+            case TR::Double:
+                if (reversed) {
+                    value = TR::Node::create(node, TR::dbits2l, 1, value);
+                    value = TR::Node::create(node, TR::lbyteswap, 1, value);
+                    storeOp = TR::lstorei;
+                } else {
+                    storeOp = TR::dstorei;
+                }
+                break;
+            default:
+                TR_ASSERT_FATAL(false, "unexpected MemorySegment data type");
+        }
+        TR::Node *store = TR::Node::createWithSymRef(storeOp, 2, 2, addr, value, unsafeSR);
+        fastTT = TR::TreeTop::create(comp(), store);
+    }
+
+    // The slow tree is the entire original treetop duplicated.
+    TR::TreeTop *slowTT = TR::TreeTop::create(comp(), treetop->getNode()->duplicateTree());
+
+    // NULLCHK on the segment before the diamond: it must precede the vft load
+    // in the guard, and the segment has to be non-null on the slow path too.
+    TR::SymbolReference *nullChkSR = srTab->findOrCreateNullCheckSymbolRef(comp()->getMethodSymbol());
+    TR::Node *passThrough = TR::Node::create(node, TR::PassThrough, 1, segmentNode->duplicateTree());
+    TR::Node *nullChk = TR::Node::createWithSymRef(node, TR::NULLCHK, 1, passThrough, nullChkSR);
+    treetop->insertBefore(TR::TreeTop::create(comp(), nullChk));
+
+    // --- Finally, create the call diamond ---
+    TR::TransformUtil::createDiamondForCall(this, treetop, cmpTT, /*if branch: fail != 0*/ slowTT,
+        /*else branch: fast path*/ fastTT, /*changeBlockExtensions*/ false, /*markCold*/ false);
+
+    TR::DebugCounter::prependDebugCounter(comp(),
+        TR::DebugCounter::debugCounterName(comp(), "MemorySegment.%s/%s/(%s)/%s", isStore ? "set" : "get",
+            TR::DataType::getName(dataType), comp()->signature(), comp()->getHotnessName()),
+        cmpTT);
+}
+#endif /* JAVA_SPEC_VERSION >= 21 */
 
 void J9::RecognizedCallTransformer::process_java_lang_Class_cast(TR::TreeTop *treetop, TR::Node *node)
 {
@@ -279,8 +827,341 @@ void J9::RecognizedCallTransformer::process_java_lang_StringCoding_encodeASCII(T
     cfg->removeEdge(fallthroughBlock, fallbackPathBlock);
 }
 
+void J9::RecognizedCallTransformer::process_java_lang_StringLatin1_compareTo_BBII(TR::TreeTop *treetop, TR::Node *node)
+{
+    /*
+     * Replace the call to StringLatin1.compareTo([B[BII)I by arraycmplen
+     */
+    TR_ASSERT_FATAL(comp()->cg()->getSupportsArrayCmpLen(), "Support for arraycmplen is required");
+
+    static const bool verboseLatin1compareTo = (feGetEnv("TR_verboseLatin1compareTo") != NULL);
+    if (verboseLatin1compareTo) {
+        fprintf(stderr, "Recognize StringLatin1.compareTo([B[BII)I: %s @ %s\n", comp()->signature(),
+            comp()->getHotnessName(comp()->getMethodHotness()));
+    }
+
+    TransformUtil::createTempsForCall(this, treetop);
+
+    TR::Node *arrayObj1 = node->getChild(0);
+    TR::Node *arrayObj2 = node->getChild(1);
+    TR::Node *arrayLen1 = node->getChild(2);
+    TR::Node *arrayLen2 = node->getChild(3);
+
+    TR::Node *lim = TR::Node::create(node, TR::i2l, 1, TR::Node::create(node, TR::imin, 2, arrayLen1, arrayLen2));
+
+    TR::Node *arrayAddr1 = TR::TransformUtil::generateArrayElementAddressTrees(comp(), arrayObj1, NULL, node);
+    TR::Node *arrayAddr2 = TR::TransformUtil::generateArrayElementAddressTrees(comp(), arrayObj2, NULL, node);
+
+    TR::Node *arraycmplenNode = TR::Node::create(node, TR::arraycmplen, 3);
+    arraycmplenNode->setAndIncChild(0, arrayAddr1);
+    arraycmplenNode->setAndIncChild(1, arrayAddr2);
+    arraycmplenNode->setAndIncChild(2, lim);
+    arraycmplenNode->setSymbolReference(getSymRefTab()->findOrCreateArrayCmpLenSymbol());
+
+    // arraycmplenNode is an intrinsic that should not be treated as a regular callee by the inliner
+    arraycmplenNode->getSymbolReference()->getSymbol()->castToMethodSymbol()->setIsInlinedByCG();
+
+    TR::DataType arraycmplenDataType = arraycmplenNode->getDataType();
+    TR::SymbolReference *arraycmplenSymRef
+        = comp()->getSymRefTab()->createTemporary(comp()->getMethodSymbol(), arraycmplenDataType);
+    TR::Node *arraycmplenStoreNode = TR::Node::createStore(node, arraycmplenSymRef, arraycmplenNode);
+
+    TR::TreeTop *arraycmplenTreeTop = TR::TreeTop::create(comp(), treetop->getPrevTreeTop(), arraycmplenStoreNode);
+
+    /*
+     * generate the following:
+     *   if (lim == arraycmplen) {
+     *     result = arrayLen1 - arrayLen2;
+     *   } else {
+     *     result = array1[arraycmplen] - array2[arraycmplen];
+     *   }
+     */
+    // compare lim and arraycmplen
+    TR::Node *ifCmpNode
+        = TR::Node::createif(TR::iflcmpeq, lim->duplicateTree(), TR::Node::createLoad(node, arraycmplenSymRef));
+    TR::TreeTop *ifCmpTreeTop = TR::TreeTop::create(comp(), ifCmpNode);
+
+    TR::DataType resultDataType = node->getDataType();
+    TR::SymbolReference *resultSymRef
+        = comp()->getSymRefTab()->createTemporary(comp()->getMethodSymbol(), resultDataType);
+
+    // result = arrayLen1 - arrayLen2;
+    TR::Node *isubNode1 = TR::Node::create(node, TR::isub, 2, arrayLen1->duplicateTree(), arrayLen2->duplicateTree());
+    TR::Node *storeResult1 = TR::Node::createStore(node, resultSymRef, isubNode1);
+    TR::TreeTop *storeTreeTop1 = TR::TreeTop::create(comp(), storeResult1);
+
+    // result = array1[arraycmplen] - array2[arraycmplen];
+    TR::SymbolReferenceTable *srTab = comp()->getSymRefTab();
+    TR::Node *aclNode = TR::Node::createLoad(node, arraycmplenSymRef);
+    TR::Node *arrayElemAddr1 = TR::Node::create(node, TR::aladd, 2, arrayAddr1->duplicateTree(), aclNode);
+    TR::SymbolReference *arraySymRef1 = srTab->findOrCreateArrayShadowSymbolRef(TR::Int8, arrayObj1);
+    TR::Node *arrayByte1 = TR::Node::createWithSymRef(node, TR::bloadi, 1, arrayElemAddr1, arraySymRef1);
+    TR::Node *arrayInt1 = TR::Node::create(node, TR::bu2i, 1, arrayByte1);
+    TR::Node *arrayElemAddr2 = TR::Node::create(node, TR::aladd, 2, arrayAddr2->duplicateTree(), aclNode);
+    TR::SymbolReference *arraySymRef2 = srTab->findOrCreateArrayShadowSymbolRef(TR::Int8, arrayObj2);
+    TR::Node *arrayByte2 = TR::Node::createWithSymRef(node, TR::bloadi, 1, arrayElemAddr2, arraySymRef2);
+    TR::Node *arrayInt2 = TR::Node::create(node, TR::bu2i, 1, arrayByte2);
+    TR::Node *isubNode2 = TR::Node::create(node, TR::isub, 2, arrayInt1, arrayInt2);
+    TR::Node *storeResult2 = TR::Node::createStore(node, resultSymRef, isubNode2);
+    TR::TreeTop *storeTreeTop2 = TR::TreeTop::create(comp(), storeResult2);
+
+    // Replace original call node with the load of the temporary
+    // variable that is stored on both sides of the if branch.
+    prepareToReplaceNode(node);
+    TR::Node::recreate(node, comp()->il.opCodeForDirectLoad(resultDataType));
+    node->removeAllChildren();
+    node->setSymbolReference(resultSymRef);
+
+    TR::Block *callBlock = treetop->getEnclosingBlock();
+    TR::Block *remainderBlock = callBlock->createConditionalBlocksBeforeTree(treetop, ifCmpTreeTop, storeTreeTop1,
+        storeTreeTop2, comp()->getFlowGraph(), false, false);
+}
+
+void J9::RecognizedCallTransformer::process_java_lang_StringLatin1_inflate_BICII(TR::TreeTop *treetop, TR::Node *node,
+    bool isByteToChar)
+{
+    /*
+     * Prior to JDK25, it is possible for an AbstractStringBuilder race condition to trigger a call to
+     * java/lang/StringLatin1.inflate([BI[CII)V in such a way that an out of bounds exception gets triggered. This
+     * transformation adds a check for that possibility and calls the slow path if an exception needs to be thrown in
+     * the future.
+     *
+     * Prior to JDK25 under Z, these checks are also needed to accelerate java/lang/StringLatin1.inflate([BI[BII)V
+     * As a result, process_java_lang_StringLatin1_inflate_BIBII will call this function with isByteToChar set to false.
+     * isByteToChar being false indicates that this is the Byte array to Byte array case.
+     */
+    TransformUtil::createTempsForCall(this, treetop);
+
+    /* Input byte array containing the string to inflate. */
+    TR::Node *srcObjNode = node->getFirstChild();
+
+    /* Offset into the input byte array. Unit is number of bytes. */
+    TR::Node *srcOffNode = node->getSecondChild();
+
+    /* Output char array to be modified with the result. */
+    TR::Node *dstObjNode = node->getChild(2);
+
+    /* Offset into the output char array. Unit is number of chars. */
+    TR::Node *dstOffNode = node->getChild(3);
+
+    /* Number of bytes to read from source and also number of chars to write to destination. */
+    TR::Node *copyLenNode = node->getChild(4);
+
+    TR::Node *srcArrayLenNode = TR::Node::create(TR::arraylength, 1, srcObjNode->duplicateTree());
+    srcArrayLenNode->setIsNonNegative(true);
+
+    TR::Node *dstArrayLenNode = TR::Node::create(TR::arraylength, 1, dstObjNode->duplicateTree());
+    dstArrayLenNode->setIsNonNegative(true);
+
+    /*
+     * For the Byte array to Byte Array case, the output array length is shifted right by 1.
+     * This is to account for the fact that the byte array can hold half as many characters as its length.
+     */
+    if (!isByteToChar) {
+        dstArrayLenNode = TR::Node::create(TR::ishr, 2, dstArrayLenNode, TR::Node::create(TR::iconst, 0, 1));
+    }
+
+    /*
+     * The call node is duplicated to set up a fast path and a slow path.
+     * The slow path has the skipRecognizedCallTransformation flag set so it doesn't get transformed and
+     * RecognizedCallTransformer won't look at it again.
+     * The fast path has the inlineStringIntrinsic flag set so that it gets transformed by inlineDirectCall.
+     */
+    TR::TreeTop *slowPathTreeTop = TR::TreeTop::create(comp(), treetop->getNode()->duplicateTree());
+    slowPathTreeTop->getNode()->getFirstChild()->setSkippedInRecognizedCallTransformation(true);
+
+    TR::TreeTop *fastPathTreeTop = TR::TreeTop::create(comp(), treetop->getNode()->duplicateTree());
+    fastPathTreeTop->getNode()->getFirstChild()->setIsSafeForCGToInlineStringIntrinsic(true);
+
+    /*
+     * Put down the following two checks to confirm that src and dst arrays are big enough:
+     *   (srcArray.length - srcOffNode) < copyLenNode
+     *   (dstArray.length - dstOffNode) < copyLenNode
+     * If either is true, an out of bounds exception will occur so the code must branch to the slow path.
+     */
+    TR::Node *srcLenMinusOffsetNode = TR::Node::create(TR::isub, 2, srcArrayLenNode, srcOffNode->duplicateTree());
+    TR::Node *dstLenMinusOffsetNode = TR::Node::create(TR::isub, 2, dstArrayLenNode, dstOffNode->duplicateTree());
+
+    TR::Node *srcCmpNode = TR::Node::createif(TR::ificmplt, srcLenMinusOffsetNode, copyLenNode->duplicateTree(), NULL);
+    TR::TreeTop *srcCmpTree = TR::TreeTop::create(comp(), srcCmpNode);
+
+    TR::Node *dstCmpNode = TR::Node::createif(TR::ificmplt, dstLenMinusOffsetNode, copyLenNode->duplicateTree(), NULL);
+    TR::TreeTop *dstCmpTree = TR::TreeTop::create(comp(), dstCmpNode);
+
+    TR::Block *callBlock = treetop->getEnclosingBlock();
+
+    /*
+     * createConditionalBlocksBeforeTree is used to create the source array length check.
+     * treetop is the current call treetop and the split point.
+     * srcCmpTree is the check to see if out of bounds access will occur in the src array.
+     * slowPathTreeTop is the slow path. This is a cold block that is branched to if an OOB exception will happen.
+     * fastPathTreeTop is the fast path. This is the fallthrough path.
+     * The slow path and fast path then merge back into each other.
+     */
+    callBlock->createConditionalBlocksBeforeTree(treetop, srcCmpTree, slowPathTreeTop, fastPathTreeTop,
+        comp()->getFlowGraph(), false /* changeBlockExtensions */, true /* markCold */);
+
+    /*
+     * dstCmpTree is the check to see if out of bounds access will occur in the dst array.
+     * The check is placed after the src out of bounds access check.
+     * If the dst array is too small, the code branches to the slow path to handle the OOB exception.
+     */
+    TR::Block *dstCmpBlock = TR::Block::createEmptyBlock(srcCmpNode, comp(), 0, NULL);
+    dstCmpBlock->setFrequency(callBlock->getFrequency());
+    comp()->getFlowGraph()->addNode(dstCmpBlock);
+
+    callBlock->getExit()->join(dstCmpBlock->getEntry());
+    dstCmpBlock->getExit()->join(fastPathTreeTop->getEnclosingBlock()->getEntry());
+    comp()->getFlowGraph()->copyExceptionSuccessors(callBlock, dstCmpBlock);
+
+    dstCmpBlock->append(dstCmpTree);
+    dstCmpNode->setBranchDestination(srcCmpNode->getBranchDestination());
+
+    comp()->getFlowGraph()->addEdge(TR::CFGEdge::createEdge(callBlock, dstCmpBlock, comp()->trMemory()));
+    comp()->getFlowGraph()->addEdge(
+        TR::CFGEdge::createEdge(dstCmpBlock, fastPathTreeTop->getEnclosingBlock(), comp()->trMemory()));
+    comp()->getFlowGraph()->addEdge(
+        TR::CFGEdge::createEdge(dstCmpBlock, slowPathTreeTop->getEnclosingBlock(), comp()->trMemory()));
+
+    comp()->getFlowGraph()->removeEdge(callBlock, fastPathTreeTop->getEnclosingBlock());
+
+    TR::DebugCounter::prependDebugCounter(comp(),
+        TR::DebugCounter::debugCounterName(comp(), "treesIntrinsicLatin1Inflate/fast/(%s)", comp()->signature()),
+        fastPathTreeTop);
+    TR::DebugCounter::prependDebugCounter(comp(),
+        TR::DebugCounter::debugCounterName(comp(), "treesIntrinsicLatin1Inflate/slow/(%s)", comp()->signature()),
+        slowPathTreeTop);
+}
+
+void J9::RecognizedCallTransformer::process_java_lang_StringUTF16_indexOf_BIBII(TR::TreeTop *treetop, TR::Node *node)
+{
+    process_java_lang_StringLatin1_indexOf_BIBII(treetop, node, false /* isLatin1 */);
+}
+
+void J9::RecognizedCallTransformer::process_java_lang_StringLatin1_indexOf_BIBII(TR::TreeTop *treetop, TR::Node *node,
+    bool isLatin1)
+{
+    /*
+     * The indexOf operation is searching for an index of a substring inside of another string. Prior to JDK25, it is
+     * possible for an AbstractStringBuilder race condition to trigger a call to indexOf in such a way that an out of
+     * bounds exception gets triggered. This transformation checks for that possibility and calls the slow path for
+     * safety if there is a chance it may occur.
+     *
+     * This section of code is also used for StringUTF16_indexOf_BIBII. In this case, the value of the isLatin1
+     * parameter will be false.
+     */
+
+    TransformUtil::createTempsForCall(this, treetop);
+
+    /* This is the byte[] containing the characters for the string being searched in. */
+    TR::Node *arrayObjNode = node->getFirstChild();
+
+    /*
+     * This is the number of characters thought to be in the string being searched in. Due to the race condition, it
+     * may be incorrect.
+     */
+    TR::Node *arrayLenNode = node->getSecondChild();
+
+    /*
+     * maxArrayLenNode represents the maxmimum number of bytes that can be in the String being searched in without going
+     * out of bounds.
+     */
+    TR::Node *maxArrayLenNode = TR::Node::create(TR::arraylength, 1, arrayObjNode->duplicateTree());
+    maxArrayLenNode->setIsNonNegative(true);
+
+    /*
+     * The call node is duplicated to set up a fast path and a slow path.
+     * The slow path has the skipRecognizedCallTransformation flag set so it doesn't get transformed and
+     * RecognizedCallTransformer won't look at it again.
+     * The fast path has the inlineStringIntrinsic flag set so that it gets transformed by inlineDirectCall.
+     */
+    TR::TreeTop *slowPathTreeTop = TR::TreeTop::create(comp(), treetop->getNode()->duplicateTree());
+    slowPathTreeTop->getNode()->getFirstChild()->setSkippedInRecognizedCallTransformation(true);
+
+    TR::TreeTop *fastPathTreeTop = TR::TreeTop::create(comp(), treetop->getNode()->duplicateTree());
+    fastPathTreeTop->getNode()->getFirstChild()->setIsSafeForCGToInlineStringIntrinsic(true);
+
+    TR::SymbolReference *newSymbolReference = NULL;
+    TR::DataType dataType = node->getDataType();
+
+    /* If the call node has a reference count >1, a symref is created to hold the result. */
+    if (node->getReferenceCount() > 1) {
+        newSymbolReference = comp()->getSymRefTab()->createTemporary(comp()->getMethodSymbol(), dataType);
+        TR::Node::recreate(node, comp()->il.opCodeForDirectLoad(dataType));
+        node->setSymbolReference(newSymbolReference);
+        node->removeAllChildren();
+    }
+
+    /*
+     * For Latin1, the value of maxArrayLenNode must be greater than or equal to the value of arrayLenNode.
+     * For UTF16, the value of (maxArrayLenNode >> 1) must be greater than or equal to the value of arrayLenNode.
+     * If this isn't true, it is possible for the indexOf operation to go out of bounds so the slow path must be taken.
+     */
+    if (!isLatin1) {
+        maxArrayLenNode = TR::Node::create(TR::ishr, 2, maxArrayLenNode, TR::Node::create(TR::iconst, 0, 1));
+    }
+    TR::Node *cmpNode = TR::Node::createif(TR::ificmpgt, arrayLenNode->duplicateTree(), maxArrayLenNode, NULL);
+    TR::TreeTop *cmpTree = TR::TreeTop::create(comp(), cmpNode);
+
+    TR::Block *callBlock = treetop->getEnclosingBlock();
+
+    /*
+     * createConditionalBlocksBeforeTree puts everything together.
+     * treetop is the current call treetop and the split point.
+     * cmpTree is the check to see if out of bounds access is possible.
+     * slowPathTreeTop is the slow path. This is a cold block that is branched to if OOB is possible.
+     * fastPathTreeTop is the fast path. This is the fallthrough path.
+     * The slow path and fast path then merge back into each other.
+     */
+    callBlock->createConditionalBlocksBeforeTree(treetop, cmpTree, slowPathTreeTop, fastPathTreeTop,
+        comp()->getFlowGraph(), false /* changeBlockExtensions */, true /* markCold */);
+
+    /* If the call node has a reference count >1, a symref is used to record the return value from the call. */
+    if (newSymbolReference) {
+        TR::Node *fastPathStoreNode = TR::Node::createWithSymRef(comp()->il.opCodeForDirectStore(dataType), 1, 1,
+            fastPathTreeTop->getNode()->getFirstChild(), newSymbolReference);
+        TR::TreeTop *fastPathStoreTree = TR::TreeTop::create(comp(), fastPathStoreNode);
+        fastPathTreeTop->insertAfter(fastPathStoreTree);
+
+        TR::Node *slowPathStoreNode = TR::Node::createWithSymRef(comp()->il.opCodeForDirectStore(dataType), 1, 1,
+            slowPathTreeTop->getNode()->getFirstChild(), newSymbolReference);
+        TR::TreeTop *slowPathStoreTree = TR::TreeTop::create(comp(), slowPathStoreNode);
+        slowPathTreeTop->insertAfter(slowPathStoreTree);
+    }
+
+    if (isLatin1) {
+        TR::DebugCounter::prependDebugCounter(comp(),
+            TR::DebugCounter::debugCounterName(comp(), "treesIntrinsicLatin1IndexOf/fast/(%s)", comp()->signature()),
+            fastPathTreeTop);
+        TR::DebugCounter::prependDebugCounter(comp(),
+            TR::DebugCounter::debugCounterName(comp(), "treesIntrinsicLatin1IndexOf/slow/(%s)", comp()->signature()),
+            slowPathTreeTop);
+    } else {
+        TR::DebugCounter::prependDebugCounter(comp(),
+            TR::DebugCounter::debugCounterName(comp(), "treesIntrinsicUTF16IndexOf/fast/(%s)", comp()->signature()),
+            fastPathTreeTop);
+        TR::DebugCounter::prependDebugCounter(comp(),
+            TR::DebugCounter::debugCounterName(comp(), "treesIntrinsicUTF16IndexOf/slow/(%s)", comp()->signature()),
+            slowPathTreeTop);
+    }
+}
+
 void J9::RecognizedCallTransformer::process_java_lang_StringLatin1_inflate_BIBII(TR::TreeTop *treetop, TR::Node *node)
 {
+#if JAVA_SPEC_VERSION < 25
+    /*
+     * Prior to JDK25 on Z, it is possible for an AbstractStringBuilder race condition to trigger a call to
+     * java/lang/StringLatin1.inflate([BI[BII)V in such a way that an out of bounds exception gets triggered. This
+     * calls process_java_lang_StringLatin1_inflate_BICII to perform a transformation to add a check for that
+     * possibility and call the slow path if an exception needs to be thrown in the future.
+     *
+     * isByteToChar being false indicates that this is the Byte array to Byte array case.
+     */
+    if (comp()->target().cpu.isZ()) {
+        return process_java_lang_StringLatin1_inflate_BICII(treetop, node, false /* isByteToChar */);
+    }
+#endif /* JAVA_SPEC_VERSION < 25 */
+
     /*
      * Replace the call with the following tree (+ boundary checks)
      *
@@ -355,6 +1236,10 @@ void J9::RecognizedCallTransformer::process_java_lang_StringLatin1_inflate_BIBII
     arrayTranslateNode->setAndIncChild(4, length);
     arrayTranslateNode->setAndIncChild(5, stoppingNode);
 
+    // Mark arraytranslateNode as inlinedByCG as it is an intrinsic that should not be treated as a regular call by the
+    // inliner
+    arrayTranslateNode->getSymbolReference()->getSymbol()->castToMethodSymbol()->setIsInlinedByCG();
+    TR::Node *arraytranslateAnchorNode = TR::Node::create(TR::treetop, 1, arrayTranslateNode);
     TR::CFG *cfg = comp()->getFlowGraph();
 
     // if (length < 0) { call the original method }
@@ -365,24 +1250,24 @@ void J9::RecognizedCallTransformer::process_java_lang_StringLatin1_inflate_BIBII
     TR::Node *constZeroNode2 = TR::Node::create(node, TR::iconst, 0, 0);
     TR::Node *ifCmpNode2 = TR::Node::createif(TR::ificmplt, srcOff, constZeroNode2);
     TR::TreeTop *ifCmpTreeTop2 = TR::TreeTop::create(comp(), ifCmpTreeTop1, ifCmpNode2);
-    // if (srcObj.length < srcOff + length) { call the original method }
+    // if (srcObj.length - srcOff < length) { call the original method }
     TR::Node *arrayLenNode1 = TR::Node::create(node, TR::arraylength, 1, srcObj);
-    TR::Node *iaddNode1 = TR::Node::create(node, TR::iadd, 2, srcOff, length);
-    TR::Node *ifCmpNode3 = TR::Node::createif(TR::ificmplt, arrayLenNode1, iaddNode1);
+    TR::Node *isubNode1 = TR::Node::create(node, TR::isub, 2, arrayLenNode1, srcOff);
+    TR::Node *ifCmpNode3 = TR::Node::createif(TR::ificmplt, isubNode1, length);
     TR::TreeTop *ifCmpTreeTop3 = TR::TreeTop::create(comp(), ifCmpTreeTop2, ifCmpNode3);
     // if (dstOff < 0) { call the original method }
     TR::Node *constZeroNode3 = TR::Node::create(node, TR::iconst, 0, 0);
     TR::Node *ifCmpNode4 = TR::Node::createif(TR::ificmplt, dstOff, constZeroNode3);
     TR::TreeTop *ifCmpTreeTop4 = TR::TreeTop::create(comp(), ifCmpTreeTop3, ifCmpNode4);
-    // if ((dstObj.length >> 1) < dstOff + length) { call the original method }
+    // if ((dstObj.length >> 1) - dstOff < length) { call the original method }
     TR::Node *arrayLenNode2 = TR::Node::create(node, TR::arraylength, 1, dstObj);
     TR::Node *constOneNode = TR::Node::create(node, TR::iconst, 0, 1);
     TR::Node *ishrNode = TR::Node::create(node, TR::ishr, 2, arrayLenNode2, constOneNode);
-    TR::Node *iaddNode2 = TR::Node::create(node, TR::iadd, 2, dstOff, length);
-    TR::Node *ifCmpNode5 = TR::Node::createif(TR::ificmplt, ishrNode, iaddNode2);
+    TR::Node *isubNode2 = TR::Node::create(node, TR::isub, 2, ishrNode, dstOff);
+    TR::Node *ifCmpNode5 = TR::Node::createif(TR::ificmplt, isubNode2, length);
     TR::TreeTop *ifCmpTreeTop5 = TR::TreeTop::create(comp(), ifCmpTreeTop4, ifCmpNode5);
 
-    TR::TreeTop *arrayTranslateTreeTop = TR::TreeTop::create(comp(), ifCmpTreeTop5, arrayTranslateNode);
+    TR::TreeTop *arrayTranslateTreeTop = TR::TreeTop::create(comp(), ifCmpTreeTop5, arraytranslateAnchorNode);
 
     TR::Block *ifCmpBlock1 = ifCmpTreeTop1->getEnclosingBlock();
     TR::Block *ifCmpBlock2
@@ -761,18 +1646,22 @@ void J9::RecognizedCallTransformer::process_jdk_internal_util_ArraysSupport_vect
         }
     }
 #endif /* defined(J9VM_GC_SPARSE_HEAP_ALLOCATION) */
-
-    TR::Node *log2ArrayIndexScale64Bits = TR::Node::create(node, TR::iu2l, 1, log2ArrayIndexScale);
-
     TR::Node *lengthInBytes
         = TR::Node::create(node, TR::lshl, 2, TR::Node::create(node, TR::iu2l, 1, length), log2ArrayIndexScale);
+    TR::Node *lengthToCompare = NULL;
+
+#if JAVA_SPEC_VERSION < 28
+    TR::Node *log2ArrayIndexScale64Bits = TR::Node::create(node, TR::iu2l, 1, log2ArrayIndexScale);
 
     TR::Node *mask = TR::Node::create(node, TR::lor, 2,
         TR::Node::create(node, TR::lshl, 2, log2ArrayIndexScale64Bits, TR::Node::iconst(node, 1)),
         TR::Node::lconst(node, 3));
 
-    TR::Node *lengthToCompare = TR::Node::create(node, TR::land, 2, lengthInBytes,
+    lengthToCompare = TR::Node::create(node, TR::land, 2, lengthInBytes,
         TR::Node::create(node, TR::lxor, 2, mask, TR::Node::lconst(node, -1)));
+#else /* JAVA_SPEC_VERSION < 28 */
+    lengthToCompare = lengthInBytes;
+#endif /* JAVA_SPEC_VERSION < 28 */
 
     TR::Node *mismatchByteIndex = TR::Node::create(node, TR::arraycmplen, 3);
 
@@ -781,22 +1670,36 @@ void J9::RecognizedCallTransformer::process_jdk_internal_util_ArraysSupport_vect
     mismatchByteIndex->setAndIncChild(2, lengthToCompare);
     mismatchByteIndex->setSymbolReference(getSymRefTab()->findOrCreateArrayCmpLenSymbol());
 
-    TR::Node *invertedRemainder = TR::Node::create(node, TR::ixor, 2,
+    // Mark arraycmplen as inlinedByCG as it is an intrinsic that should not be treated as a regular call by the
+    // inliner
+    mismatchByteIndex->getSymbolReference()->getSymbol()->castToMethodSymbol()->setIsInlinedByCG();
+
+    // Anchor the arraycmplen call node with a treetop since it has the Call property
+    TR::Node *arraycmplenAnchorNode = TR::Node::create(TR::treetop, 1, mismatchByteIndex);
+    TR::TreeTop *arraycmplenTreeTop = TR::TreeTop::create(comp(), treetop->getPrevTreeTop(), arraycmplenAnchorNode);
+
+    TR::Node *noMatchResult = NULL;
+#if JAVA_SPEC_VERSION < 28
+    // inverted remainder (complement of the number of elements left unchecked)
+    noMatchResult = TR::Node::create(node, TR::ixor, 2,
         TR::Node::create(node, TR::l2i, 1,
             TR::Node::create(node, TR::lshr, 2, TR::Node::create(node, TR::land, 2, lengthInBytes, mask),
                 log2ArrayIndexScale)),
         TR::Node::iconst(node, -1));
+#else /* JAVA_SPEC_VERSION < 28 */
+    noMatchResult = TR::Node::iconst(node, -1);
+#endif /* JAVA_SPEC_VERSION < 28 */
 
     TR::Node *mismatchElementIndex = TR::Node::create(node, TR::l2i, 1,
         TR::Node::create(node, TR::lshr, 2, mismatchByteIndex, log2ArrayIndexScale));
-    TR::Node *noMismatchFound = TR::Node::create(node, TR::lcmpeq, 2, mismatchByteIndex, lengthToCompare);
+    TR::Node *isNoMismatchFound = TR::Node::create(node, TR::lcmpeq, 2, mismatchByteIndex, lengthToCompare);
 
     prepareToReplaceNode(node);
 
     TR::Node::recreate(node, TR::iselect);
     node->setNumChildren(3);
-    node->setAndIncChild(0, noMismatchFound);
-    node->setAndIncChild(1, invertedRemainder);
+    node->setAndIncChild(0, isNoMismatchFound);
+    node->setAndIncChild(1, noMatchResult);
     node->setAndIncChild(2, mismatchElementIndex);
 
     TR::TransformUtil::removeTree(comp(), treetop);
@@ -1796,6 +2699,7 @@ bool J9::RecognizedCallTransformer::isInlineable(TR::TreeTop *treetop)
     TR::RecognizedMethod rm = node->getSymbol()->castToMethodSymbol()->getMandatoryRecognizedMethod();
 
     bool isILGenPass = !getLastRun();
+    static const bool disableStringIntrinsicBoundChk = (feGetEnv("TR_DisableStringIntrinsicBoundChk") != NULL);
     if (isILGenPass) {
         switch (rm) {
             case TR::sun_misc_Unsafe_getAndAddInt:
@@ -1873,12 +2777,62 @@ bool J9::RecognizedCallTransformer::isInlineable(TR::TreeTop *treetop)
             case TR::java_lang_StringCoding_encodeASCII:
             case TR::java_lang_String_encodeASCII:
                 return cg()->getSupportsInlineEncodeASCII();
+            case TR::java_lang_StringLatin1_compareTo_BBII:
+                return cg()->getSupportsArrayCmpLen();
             case TR::java_lang_StringLatin1_inflate_BIBII:
+#if JAVA_SPEC_VERSION < 25
+                if (!disableStringIntrinsicBoundChk && cg()->getSupportsInlineStringLatin1Inflate()
+                    && !node->isSafeForCGToInlineStringIntrinsic() && !node->isSkippedInRecognizedCallTransformation()
+                    && comp()->target().cpu.isZ()) {
+                    return true;
+                }
+#endif /* JAVA_SPEC_VERSION < 25 */
                 return (cg()->getSupportsArrayTranslateTROTNoBreak() && !comp()->target().cpu.isPower());
+#if JAVA_SPEC_VERSION < 25
+            case TR::java_lang_StringLatin1_inflate_BICII:
+                return (!disableStringIntrinsicBoundChk && cg()->getSupportsInlineStringLatin1Inflate()
+                    && !node->isSafeForCGToInlineStringIntrinsic() && !node->isSkippedInRecognizedCallTransformation());
+            case TR::java_lang_StringUTF16_indexOf:
+                if (comp()->target().cpu.isPower()) {
+                    return false;
+                }
+                /* Intentional fallthrough. */
+            case TR::java_lang_StringLatin1_indexOf:
+                return (!disableStringIntrinsicBoundChk && cg()->getSupportsInlineStringIndexOfString()
+                    && !node->isSafeForCGToInlineStringIntrinsic() && !node->isSkippedInRecognizedCallTransformation());
+#endif /* JAVA_SPEC_VERSION < 25 */
             case TR::jdk_internal_util_ArraysSupport_vectorizedMismatch:
                 return cg()->getSupportsInlineVectorizedMismatch();
-            default:
+#if JAVA_SPEC_VERSION >= 21
+            case TR::java_lang_foreign_MemorySegment_get_OfByte:
+            case TR::java_lang_foreign_MemorySegment_get_OfChar:
+            case TR::java_lang_foreign_MemorySegment_get_OfShort:
+            case TR::java_lang_foreign_MemorySegment_get_OfInt:
+            case TR::java_lang_foreign_MemorySegment_get_OfLong:
+            case TR::java_lang_foreign_MemorySegment_get_OfFloat:
+            case TR::java_lang_foreign_MemorySegment_get_OfDouble:
+            case TR::java_lang_foreign_MemorySegment_set_OfByte:
+            case TR::java_lang_foreign_MemorySegment_set_OfChar:
+            case TR::java_lang_foreign_MemorySegment_set_OfShort:
+            case TR::java_lang_foreign_MemorySegment_set_OfInt:
+            case TR::java_lang_foreign_MemorySegment_set_OfLong:
+            case TR::java_lang_foreign_MemorySegment_set_OfFloat:
+            case TR::java_lang_foreign_MemorySegment_set_OfDouble: {
+                static const bool disableFFMDirect = feGetEnv("TR_disableFFMDirectLowering") != NULL;
+                return !disableFFMDirect && !comp()->compileRelocatableCode();
+            }
+#endif
+            default: {
+#if JAVA_SPEC_VERSION >= 21
+                // Fallback dispatch for FFM primitive accessors for unresolved
+                // invokeinterface call sites corresponding to MemorySegment.get/set
+                if (recognizeMemorySegmentGetSet(node->getSymbol()->castToMethodSymbol()) != TR::unknownMethod) {
+                    static const bool disableFFMDirect = feGetEnv("TR_disableFFMDirectLowering") != NULL;
+                    return !disableFFMDirect && !comp()->compileRelocatableCode();
+                }
+#endif
                 return false;
+            }
         }
     }
 #if defined(J9VM_OPT_OPENJDK_METHODHANDLE)
@@ -2017,9 +2971,23 @@ void J9::RecognizedCallTransformer::transform(TR::TreeTop *treetop)
             case TR::java_lang_String_encodeASCII:
                 process_java_lang_StringCoding_encodeASCII(treetop, node);
                 break;
+            case TR::java_lang_StringLatin1_compareTo_BBII:
+                process_java_lang_StringLatin1_compareTo_BBII(treetop, node);
+                break;
             case TR::java_lang_StringLatin1_inflate_BIBII:
                 process_java_lang_StringLatin1_inflate_BIBII(treetop, node);
                 break;
+#if JAVA_SPEC_VERSION < 25
+            case TR::java_lang_StringLatin1_inflate_BICII:
+                process_java_lang_StringLatin1_inflate_BICII(treetop, node, true /* isByteToChar */);
+                break;
+            case TR::java_lang_StringUTF16_indexOf:
+                process_java_lang_StringUTF16_indexOf_BIBII(treetop, node);
+                break;
+            case TR::java_lang_StringLatin1_indexOf:
+                process_java_lang_StringLatin1_indexOf_BIBII(treetop, node, true /* isLatin1 */);
+                break;
+#endif /* JAVA_SPEC_VERSION < 25 */
             case TR::java_lang_StrictMath_sqrt:
             case TR::java_lang_Math_sqrt:
                 process_java_lang_StrictMath_and_Math_sqrt(treetop, node);
@@ -2036,8 +3004,34 @@ void J9::RecognizedCallTransformer::transform(TR::TreeTop *treetop)
             case TR::jdk_internal_util_ArraysSupport_vectorizedMismatch:
                 process_jdk_internal_util_ArraysSupport_vectorizedMismatch(treetop, node);
                 break;
-            default:
+#if JAVA_SPEC_VERSION >= 21
+            case TR::java_lang_foreign_MemorySegment_get_OfByte:
+            case TR::java_lang_foreign_MemorySegment_get_OfChar:
+            case TR::java_lang_foreign_MemorySegment_get_OfShort:
+            case TR::java_lang_foreign_MemorySegment_get_OfInt:
+            case TR::java_lang_foreign_MemorySegment_get_OfLong:
+            case TR::java_lang_foreign_MemorySegment_get_OfFloat:
+            case TR::java_lang_foreign_MemorySegment_get_OfDouble:
+            case TR::java_lang_foreign_MemorySegment_set_OfByte:
+            case TR::java_lang_foreign_MemorySegment_set_OfChar:
+            case TR::java_lang_foreign_MemorySegment_set_OfShort:
+            case TR::java_lang_foreign_MemorySegment_set_OfInt:
+            case TR::java_lang_foreign_MemorySegment_set_OfLong:
+            case TR::java_lang_foreign_MemorySegment_set_OfFloat:
+            case TR::java_lang_foreign_MemorySegment_set_OfDouble:
+                process_java_lang_foreign_MemorySegment_getset(treetop, node, rm);
                 break;
+#endif
+            default: {
+#if JAVA_SPEC_VERSION >= 21
+                // Mirror of the isInlineable fallback — signature match for
+                // unresolved invokeinterface MemorySegment.get/set.
+                TR::RecognizedMethod segRm = recognizeMemorySegmentGetSet(node->getSymbol()->castToMethodSymbol());
+                if (segRm != TR::unknownMethod)
+                    process_java_lang_foreign_MemorySegment_getset(treetop, node, segRm);
+#endif
+                break;
+            }
         }
     }
 #if defined(J9VM_OPT_OPENJDK_METHODHANDLE)

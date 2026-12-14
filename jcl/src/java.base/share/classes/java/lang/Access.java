@@ -1042,4 +1042,26 @@ final class Access implements JavaLangAccess {
 		Thread.currentThread().setNativeThreadID(id);
 	}
 	/*[ENDIF] JAVA_SPEC_VERSION >= 27 */
+
+	/*[IF JAVA_SPEC_VERSION >= 28]*/
+	@Override
+	public long[] getConfinedMemoryPools(Thread thread) {
+		return thread.confinedMemoryPools();
+	}
+
+	@Override
+	public long[] getOrCreateConfinedMemoryPools(Thread thread, int poolSlots) {
+		return thread.getOrCreateConfinedMemoryPools(poolSlots);
+	}
+
+	@Override
+	public boolean hasModuleReflectionData() {
+		return Module.hasReflectionData();
+	}
+
+	@Override
+	public boolean hasBeenRedefined(Class<?> clazz) {
+		return clazz.hasBeenRedefined();
+	}
+	/*[ENDIF] JAVA_SPEC_VERSION >= 28 */
 }

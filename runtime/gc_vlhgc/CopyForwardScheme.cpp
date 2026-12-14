@@ -173,9 +173,12 @@ MM_CopyForwardScheme::MM_CopyForwardScheme(MM_EnvironmentVLHGC *env, MM_HeapRegi
 	, _workQueueWaitCountPtr(&_scanCacheWaitCount)
 	, _workQueueMonitorPtr(&_scanCacheMonitor)
 	, _doneIndex(0)
+	, _preservedGcReadBarrierType(J9_GC_READ_BARRIER_TYPE_NONE)
 	, _markMap(NULL)
 	, _heapBase(NULL)
 	, _heapTop(NULL)
+	, _singleAllocationContext(false)
+	, _regionShift((uint8_t)_regionManager->getRegionShift())
 	, _abortFlag(false)
 	, _abortInProgress(false)
 	, _regionCountCannotBeEvacuated(0)
@@ -195,6 +198,7 @@ MM_CopyForwardScheme::MM_CopyForwardScheme(MM_EnvironmentVLHGC *env, MM_HeapRegi
 	, _shouldScanFinalizableObjects(false)
 	, _objectAlignmentInBytes(env->getObjectAlignmentInBytes())
 	, _compressedSurvivorTable(NULL)
+	, _regionShouldMark(NULL)
 {
 	_typeId = __FUNCTION__;
 }
@@ -255,11 +259,10 @@ MM_CopyForwardScheme::initialize(MM_EnvironmentVLHGC *env)
 	 * caches for all working threads (threadCount * cachesPerThread)
 	 */
 	uintptr_t threadCount = _extensions->dispatcher->threadCountMaximum();
-	uintptr_t compactGroupCount = MM_CompactGroupManager::getCompactGroupMaxCount(env);
 
 	/* Each thread can have a scan cache and compactGroupCount copy caches. In hierarchical, there could also be a deferred cache. */
 	uintptr_t cachesPerThread = SCAN_CACHES_PER_THREAD;
-	cachesPerThread += compactGroupCount; /* copy caches */
+	cachesPerThread += _compactGroupMaxCount; /* copy caches */
 	switch (_extensions->scavengerScanOrdering) {
 	case MM_GCExtensions::OMR_GC_SCAVENGER_SCANORDERING_BREADTH_FIRST:
 	case MM_GCExtensions::OMR_GC_SCAVENGER_SCANORDERING_DYNAMIC_BREADTH_FIRST:
@@ -304,7 +307,7 @@ MM_CopyForwardScheme::initialize(MM_EnvironmentVLHGC *env)
 		}
 	}
 
-	/* Set the min/max sizes for copy scan cache allocation when allocating a general purpose area (does not include non-standard sized objects) */
+	/* Set the min/max sizes for copy scan cache allocation when allocating a general purpose area (does not include nonstandard sized objects) */
 	_minCacheSize = _extensions->scavengerScanCacheMinimumSize;
 	_maxCacheSize = _extensions->scavengerScanCacheMaximumSize;
 
@@ -335,6 +338,15 @@ MM_CopyForwardScheme::initialize(MM_EnvironmentVLHGC *env)
 	if (NULL == _compressedSurvivorTable) {
 		return false;
 	}
+
+	_regionShouldMark  = (bool *)env->getForge()->allocate(_regionManager->getTableRegionCount() * sizeof(bool), MM_AllocationCategory::FIXED, J9_GET_CALLSITE());
+	if (NULL == _regionShouldMark) {
+		return false;
+	}
+	memset(_regionShouldMark, 0, _regionManager->getTableRegionCount() * sizeof(bool));
+
+	/* Unfortunatelly, MM_GlobalAllocationManagerTarok has not be instantiated yet, so managedContextCount is calculated from scratch. */
+	_singleAllocationContext = (1 == MM_GlobalAllocationManagerTarok::calculateIdealManagedContextCount(_extensions));
 
 	return true;
 }
@@ -381,6 +393,11 @@ MM_CopyForwardScheme::tearDown(MM_EnvironmentVLHGC *env)
 	if (NULL != _compressedSurvivorTable) {
 		env->getForge()->free(_compressedSurvivorTable);
 		_compressedSurvivorTable = NULL;
+	}
+
+	if (NULL != _regionShouldMark) {
+		env->getForge()->free(_regionShouldMark);
+		_regionShouldMark = NULL;
 	}
 }
 
@@ -480,6 +497,7 @@ MM_CopyForwardScheme::preProcessRegions(MM_EnvironmentVLHGC *env)
 	while (NULL != (region = regionIterator.nextRegion())) {
 		region->_copyForwardData._survivor = false;
 		region->_copyForwardData._freshSurvivor = false;
+		_regionShouldMark[_regionManager->mapDescriptorToRegionTableIndex(region)] = region->_markData._shouldMark;
 		if (region->containsObjects()) {
 			region->_copyForwardData._initialLiveSet = true;
 			region->_copyForwardData._evacuateSet = region->_markData._shouldMark;
@@ -528,7 +546,7 @@ MM_CopyForwardScheme::postProcessRegions(MM_EnvironmentVLHGC *env)
 			}
 		} else if (region->isFreshSurvivorRegion()) {
 			/* check Eden Survivor Regions */
-			if (0 == region->getLogicalAge()) {
+			if (0 == region->getAge()) {
 				static_cast<MM_CycleStateVLHGC *>(env->_cycleState)->_vlhgcIncrementStats._copyForwardStats._edenSurvivorRegionCount += 1;
 			} else {
 				static_cast<MM_CycleStateVLHGC *>(env->_cycleState)->_vlhgcIncrementStats._copyForwardStats._nonEdenSurvivorRegionCount += 1;
@@ -557,9 +575,6 @@ MM_CopyForwardScheme::postProcessRegions(MM_EnvironmentVLHGC *env)
 				 */
 				pool->reset(MM_MemoryPool::any);
 				region->getSubSpace()->recycleRegion(env, region);
-			} else {
-				/* this is non-empty merged region - estimate its age based on compact group */
-				setAllocationAgeForMergedRegion(env, region);
 			}
 		}
 
@@ -630,12 +645,9 @@ MM_CopyForwardScheme::isObjectInEvacuateMemory(J9Object *objectPtr)
 MMINLINE bool
 MM_CopyForwardScheme::isObjectInEvacuateMemoryNoCheck(J9Object *objectPtr)
 {
-	bool result = false;
-
-	MM_HeapRegionDescriptorVLHGC *region = NULL;
-	region = (MM_HeapRegionDescriptorVLHGC *)_regionManager->tableDescriptorForAddress(objectPtr);
-	result = region->_markData._shouldMark;
-	return result;
+	uintptr_t heapDelta = (uintptr_t)objectPtr - (uintptr_t)_heapBase;
+	uintptr_t regionIndex = heapDelta >> _regionShift;
+	return _regionShouldMark[regionIndex];
 }
 
 MMINLINE bool
@@ -697,11 +709,6 @@ MM_CopyForwardScheme::reinitCache(MM_EnvironmentVLHGC *env, MM_CopyScanCacheVLHG
 	
 	Assert_MM_true(compactGroup < _compactGroupMaxCount);
 	cache->_compactGroup = compactGroup;
-	Assert_MM_true(0.0 == cache->_allocationAgeSizeProduct);
-	
-	MM_HeapRegionDescriptorVLHGC * region = (MM_HeapRegionDescriptorVLHGC *)_regionManager->tableDescriptorForAddress(cache->cacheBase);
-	Trc_MM_CopyForwardScheme_reinitCache(env->getLanguageVMThread(), _regionManager->mapDescriptorToRegionTableIndex(region), cache,
-			region->getAllocationAgeSizeProduct() / (1024 * 1024) / (1024 * 1024), (double)((uintptr_t)cache->cacheAlloc - (uintptr_t)region->getLowAddress()) / (1024 * 1024));
 
 	/* store back the given flags */
 	cache->flags = OMR_COPYSCAN_CACHE_TYPE_COPY | (cache->flags & OMR_COPYSCAN_CACHE_MASK_PERSISTENT);
@@ -798,20 +805,25 @@ MM_CopyForwardScheme::acquireEmptyRegion(MM_EnvironmentVLHGC *env, MM_ReservedRe
 
 			Assert_MM_true(NULL == newRegion->getUnfinalizedObjectList()->getHeadOfList());
 			Assert_MM_true(NULL == newRegion->getContinuationObjectList()->getHeadOfList());
-			Assert_MM_false(newRegion->_markData._shouldMark);
+			/* Might have been set by a PGC in past, and meanwhile removed from the active region list (via heap contraction),
+			 * so that it would be missed to clear at the start of PGC (as any other active region in the list would). */
+			newRegion->_markData._shouldMark = false;
+			_regionShouldMark[_regionManager->mapDescriptorToRegionTableIndex(newRegion)] = false;
+			newRegion->_reclaimData._shouldReclaim = false;
 
 			/*
-			 * set logical age here to have a compact groups working properly
+			 * set age here to have a compact groups working properly
 			 * real allocation age will be updated after PGC
 			 */
-			uintptr_t logicalRegionAge = MM_CompactGroupManager::getRegionAgeFromGroup(env, compactGroup);
-			newRegion->setAge(0, logicalRegionAge);
+			uintptr_t regionAge = MM_CompactGroupManager::getRegionAgeFromGroup(env, compactGroup);
+			newRegion->setAge(regionAge);
 
 			Assert_MM_true(newRegion->getReferenceObjectList()->isSoftListEmpty());
 			Assert_MM_true(newRegion->getReferenceObjectList()->isWeakListEmpty());
 			Assert_MM_true(newRegion->getReferenceObjectList()->isPhantomListEmpty());
 
 			setRegionAsSurvivor(env, newRegion, true);
+
 			insertRegionIntoLockedList(env, regionList, newRegion);
 		} else {
 			/* record that we failed to expand so that we stop trying during this collection */
@@ -1122,17 +1134,25 @@ MM_CopyForwardScheme::getDesiredCopyCacheSize(MM_EnvironmentVLHGC *env, uintptr_
 }
 
 MM_CopyScanCacheVLHGC *
-MM_CopyForwardScheme::reserveMemoryForCopy(MM_EnvironmentVLHGC *env, J9Object *objectToEvacuate, MM_AllocationContextTarok *reservingContext, uintptr_t objectReserveSizeInBytes)
+MM_CopyForwardScheme::reserveMemoryForCopy(MM_EnvironmentVLHGC *env, J9Object *objectToEvacuate, MM_AllocationContextTarok **reservingContext, uintptr_t objectReserveSizeInBytes)
 {
 	void *addrBase = NULL;
 	void *addrTop = NULL;
 	uintptr_t minimumRequiredCacheSize = objectReserveSizeInBytes;
 	uintptr_t minimumSingleObjectAllocateSize = _extensions->tlhSurvivorDiscardThreshold;
 
-	Assert_MM_objectAligned(env, objectReserveSizeInBytes);
-
 	MM_HeapRegionDescriptorVLHGC *region = (MM_HeapRegionDescriptorVLHGC *)_regionManager->tableDescriptorForAddress(objectToEvacuate);
-	uintptr_t compactGroup = MM_CompactGroupManager::getCompactGroupNumberInContext(env, region, reservingContext);
+
+	uintptr_t compactGroup = 0;
+
+	if (_singleAllocationContext) {
+		compactGroup = MM_CompactGroupManager::getCompactGroupNumberForSingleContext(region);
+	} else {
+		*reservingContext = getPreferredAllocationContext(*reservingContext, objectToEvacuate);
+
+		compactGroup = MM_CompactGroupManager::getCompactGroupNumberInContext(env, region, *reservingContext);
+	}
+
 	MM_CopyForwardCompactGroup *copyForwardCompactGroup = &env->_copyForwardCompactGroups[compactGroup];
 	
 	Assert_MM_true(compactGroup < _compactGroupMaxCount);
@@ -1270,7 +1290,7 @@ MM_CopyForwardScheme::copyAndForward(MM_EnvironmentVLHGC *env, MM_AllocationCont
 	J9Object *objectPtr = originalObjectPtr;
 	bool success = true;
 
-	if ((NULL != objectPtr) && isObjectInEvacuateMemory(objectPtr)) {
+	if (isObjectInEvacuateMemory(objectPtr)) {
 		/* Object needs to be copy and forwarded.  Check if the work has already been done */
 		MM_ForwardedHeader forwardHeader(objectPtr, _extensions->compressObjectReferences());
 		objectPtr = forwardHeader.getForwardedObject();
@@ -1542,7 +1562,6 @@ MM_CopyForwardScheme::mergeGCStats(MM_EnvironmentVLHGC *env)
 
 		if (0 != totalCopiedBytes) {
 			MM_AtomicOperations::add(&persistentStats[compactGroupNumber]._measuredBytesCopiedToGroupDuringCopyForward, totalCopiedBytes);
-			MM_AtomicOperations::addU64(&persistentStats[compactGroupNumber]._measuredAllocationAgeToGroupDuringCopyForward, compactGroup->_allocationAge);
 		}
 
 		if (0 != (totalCopiedBytes + compactGroup->_discardedBytes)) {
@@ -1840,23 +1859,10 @@ MM_CopyForwardScheme::stopCopyingIntoCache(MM_EnvironmentVLHGC *env, uintptr_t c
 		uintptr_t wastedMemory = env->_copyForwardCompactGroups[compactGroup]._freeMemoryMeasured;
 		env->_copyForwardCompactGroups[compactGroup]._freeMemoryMeasured = 0;
 		
-		MM_HeapRegionDescriptorVLHGC * region = (MM_HeapRegionDescriptorVLHGC *)_regionManager->tableDescriptorForAddress(copyCache->cacheBase);
-
-		/* atomically add (age * usedBytes) product from this cache to the regions product */
-		double newAllocationAgeSizeProduct = region->atomicIncrementAllocationAgeSizeProduct(copyCache->_allocationAgeSizeProduct);
-		region->updateAgeBounds(copyCache->_lowerAgeBound, copyCache->_upperAgeBound);
-
 		/* Return any remaining memory to the pool */
 		discardRemainingCache(env, copyCache, copyCacheLock, wastedMemory);
 
-		Trc_MM_CopyForwardScheme_stopCopyingIntoCache(env->getLanguageVMThread(), _regionManager->mapDescriptorToRegionTableIndex(region), copyCache,
-				(double)(newAllocationAgeSizeProduct - copyCache->_allocationAgeSizeProduct) / (1024 * 1024) / (1024 * 1024), (double)((uintptr_t)copyCache->cacheAlloc - (uintptr_t)region->getLowAddress()) / (1024 * 1024),
-				(double)copyCache->_allocationAgeSizeProduct / (1024 * 1024) / (1024 * 1024), (double)copyCache->_objectSize / (1024 * 1024), (double)newAllocationAgeSizeProduct / (1024 * 1024) / (1024 * 1024));
-
-		copyCache->_allocationAgeSizeProduct = 0.0;
 		copyCache->_objectSize = 0;
-		copyCache->_lowerAgeBound = U_64_MAX;
-		copyCache->_upperAgeBound = 0;
 
 		/* Push any cached mark map data out */
 		flushCacheMarkMap(env, copyCache);
@@ -1907,12 +1913,11 @@ MM_CopyForwardScheme::addCopyCachesToFreeList(MM_EnvironmentVLHGC *env)
 J9Object *
 MM_CopyForwardScheme::updateForwardedPointer(J9Object *objectPtr)
 {
-	J9Object *forwardPtr;
 
 	if (isObjectInEvacuateMemory(objectPtr)) {
 		MM_ForwardedHeader forwardedHeader(objectPtr, _extensions->compressObjectReferences());
-		forwardPtr = forwardedHeader.getForwardedObject();
-		if (forwardPtr != NULL) {
+		J9Object *forwardPtr = forwardedHeader.getForwardedObject();
+		if (NULL != forwardPtr) {
 			return forwardPtr;
 		}
 	}
@@ -1977,9 +1982,7 @@ MM_CopyForwardScheme::copy(MM_EnvironmentVLHGC *env, MM_AllocationContextTarok *
 		}
 #endif /* J9VM_INTERP_NATIVE_SUPPORT */
 
-		reservingContext = getPreferredAllocationContext(reservingContext, object);
-
-		copyCache = reserveMemoryForCopy(env, object, reservingContext, objectReserveSizeInBytes);
+		copyCache = reserveMemoryForCopy(env, object, &reservingContext, objectReserveSizeInBytes);
 
 		/* Check if memory was reserved successfully */
 		if (NULL == copyCache) {
@@ -2084,10 +2087,7 @@ MM_CopyForwardScheme::copy(MM_EnvironmentVLHGC *env, MM_AllocationContextTarok *
 					env->_copyForwardCompactGroups[destinationCompactGroup]._nonEdenStats._copiedObjects += 1;
 					env->_copyForwardCompactGroups[destinationCompactGroup]._nonEdenStats._copiedBytes += objectCopySizeInBytes;
 				}
-				copyCache->_allocationAgeSizeProduct += ((double)objectReserveSizeInBytes * (double)sourceRegion->getAllocationAge());
 				copyCache->_objectSize += objectReserveSizeInBytes;
-				copyCache->_lowerAgeBound = OMR_MIN(copyCache->_lowerAgeBound, sourceRegion->getLowerAgeBound());
-				copyCache->_upperAgeBound = OMR_MAX(copyCache->_upperAgeBound, sourceRegion->getUpperAgeBound());
 
 #if defined(J9VM_GC_LEAF_BITS)
 				if (_extensions->tarokEnableLeafFirstCopying) {
@@ -4109,9 +4109,11 @@ private:
 			if (NULL == fwdOjectPtr) {
 				const uintptr_t regionSize = _extensions->heapRegionManager->getRegionSize();
 				uintptr_t dataSize = _extensions->indexableObjectModel.getDataSizeInBytes((J9IndexableObject *)objectPtr);
+				/* rounds dataSize to objectAlignmentInBytes to match reservedDataSize during getSparseAddressAndDecommitLeaves(). */
+				uintptr_t reservedDataSize = _extensions->objectModel.adjustSizeInBytes(dataSize);
 
-				uintptr_t reservedRegionCount = dataSize / regionSize;
-				uintptr_t fraction = dataSize % regionSize;
+				uintptr_t reservedRegionCount = reservedDataSize / regionSize;
+				uintptr_t fraction = reservedDataSize % regionSize;
 
 				Assert_MM_mustBeClass(_extensions->objectModel.getPreservedClass(&forwardedHeader));
 				env->_copyForwardStats._offHeapRegionsCleared += 1;
@@ -4345,7 +4347,6 @@ MM_CopyForwardScheme::workThreadGarbageCollect(MM_EnvironmentVLHGC *env)
 	/* ensure that all buffers have been flushed before we start reference processing */
 	env->getGCEnvironment()->_referenceObjectBuffer->flush(env);
 	
-	uintptr_t preservedGcReadBarrierType = 0;
 	if (env->_currentTask->synchronizeGCThreadsAndReleaseSingleThread(env, UNIQUE_ID)) {
 		_clearableProcessingStarted = true;
 
@@ -4355,12 +4356,12 @@ MM_CopyForwardScheme::workThreadGarbageCollect(MM_EnvironmentVLHGC *env)
 		 * An example of that is string comparator, that may be used when removing
 		 * an entry from the string table, as part of AVL rebalancing.
 		 * String comparator happens to be used also in  the context of mutator thread when adding new elements,
-		 * and it already uses Read Barrier (to support concurrent evacuating GCs).
+		 * and it already uses Read Barrier (to support concurrent evacuating GCs) - see preWeakRootSlotRead.
 		 * That read barrier will do exactly what we need for our clearable pass (well it will do more,
 		 * not just locally resolve FP, but even fix the slot, but it's correct for this pass, too). We just need
 		 * to enable the RB, if not already enabled.
 		 */
-		preservedGcReadBarrierType = _javaVM->gcReadBarrierType;
+		_preservedGcReadBarrierType = _javaVM->gcReadBarrierType;
 		_javaVM->gcReadBarrierType = J9_GC_READ_BARRIER_TYPE_ALWAYS;
 
 		/* Soft and weak references resurrected by finalization need to be cleared immediately since weak and soft processing has already completed.
@@ -4390,7 +4391,8 @@ MM_CopyForwardScheme::workThreadGarbageCollect(MM_EnvironmentVLHGC *env)
 	Assert_MM_true(NULL == env->_workStack.popNoWait(env));
 
 	if (env->_currentTask->synchronizeGCThreadsAndReleaseSingleThread(env, UNIQUE_ID)) {
-		_javaVM->gcReadBarrierType = preservedGcReadBarrierType;
+		/* Restore the original RB type */
+		_javaVM->gcReadBarrierType = _preservedGcReadBarrierType;
 		env->_currentTask->releaseSynchronizedGCThreads(env);
 	}
 
@@ -4551,7 +4553,7 @@ MM_CopyForwardScheme::verifyDumpObjectDetails(MM_EnvironmentVLHGC *env, const ch
 				region->_copyForwardData._initialLiveSet ? 'Y' : 'N',
 				region->isSurvivorRegion() ? 'Y' : 'N',
 				region->isFreshSurvivorRegion() ? 'Y' : 'N',
-				region->getLogicalAge()
+				region->getAge()
 		);
 	}
 }
@@ -5622,58 +5624,10 @@ MM_CopyForwardScheme::convertFreeMemoryCandidateToSurvivorRegion(MM_EnvironmentV
 void
 MM_CopyForwardScheme::setRegionAsSurvivor(MM_EnvironmentVLHGC *env, MM_HeapRegionDescriptorVLHGC *region, bool freshSurvivor)
 {
-	uintptr_t usedBytes = region->getSize() - region->getMemoryPool()->getFreeMemoryAndDarkMatterBytes();
-
-	/* convert allocation age into (usedBytes * age) multiple. it will be converted back to pure age at the end of GC.
-	 * in the mean time as caches are allocated from the region, the age will be merged
-	 */
-	double allocationAgeSizeProduct = (double)usedBytes * (double)region->getAllocationAge();
-
-	Trc_MM_CopyForwardScheme_setRegionAsSurvivor(env->getLanguageVMThread(), _regionManager->mapDescriptorToRegionTableIndex(region), MM_CompactGroupManager::getCompactGroupNumber(env, region),
-	    (double)region->getAllocationAge() / (1024 * 1024), (double)usedBytes / (1024 * 1024), allocationAgeSizeProduct / (1024 * 1024) / (1024 * 1024));
-
-	Assert_MM_true(0.0 == region->getAllocationAgeSizeProduct());
-	region->setAllocationAgeSizeProduct(allocationAgeSizeProduct);
-	if (freshSurvivor) {
-		region->resetAgeBounds();
-	}
-
 	/* update the pool so it only knows about the free memory occurring before survivor base.  We will add whatever we don't use at the end of the copy-forward */
 	Assert_MM_false(region->_copyForwardData._requiresPhantomReferenceProcessing);
 	region->_copyForwardData._survivor = true;
 	region->_copyForwardData._freshSurvivor = freshSurvivor;
-}
-
-void
-MM_CopyForwardScheme::setAllocationAgeForMergedRegion(MM_EnvironmentVLHGC *env, MM_HeapRegionDescriptorVLHGC *region)
-{
-	uintptr_t compactGroup = MM_CompactGroupManager::getCompactGroupNumber(env, region);
-	uintptr_t usedBytes = region->getSize() - region->getMemoryPool()->getFreeMemoryAndDarkMatterBytes();
-
-	Assert_MM_true(0 != usedBytes);
-
-	/* convert allocation age product (usedBytes * age) back to pure age */
-	uint64_t newAllocationAge = (uint64_t)(region->getAllocationAgeSizeProduct() / (double)usedBytes);
-
-	Trc_MM_CopyForwardScheme_setAllocationAgeForMergedRegion(env->getLanguageVMThread(), _regionManager->mapDescriptorToRegionTableIndex(region), compactGroup,
-	    region->getAllocationAgeSizeProduct() / (1024 * 1024) / (1024 * 1024), (double)usedBytes / (1024 * 1024), (double)newAllocationAge / (1024 * 1024),
-	    (double)region->getLowerAgeBound() / (1024 * 1024), (double)region->getUpperAgeBound() / (1024 * 1024));
-
-	if (_extensions->tarokAllocationAgeEnabled) {
-		Assert_MM_true(newAllocationAge < _extensions->compactGroupPersistentStats[compactGroup]._maxAllocationAge);
-		Assert_MM_true((MM_CompactGroupManager::getRegionAgeFromGroup(env, compactGroup) == 0) || (newAllocationAge >= _extensions->compactGroupPersistentStats[compactGroup - 1]._maxAllocationAge));
-	}
-
-	uintptr_t logicalAge = 0;
-	if (_extensions->tarokAllocationAgeEnabled) {
-		logicalAge = MM_CompactGroupManager::calculateLogicalAgeForRegion(env, newAllocationAge);
-	} else {
-		logicalAge = MM_CompactGroupManager::getRegionAgeFromGroup(env, compactGroup);
-	}
-
-	region->setAge(newAllocationAge, logicalAge);
-	/* reset aging auxiliary datea for future usage */
-	region->setAllocationAgeSizeProduct(0.0);
 }
 
 bool

@@ -154,16 +154,16 @@ public:
 	{
 		bool result = true;
 
-		if (!openJFRFile(vm)) {
-			result = false;
-			goto done;
+		if (!isJFRV2SupportEnabled(vm)) {
+			if (openJFRFile(vm)) {
+				if (!loadJFRMetadataBlob(vm)) {
+					PORT_ACCESS_FROM_JAVAVM(vm);
+					j9nls_printf(PORTLIB, J9NLS_WARNING, J9NLS_VM_OPENJ9_JFR_METADATA_FILE_NOT_LOAD);
+				}
+			} else {
+				result = false;
+			}
 		}
-
-		if (!loadJFRMetadataBlob(vm)) {
-			PORT_ACCESS_FROM_JAVAVM(vm);
-			j9nls_printf(PORTLIB, J9NLS_WARNING, J9NLS_VM_OPENJ9_JFR_METADATA_FILE_NOT_LOAD);
-		}
-done:
 		return result;
 	}
 
@@ -175,23 +175,23 @@ done:
 	}
 
 	static bool
-	flushJFRDataToFile(J9VMThread *currentThread, bool finalWrite, bool dumpCalled)
+	flushJFRDataToFile(J9VMThread *currentThread, bool newChunk, bool finalWrite)
 	{
 		bool result = true;
-		VM_JFRChunkWriter chunkWriter(currentThread, finalWrite);
+		VM_JFRChunkWriter chunkWriter(currentThread, newChunk, finalWrite);
 
 		if (!chunkWriter.isOkay()) {
 			result = false;
 			goto fail;
 		}
 
-		chunkWriter.loadEvents(dumpCalled);
+		chunkWriter.loadEvents();
 		if (!chunkWriter.isOkay()) {
 			result = false;
 			goto fail;
 		}
 
-		chunkWriter.writeJFRChunk(dumpCalled);
+		chunkWriter.writeJFRChunk();
 		if (!chunkWriter.isOkay()) {
 			result = false;
 			goto fail;
@@ -201,9 +201,7 @@ done:
 		return result;
 
 fail:
-#if defined(DEBUG)
-		j9tty_printf(PORTLIB, "Failed to write chunk to file error code=%d\n", (int) chunkWriter.buildResult());
-#endif /* defined(DEBUG) */
+		Trc_VM_jfr_ErrorWritingChunk2(currentThread, (int)chunkWriter.buildResult());
 		goto done;
 	}
 

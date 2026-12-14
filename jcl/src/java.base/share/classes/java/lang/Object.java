@@ -134,11 +134,6 @@ public final native Class<? extends Object> getClass();
  * @see	#equals
  */
 public int hashCode() {
-	/*[IF INLINE-TYPES]*/
-	if (this.getClass().isValue()) {
-		return J9VMInternals.valueHashCode(this);
-	}
-	/*[ENDIF] INLINE-TYPES */
 	return J9VMInternals.fastIdentityHashCode(this);
 }
 
@@ -295,6 +290,11 @@ public final void wait(long time, int frac) throws InterruptedException {
 		}
 	}
 /*[ELSE] JAVA_SPEC_VERSION < 24 */
+/*[IF INLINE-TYPES]*/
+	if (this.getClass().isValue()) {
+		throw new IllegalMonitorStateException();
+	}
+/*[ENDIF] INLINE-TYPES */
 	if ((time < 0) || (frac < 0)) {
 		throw new IllegalArgumentException("timeout value is negative");
 	}

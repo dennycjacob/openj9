@@ -60,6 +60,7 @@
 #include "zip_api.h"
 #if JAVA_SPEC_VERSION >= 21
 #include "ContinuationHelpers.hpp"
+#include "jvmtiInternal.h"
 #endif /* JAVA_SPEC_VERSION >= 21 */
 
 #include <limits.h>
@@ -100,7 +101,28 @@ static jvmtiIterationControl spaceIteratorCallback  (J9JavaVM* vm, J9MM_IterateS
 static jvmtiIterationControl regionIteratorCallback (J9JavaVM* vm, J9MM_IterateRegionDescriptor* regionDescription, void* userData);
 #if JAVA_SPEC_VERSION >= 21
 static jvmtiIterationControl continuationIteratorCallback(J9VMThread *vmThread, J9MM_IterateObjectDescriptor *object, void *userData);
+
+/*
+ * Counts of virtual threads computed at javacore generation time.
+ * liveCount = vthreads that are started but not yet terminated (mounted + unmounted).
+ * mountedCount = live vthreads currently mounted on a J9VMThread carrier.
+ */
+struct VThreadCounts {
+	J9JavaVM *vm;
+	UDATA liveCount;    /* vthreads that are live (started but not terminated) */
+	UDATA mountedCount; /* live vthreads currently mounted on a carrier thread */
+
+	VThreadCounts(J9JavaVM *vm)
+		: vm(vm)
+		, liveCount(0)
+		, mountedCount(0)
+	{
+	}
+
+	void count();
+};
 #endif /* JAVA_SPEC_VERSION >= 21 */
+
 static UDATA getObjectMonitorCount(J9JavaVM *vm);
 static UDATA getAllocatedVMThreadCount (J9JavaVM *vm);
 
@@ -129,6 +151,8 @@ UDATA protectedWriteThreadsWithNativeStacks (struct J9PortLibrary *, void *);
 UDATA protectedWriteThreadsJavaOnly (struct J9PortLibrary *, void *);
 UDATA protectedWriteThreadsUsageSummary (struct J9PortLibrary *, void *);
 #if JAVA_SPEC_VERSION >= 21
+static UDATA protectedCountVirtualThreads(struct J9PortLibrary *, void *);
+static UDATA handlerCountVirtualThreads(struct J9PortLibrary *, U_32, void *, void *);
 UDATA protectedWriteUnmountedThreads(struct J9PortLibrary *, void *);
 UDATA handlerWriteUnmountedThreads  (struct J9PortLibrary *, U_32, void *, void *);
 #endif /* JAVA_SPEC_VERSION >= 21 */
@@ -307,6 +331,7 @@ private :
 	void writeMonitorSection(void);
 	void writeThreadSection(void);
 	void writeClassSection(void);
+	void writeMemoryDisclaimInfoSection(void);
 #if defined(OMR_OPT_CUDA)
 	void writeCudaSection(void);
 #endif /* defined(OMR_OPT_CUDA) */
@@ -342,6 +367,9 @@ private :
 	void        writeObject                  (j9object_t obj);
 	void        writeThread                  (J9VMThread* vmThread, J9PlatformThread *nativeThread, UDATA vmstate, UDATA javaState, UDATA javaPriority, j9object_t lockObject, J9VMThread *lockOwnerThread);
 	void        writeThreadName              (J9VMThread* vmThread);
+#if JAVA_SPEC_VERSION >= 24
+	void        writeContinuationName        (J9VMContinuation *continuation);
+#endif /* JAVA_SPEC_VERSION >= 24 */
 	void        writeThreadBlockers          (J9VMThread* vmThread, UDATA vmstate, j9object_t lockObject, J9VMThread *lockOwnerThread);
 	UDATA       writeFrame                   (J9StackWalkState* state);
 	UDATA       writeExceptionFrame          (void *userData, J9ROMClass* romClass, J9ROMMethod* romMethod, J9UTF8* sourceFile, UDATA lineNumber);
@@ -556,6 +584,7 @@ JavaCoreDumpWriter::JavaCoreDumpWriter(
 	CALL_PROTECT(writeSharedClassSection, _Error);
 #endif
 	CALL_PROTECT(writeClassSection, _Error);
+	CALL_PROTECT(writeMemoryDisclaimInfoSection, _Error);
 	CALL_PROTECT(writeTrailer, _Error);
 
 	/* Record the status of the operation */
@@ -933,6 +962,19 @@ JavaCoreDumpWriter::writeProcessorSection(void)
 	_OutputStream.writeCharacters("3XHCPUARCH       Architecture   : ");
 	_OutputStream.writeCharacters(osArchitecture);
 	_OutputStream.writeCharacters("\n");
+
+	if (NULL != _VirtualMachine->jitConfig) {
+		if (NULL != _VirtualMachine->jitConfig->platformInfo) {
+			_OutputStream.writeCharacters("3XHPROCINFO      Platform Info  : ");
+			_OutputStream.writeCharacters(_VirtualMachine->jitConfig->platformInfo);
+			_OutputStream.writeCharacters("\n");
+		}
+		if (NULL != _VirtualMachine->jitConfig->vendor) {
+			_OutputStream.writeCharacters("3XHVENDOR        Vendor         : ");
+			_OutputStream.writeCharacters(_VirtualMachine->jitConfig->vendor);
+			_OutputStream.writeCharacters("\n");
+		}
+	}
 
 	_OutputStream.writeCharacters("3XHNUMCPUS       How Many       : ");
 	_OutputStream.writeInteger(numberOfCpus, "%i");
@@ -1875,7 +1917,7 @@ JavaCoreDumpWriter::writeMemoryCountersSection(void)
 		struct immap_privatemstats ztpfNativeStats;
 		int rc = mprivatestats(&ztpfNativeStats);
 
-		_OutputStream.writeCharacters("0SECTION       Native configuration information for z/TPF\n");
+		_OutputStream.writeCharacters("0SECTION       Native z/TPF configuration subcomponent\n");
 		_OutputStream.writeCharacters("NULL           ==========================================\n");
 		if (0 != rc) {
 			_OutputStream.writeCharacters("1TPFCONFIG     Unavailable: ");
@@ -2120,16 +2162,43 @@ JavaCoreDumpWriter::writeThreadSection(void)
 		"1XMPOOLINFO    JVM Thread pool info:\n");
 	_OutputStream.writeCharacters(
 		"2XMPOOLTOTAL       Current total number of pooled threads: ");
-	_OutputStream.writeInteger(_AllocatedVMThreadCount, "%i");
+	_OutputStream.writeInteger(_AllocatedVMThreadCount, "%zu");
 	_OutputStream.writeCharacters("\n");
 	_OutputStream.writeCharacters(
 		"2XMPOOLLIVE        Current total number of live threads: ");
-	_OutputStream.writeInteger(_VirtualMachine->totalThreadCount, "%i");
+	_OutputStream.writeInteger(_VirtualMachine->totalThreadCount, "%zu");
 	_OutputStream.writeCharacters("\n");
 		_OutputStream.writeCharacters(
 		"2XMPOOLDAEMON      Current total number of live daemon threads: ");
-	_OutputStream.writeInteger(_VirtualMachine->daemonThreadCount, "%i");
+	_OutputStream.writeInteger(_VirtualMachine->daemonThreadCount, "%zu");
 	_OutputStream.writeCharacters("\n");
+#if JAVA_SPEC_VERSION >= 21
+	{
+		VThreadCounts vtc(_VirtualMachine);
+		UDATA sink = 0;
+		bool countFaulted = J9PORT_SIG_EXCEPTION_OCCURRED == j9sig_protect(
+				protectedCountVirtualThreads, &vtc,
+				handlerCountVirtualThreads, NULL,
+				J9PORT_SIG_FLAG_SIGALLSYNC | J9PORT_SIG_FLAG_MAY_RETURN,
+				&sink);
+		_OutputStream.writeCharacters(
+			"2XMVIRTUALLIVE     Current live virtual threads: ");
+		if (countFaulted) {
+			_OutputStream.writeCharacters("unavailable\n");
+		} else {
+			_OutputStream.writeInteger(vtc.liveCount, "%zu");
+			_OutputStream.writeCharacters("\n");
+		}
+		_OutputStream.writeCharacters(
+			"2XMVIRTUALMOUNTED  Current mounted virtual threads: ");
+		if (countFaulted) {
+			_OutputStream.writeCharacters("unavailable\n");
+		} else {
+			_OutputStream.writeInteger(vtc.mountedCount, "%zu");
+			_OutputStream.writeCharacters("\n");
+		}
+	}
+#endif /* JAVA_SPEC_VERSION >= 21 */
 
 #if !defined(OSX)
 	/* if thread preempt is enabled, and we have the lock, then collect the native stacks */
@@ -2913,6 +2982,145 @@ JavaCoreDumpWriter::writeHookSection(void)
 
 	/* Write the section trailer */
 	_OutputStream.writeCharacters("NULL           ------------------------------------------------------------------------\n");
+}
+
+void
+JavaCoreDumpWriter::writeMemoryDisclaimInfoSection(void)
+{
+#if defined(LINUX)
+	J9JITConfig *jitConfig = _VirtualMachine->jitConfig;
+	if (NULL == jitConfig) {
+		return;
+	}
+
+	J9JITMemDisclaimInfo &info = jitConfig->memDisclaimInfo;
+
+	_OutputStream.writeCharacters("0SECTION       Memory disclaim subcomponent dump routine\n");
+	_OutputStream.writeCharacters("NULL           ------------------------------------------------------------------------\n");
+	_OutputStream.writeCharacters("1CIDISCLSUBS   Disclaim subsystem status\n");
+	_OutputStream.writeCharacters("NULL           ------------------------------------------------------------------------\n");
+	_OutputStream.writeCharacters("2CIDISCLDATA   Data cache disclaim:               ");
+	_OutputStream.writeCharacters(info.dataCacheDisclaimEnabled ? "enabled\n" : "disabled\n");
+	_OutputStream.writeCharacters("2CIDISCLIPRO   IProfiler data disclaim:           ");
+	_OutputStream.writeCharacters(info.iProfilerDisclaimEnabled ? "enabled\n" : "disabled\n");
+	_OutputStream.writeCharacters("2CIDISCLRTAM   Runtime assumption disclaim:       ");
+	_OutputStream.writeCharacters(info.runtimeAssumptionDisclaimEnabled ? "enabled\n" : "disabled\n");
+	_OutputStream.writeCharacters("2CIDISCLCODE   Code cache disclaim:               ");
+	_OutputStream.writeCharacters(info.codeCacheDisclaimEnabled ? "enabled\n" : "disabled\n");
+	_OutputStream.writeCharacters("2CIDISCLAOTC   AOT code cache disclaim:           ");
+	_OutputStream.writeCharacters(info.AOTCodeCacheDisclaimEnabled ? "enabled\n" : "disabled\n");
+	_OutputStream.writeCharacters("2CIDISCLSCC    Shared class cache disclaim:       ");
+	_OutputStream.writeCharacters(info.sccDisclaimEnabled ? "enabled\n" : "disabled\n");
+	_OutputStream.writeCharacters("NULL           ------------------------------------------------------------------------\n");
+
+	bool memDis = info.dataCacheDisclaimEnabled || info.iProfilerDisclaimEnabled || info.runtimeAssumptionDisclaimEnabled
+		|| info.codeCacheDisclaimEnabled || info.sccDisclaimEnabled;
+
+	if (memDis) {
+		if (info.disclaimOnSwap) {
+			_OutputStream.writeCharacters("1CIDISCLBMED   Disclaim backing medium:           swap\n");
+		} else if (info.disclaimOnFile) {
+			_OutputStream.writeCharacters("1CIDISCLBMED   Disclaim backing medium:           file\n");
+			_OutputStream.writeCharacters("2CIDISCLBDIR   Backing directory:                 ");
+			_OutputStream.writeCharacters((NULL == info.disclaimDir) ? "(none)" : info.disclaimDir);
+			_OutputStream.writeCharacters("\n");
+		}
+		_OutputStream.writeCharacters("NULL           ------------------------------------------------------------------------\n");
+
+		OMRPORT_ACCESS_FROM_J9PORT(_PortLibrary);
+		const char *sccDevice = NULL;
+		if (info.sccDisclaimEnabled
+			&& (NULL != info.disclaimDir)
+			&& (NULL != info.sccDisclaimDir)
+			&& (0 != strcmp(info.disclaimDir, info.sccDisclaimDir))
+		) {
+			_OutputStream.writeCharacters("1CIDISCLBMED   SCC disclaim backing medium:       file\n");
+			_OutputStream.writeCharacters("2CIDISCLBDIR   Backing directory:                 ");
+			_OutputStream.writeCharacters(info.sccDisclaimDir);
+			_OutputStream.writeCharacters("\n");
+			_OutputStream.writeCharacters("NULL           ------------------------------------------------------------------------\n");
+			sccDevice = omrsysinfo_get_block_device_for_path(info.sccDisclaimDir);
+		}
+
+		const char *device = NULL;
+		if (info.disclaimOnSwap) {
+			device = omrsysinfo_get_block_device_for_swap();
+		} else if (info.disclaimOnFile && (NULL != info.disclaimDir)) {
+			device = omrsysinfo_get_block_device_for_path(info.disclaimDir);
+		}
+
+		if (NULL != device) {
+			_OutputStream.writeCharacters("1CIDISCLDEV    Backing device I/O statistics\n");
+			_OutputStream.writeCharacters("NULL           ------------------------------------------------------------------------\n");
+			_OutputStream.writeCharacters("2CIDISCLDEVN   Device name:                       ");
+			_OutputStream.writeCharacters(device);
+			_OutputStream.writeCharacters("\n");
+
+			OMRBlockDeviceStats devStats;
+			if (0 == omrsysinfo_get_block_device_stats(device, &devStats)) {
+				_OutputStream.writeCharacters("2CIDISCLRDIO   Read I/Os:                         ");
+				_OutputStream.writeInteger64(devStats.rdIos, "%llu\n");
+				_OutputStream.writeCharacters("2CIDISCLRDTK   Read ticks (ms):                   ");
+				_OutputStream.writeInteger64(devStats.rdTicksMs, "%llu\n");
+				_OutputStream.writeCharacters("2CIDISCLWRIO   Write I/Os:                        ");
+				_OutputStream.writeInteger64(devStats.wrIos, "%llu\n");
+				_OutputStream.writeCharacters("2CIDISCLWRTK   Write ticks (ms):                  ");
+				_OutputStream.writeInteger64(devStats.wrTicksMs, "%llu\n");
+				_OutputStream.writeCharacters("2CIDISCLIOFLT  I/Os in flight:                    ");
+				_OutputStream.writeInteger64(devStats.inFlight, "%llu\n");
+				_OutputStream.writeCharacters("2CIDISCLIOTK   I/O ticks (ms):                    ");
+				_OutputStream.writeInteger64(devStats.ioTicksMs, "%llu\n");
+
+				if ((0 < devStats.rdIos) || (0 < devStats.wrIos)) {
+					const double readWeight  = 3.0;
+					const double writeWeight = 1.0;
+					const double weightedOps  = (readWeight * devStats.rdIos) + (writeWeight * devStats.wrIos);
+					const double weightedTime = (readWeight * devStats.rdTicksMs) + (writeWeight * devStats.wrTicksMs);
+					const double latency = (weightedTime / weightedOps) * 1000.0;
+
+					_OutputStream.writeCharacters("2CIDISCLLAVG   Weighted average latency (us):     ");
+					_OutputStream.writeInteger64(latency, "%llu\n");
+				}
+			}
+			_OutputStream.writeCharacters("NULL           ------------------------------------------------------------------------\n");
+
+			if ((NULL != sccDevice) && (0 != strcmp(device, sccDevice))) {
+				_OutputStream.writeCharacters("1CIDISCLDEV    SCC backing device I/O statistics\n");
+				_OutputStream.writeCharacters("NULL           ------------------------------------------------------------------------\n");
+				_OutputStream.writeCharacters("2CIDISCLDEVN   Device name:                       ");
+				_OutputStream.writeCharacters(sccDevice);
+				_OutputStream.writeCharacters("\n");
+				OMRBlockDeviceStats sccDevStats;
+				if (0 == omrsysinfo_get_block_device_stats(sccDevice, &sccDevStats)) {
+					_OutputStream.writeCharacters("2CIDISCLRDIO   Read I/Os:                         ");
+					_OutputStream.writeInteger64(sccDevStats.rdIos, "%llu\n");
+					_OutputStream.writeCharacters("2CIDISCLRDTK   Read ticks (ms):                   ");
+					_OutputStream.writeInteger64(sccDevStats.rdTicksMs, "%llu\n");
+					_OutputStream.writeCharacters("2CIDISCLWRIO   Write I/Os:                        ");
+					_OutputStream.writeInteger64(sccDevStats.wrIos, "%llu\n");
+					_OutputStream.writeCharacters("2CIDISCLWRTK   Write ticks (ms):                  ");
+					_OutputStream.writeInteger64(sccDevStats.wrTicksMs, "%llu\n");
+					_OutputStream.writeCharacters("2CIDISCLIOFLT  I/Os in flight:                    ");
+					_OutputStream.writeInteger64(sccDevStats.inFlight, "%llu\n");
+					_OutputStream.writeCharacters("2CIDISCLIOTK   I/O ticks (ms):                    ");
+					_OutputStream.writeInteger64(sccDevStats.ioTicksMs, "%llu\n");
+
+					if ((0 < sccDevStats.rdIos) || (0 < sccDevStats.wrIos)) {
+						const double readWeight  = 3.0;
+						const double writeWeight = 1.0;
+						const double weightedOps  = (readWeight * sccDevStats.rdIos) + (writeWeight * sccDevStats.wrIos);
+						const double weightedTime = (readWeight * sccDevStats.rdTicksMs) + (writeWeight * sccDevStats.wrTicksMs);
+						const double latency = (weightedTime / weightedOps) * 1000.0;
+
+						_OutputStream.writeCharacters("2CIDISCLLAVG   Weighted average latency (us):     ");
+						_OutputStream.writeInteger64(latency, "%llu\n");
+					}
+				}
+				_OutputStream.writeCharacters("NULL           ------------------------------------------------------------------------\n");
+			}
+		}
+	}
+#endif /* defined(LINUX) */
 }
 
 #if defined(OMR_OPT_CUDA)
@@ -4347,7 +4555,17 @@ JavaCoreDumpWriter::writeMonitorObject(J9ThreadMonitor* monitor, j9object_t obj,
 
 	/* Skip monitor if not interesting */
 	if (((NULL != obj) || (NULL == lock->name)) && (NULL == owner) && (NULL == lockOwner) && (NULL == lock->waiting)) {
+#if JAVA_SPEC_VERSION < 24
 		return;
+#else /* JAVA_SPEC_VERSION < 24 */
+		/* Monitors with waiting virtual threads are still interesting. */
+		J9ObjectMonitor *objectMonitor = (NULL != obj) ? monitorTablePeek(_VirtualMachine, obj) : NULL;
+		if ((NULL == objectMonitor)
+			|| ((NULL == objectMonitor->waitingContinuations) && (0 == objectMonitor->virtualThreadWaitCount))
+		) {
+			return;
+		}
+#endif /* JAVA_SPEC_VERSION < 24 */
 	}
 
 	/* Describe the monitor */
@@ -4366,16 +4584,25 @@ JavaCoreDumpWriter::writeMonitorObject(J9ThreadMonitor* monitor, j9object_t obj,
 	/* Describe its owning thread */
 	bool inflated = J9_ARE_ANY_BITS_SET(lock->flags, J9THREAD_MONITOR_INFLATED);
 
+#if JAVA_SPEC_VERSION >= 24
 	if (IS_J9_OBJECT_MONITOR_OWNER_DETACHED(lockOwner)) {
-		if (inflated) {
-			_OutputStream.writeCharacters("owner \"");
+		_OutputStream.writeCharacters("owner \"");
+		/* Resolve the owning virtual thread name via the continuation's vthread reference. */
+		J9ObjectMonitor *objectMonitor = (NULL != obj) ? monitorTablePeek(_VirtualMachine, obj) : NULL;
+		if ((NULL == objectMonitor) || (NULL == objectMonitor->ownerContinuation)) {
+			_OutputStream.writeCharacters("<detached virtual thread>\"");
 		} else {
-			_OutputStream.writeCharacters("Flat locked by \"");
+			J9VMContinuation *ownerCont = objectMonitor->ownerContinuation;
+			writeContinuationName(ownerCont);
+			_OutputStream.writeCharacters("\" (J9VMContinuation:");
+			_OutputStream.writePointer(ownerCont);
+			_OutputStream.writeCharacters(")");
 		}
-		_OutputStream.writeCharacters("<detached virtual thread>");
 		_OutputStream.writeCharacters(", entry count ");
 		_OutputStream.writeInteger(count, "%zu");
-	} else if ((NULL != owner) || (NULL != lockOwner)) {
+	} else
+#endif /* JAVA_SPEC_VERSION >= 24 */
+	if ((NULL != owner) || (NULL != lockOwner)) {
 		if (inflated) {
 			_OutputStream.writeCharacters("owner \"");
 		} else {
@@ -4432,6 +4659,32 @@ JavaCoreDumpWriter::writeMonitorObject(J9ThreadMonitor* monitor, j9object_t obj,
 		threadIndex++;
 	}
 
+#if JAVA_SPEC_VERSION >= 24
+	if (NULL != obj) {
+		J9ObjectMonitor *objectMonitor = monitorTablePeek(_VirtualMachine, obj);
+		if (NULL != objectMonitor) {
+			/* Output virtual threads waiting to enter. */
+			J9VMContinuation *blockedCont = _VirtualMachine->blockedContinuations;
+			while (NULL != blockedCont) {
+				if (blockedCont->objectWaitMonitor == objectMonitor) {
+					if (0 == blockedThreadCount) {
+						_OutputStream.writeCharacters("3LKWAITERQ            Waiting to enter:\n");
+					}
+
+					_OutputStream.writeCharacters("3LKWAITER                \"");
+					writeContinuationName(blockedCont);
+					_OutputStream.writeCharacters("\" (J9VMContinuation:");
+					_OutputStream.writePointer(blockedCont);
+					_OutputStream.writeCharacters(")\n");
+
+					blockedThreadCount += 1;
+				}
+				blockedCont = blockedCont->nextWaitingContinuation;
+			}
+		}
+	}
+#endif /* JAVA_SPEC_VERSION >= 24 */
+
 	threadIndex = 0;
 	int waitingThreadCount = 0;
 
@@ -4451,10 +4704,34 @@ JavaCoreDumpWriter::writeMonitorObject(J9ThreadMonitor* monitor, j9object_t obj,
 				_OutputStream.writePointer(walkThread);
 				_OutputStream.writeCharacters(")\n");
 
-				waitingThreadCount++;
+				waitingThreadCount += 1;
 		}
 		threadIndex++;
 	}
+
+#if JAVA_SPEC_VERSION >= 24
+	if (NULL != obj) {
+		J9ObjectMonitor *objectMonitor = monitorTablePeek(_VirtualMachine, obj);
+		if (NULL != objectMonitor) {
+			/* Output virtual threads waiting to be notified. */
+			J9VMContinuation *waitingCont = objectMonitor->waitingContinuations;
+			while (NULL != waitingCont) {
+				if (0 == waitingThreadCount) {
+					_OutputStream.writeCharacters("3LKNOTIFYQ            Waiting to be notified:\n");
+				}
+
+				_OutputStream.writeCharacters("3LKWAITNOTIFY            \"");
+				writeContinuationName(waitingCont);
+				_OutputStream.writeCharacters("\" (J9VMContinuation:");
+				_OutputStream.writePointer(waitingCont);
+				_OutputStream.writeCharacters(")\n");
+
+				waitingThreadCount += 1;
+				waitingCont = waitingCont->nextWaitingContinuation;
+			}
+		}
+	}
+#endif /* JAVA_SPEC_VERSION >= 24 */
 }
 
 /**************************************************************************************************/
@@ -4911,6 +5188,34 @@ JavaCoreDumpWriter::writeThreadName(J9VMThread* vmThread)
 		_OutputStream.writeCharacters("[osthread]");
 	}
 }
+
+#if JAVA_SPEC_VERSION >= 24
+/**************************************************************************************************/
+/*                                                                                                */
+/* JavaCoreDumpWriter::writeContinuationName() method implementation                              */
+/*                                                                                                */
+/**************************************************************************************************/
+void
+JavaCoreDumpWriter::writeContinuationName(J9VMContinuation *continuation)
+{
+	if (NULL == continuation) {
+		_OutputStream.writeCharacters("<unknown virtual thread>");
+	} else if (NULL == continuation->vthread) {
+		_OutputStream.writeCharacters("<dead virtual thread>");
+	} else {
+		J9VMThread *vmThread = _Context->onThread;
+		j9object_t nameObject = J9VMJAVALANGTHREAD_NAME(vmThread, continuation->vthread);
+		char *vthreadName = getVMThreadNameFromString(vmThread, nameObject);
+		if (NULL == vthreadName) {
+			_OutputStream.writeCharacters("<name unavailable>");
+		} else {
+			PORT_ACCESS_FROM_PORT(_PortLibrary);
+			_OutputStream.writeCharacters(vthreadName);
+			j9mem_free_memory(vthreadName);
+		}
+	}
+}
+#endif /* JAVA_SPEC_VERSION >= 24 */
 
 /**************************************************************************************************/
 /*                                                                                                */
@@ -6049,22 +6354,91 @@ regionIteratorCallback(J9JavaVM* virtualMachine, J9MM_IterateRegionDescriptor* r
 }
 
 #if JAVA_SPEC_VERSION >= 21
+/*
+ * Counting callback for j9mm_iterate_all_continuation_objects().
+ * userData points to a VThreadCounts struct.
+ * Increments liveCount for every vthread whose Continuation object represents
+ * a live (started but not terminated) virtual thread, including mounted ones.
+ */
+static jvmtiIterationControl
+countVThreadCallback(J9VMThread *vmThread, J9MM_IterateObjectDescriptor *object, void *userData)
+{
+	VThreadCounts *counts = (VThreadCounts *)userData;
+	j9object_t vthread = J9VMJDKINTERNALVMCONTINUATION_VTHREAD(vmThread, object->object);
+	if (NULL == vthread) {
+		return JVMTI_ITERATION_CONTINUE;
+	}
+	J9VMContinuation *continuation = J9VMJDKINTERNALVMCONTINUATION_VMREF(vmThread, object->object);
+	if (NULL != continuation) {
+		/* Has a J9VMContinuation: the vthread has been mounted at some point and is live. */
+		counts->liveCount += 1;
+	} else {
+		/* No J9VMContinuation: count states that represent a live vthread. */
+		jint state = J9VMJAVALANGVIRTUALTHREAD_STATE(vmThread, vthread);
+		switch (state & ~JVMTI_VTHREAD_STATE_SUSPENDED) {
+		case JVMTI_VTHREAD_STATE_NEW:
+		case JVMTI_VTHREAD_STATE_STARTED:
+		case JVMTI_VTHREAD_STATE_TERMINATED:
+			/* not yet running or already done - skip */
+			break;
+		default:
+			counts->liveCount += 1;
+			break;
+		}
+	}
+	return JVMTI_ITERATION_CONTINUE;
+}
+
+/*
+ * Compute current virtual thread counts by walking live data structures.
+ * liveCount = vthreads that are started but not yet terminated (mounted + unmounted).
+ * mountedCount = live vthreads currently mounted on a J9VMThread carrier.
+ * This is called during javacore generation.
+ */
+void
+VThreadCounts::count()
+{
+	PORT_ACCESS_FROM_JAVAVM(vm);
+
+	/* Count mounted vthreads via the J9VMThread list. */
+	J9VMThread *walkThread = J9_LINKED_LIST_START_DO(vm->mainThread);
+	while (NULL != walkThread) {
+		j9object_t threadObject = walkThread->threadObject;
+		if ((NULL != threadObject)
+			&& IS_JAVA_LANG_VIRTUALTHREAD(walkThread, threadObject)
+		) {
+			mountedCount += 1;
+		}
+		walkThread = J9_LINKED_LIST_NEXT_DO(vm->mainThread, walkThread);
+	}
+
+	/* Count all live vthreads (mounted + unmounted) via the continuation heap iterator.
+	 * Mounted vthreads are included here; liveCount will be >= mountedCount.
+	 */
+	vm->memoryManagerFunctions->j9mm_iterate_all_continuation_objects(
+			vm->mainThread, PORTLIB, 0, countVThreadCallback, this);
+}
+
 static jvmtiIterationControl
 continuationIteratorCallback(J9VMThread *vmThread, J9MM_IterateObjectDescriptor *object, void *userData)
 {
+	JavaCoreDumpWriter *jcw = (JavaCoreDumpWriter *)userData;
+	PORT_ACCESS_FROM_PORT(jcw->_PortLibrary);
+	j9object_t vthread = J9VMJDKINTERNALVMCONTINUATION_VTHREAD(vmThread, object->object);
+	if (NULL == vthread) {
+		return JVMTI_ITERATION_CONTINUE;
+	}
+	j9object_t nameObject = J9VMJAVALANGTHREAD_NAME(vmThread, vthread);
+	char *threadName = getVMThreadNameFromString(vmThread, nameObject);
 	J9VMContinuation *continuation = J9VMJDKINTERNALVMCONTINUATION_VMREF(vmThread, object->object);
+
 	if (NULL != continuation) {
-		PORT_ACCESS_FROM_VMC(vmThread);
-		JavaCoreDumpWriter *jcw = (JavaCoreDumpWriter *)userData;
-		j9object_t vthread = J9VMJDKINTERNALVMCONTINUATION_VTHREAD(vmThread, object->object);
 		j9object_t threadObj = vthread;
 		ContinuationState continuationState = *VM_ContinuationHelpers::getContinuationStateAddress(vmThread, object->object);
 		BOOLEAN isMounted = VM_ContinuationHelpers::isFullyMounted(continuationState);
 		if (isMounted) {
 			threadObj = J9VMJAVALANGVIRTUALTHREAD_CARRIERTHREAD(vmThread, vthread);
 		}
-		j9object_t nameObject = J9VMJAVALANGTHREAD_NAME(vmThread, threadObj);
-		char *threadName = getVMThreadNameFromString(vmThread, nameObject);
 		/* Write the first thread descriptor word. */
 		jcw->_OutputStream.writeCharacters("3XMVTHDINFO        \"");
 		jcw->_OutputStream.writeCharacters(threadName);
@@ -6082,7 +6456,6 @@ continuationIteratorCallback(J9VMThread *vmThread, J9MM_IterateObjectDescriptor 
 			jcw->_OutputStream.writeCharacters("Virtual");
 		}
 		jcw->_OutputStream.writeCharacters("\n");
-		j9mem_free_memory(threadName);
 
 		J9StackWalkState walkState;
 		struct walkClosure closure;
@@ -6104,8 +6477,27 @@ continuationIteratorCallback(J9VMThread *vmThread, J9MM_IterateObjectDescriptor 
 		walkState.userData1 = (void *)jcw;
 		walkState.userData2 = &depth; /* Use this for a depth count. */
 		walkState.frameWalkFunction = writeFrameCallBack;
+#if JAVA_SPEC_VERSION >= 24
+		/* Gather owned monitor information from the continuation so writeFrame
+		 * can include the monitors associated with the correct stack frames.
+		 */
+		J9ObjectMonitorInfo monitorInfos[JavaCoreDumpWriter::_MaximumMonitorInfosPerThread];
+		IDATA monitorCount = 0;
+		memset(monitorInfos, 0, sizeof(monitorInfos));
+		{
+			struct walkClosure monitorClosure;
+			void *monitorArgs[] = { &stackThread, monitorInfos, &monitorCount };
+			monitorClosure.jcw = jcw;
+			monitorClosure.state = monitorArgs;
+			j9sig_protect(protectedGetOwnedObjectMonitors, &monitorClosure, handlerGetOwnedObjectMonitors, jcw,
+					J9PORT_SIG_FLAG_SIGALLSYNC | J9PORT_SIG_FLAG_MAY_RETURN, &sink);
+		}
+		walkState.userData3 = monitorInfos;
+		walkState.userData4 = (void *)monitorCount;
+#else /* JAVA_SPEC_VERSION >= 24 */
 		walkState.userData3 = NULL;
 		walkState.userData4 = 0;
+#endif /* JAVA_SPEC_VERSION >= 24 */
 
 		closure.jcw = jcw;
 		closure.state = &walkState;
@@ -6113,7 +6505,29 @@ continuationIteratorCallback(J9VMThread *vmThread, J9MM_IterateObjectDescriptor 
 			jcw->_OutputStream.writeCharacters("3XMTHREADINFO3           No Java callstack associated with this thread\n");
 		}
 		jcw->_OutputStream.writeCharacters("NULL\n");
+	} else {
+		/* The vthread has no J9VMContinuation. Skip states in which the vthread
+		 * has never been mounted and is not waiting to run (NEW, STARTED, TERMINATED).
+		 * Report all other states, including SUSPENDED variants.
+		 */
+		jint state = J9VMJAVALANGVIRTUALTHREAD_STATE(vmThread, vthread);
+		switch (state & ~JVMTI_VTHREAD_STATE_SUSPENDED) {
+		case JVMTI_VTHREAD_STATE_NEW:
+		case JVMTI_VTHREAD_STATE_STARTED:
+		case JVMTI_VTHREAD_STATE_TERMINATED:
+			/* skip */
+			break;
+		default:
+			jcw->_OutputStream.writeCharacters("3XMVTHDINFO        \"");
+			jcw->_OutputStream.writeCharacters(threadName);
+			jcw->_OutputStream.writeCharacters("\" J9VMContinuation:0x0, java/lang/Thread:");
+			jcw->_OutputStream.writePointer(vthread);
+			jcw->_OutputStream.writeCharacters("\n3XMVTHDINFO1             Type: Virtual (not yet mounted)\n");
+			jcw->_OutputStream.writeCharacters("NULL\n");
+			break;
+		}
 	}
+	j9mem_free_memory(threadName);
 
 	return JVMTI_ITERATION_CONTINUE;
 }
@@ -6339,6 +6753,26 @@ protectedWriteThreadsUsageSummary(struct J9PortLibrary *portLibrary, void *args)
 }
 
 #if JAVA_SPEC_VERSION >= 21
+/**
+ * Wrapper function for VThreadCounts::count().
+ * @param portLibrary[in] pointer to the port library
+ * @param args[in,out] pointer to a VThreadCounts struct to populate
+ * @return 0
+ */
+static UDATA
+protectedCountVirtualThreads(struct J9PortLibrary *portLibrary, void *args)
+{
+	VThreadCounts *vtc = (VThreadCounts *)args;
+	vtc->count();
+	return 0;
+}
+
+static UDATA
+handlerCountVirtualThreads(struct J9PortLibrary *portLibrary, U_32 gpType, void *gpInfo, void *userData)
+{
+	return J9PORT_SIG_EXCEPTION_RETURN;
+}
+
 /**
  * Wrapper function for writeUnmountedThreads.
  * If the call to writeUnmountedThreads fails, handlerWriteUnmountedThreads

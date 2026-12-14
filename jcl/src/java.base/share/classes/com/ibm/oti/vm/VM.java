@@ -675,8 +675,19 @@ public static Properties internalGetProperties() {
 }
 
 /*[IF JFR_SUPPORT]*/
-
+/**
+ * Check if the JFR support is enabled with either V1 or V2 implementation.
+ *
+ * @return true if the JFR support is enabled, false otherwise
+ */
 public static native boolean isJFREnabled();
+
+/**
+ * Check if the JFR support with V2 implementation is enabled.
+ *
+ * @return true if the JFR V2 support is enabled, false otherwise
+ */
+public static native boolean isJFRV2SupportEnabled();
 
 /**
  * Check if a JFR recording has been started.
@@ -758,6 +769,17 @@ public static native boolean isStartFlightRecordingSpecified();
  * @return a Module which is the unnamed module for system loader
  */
 public static native Module getUnnamedModuleForSystemLoader();
+
+/**
+ * Native used to initialize internal JFR structures
+ */
+public static native void initializeInternalJFRStructures();
+
+/**
+ * Native used to unregister the JFR V2 hooks when jdk.jfr
+ * could not be made available.
+ */
+public static native void disableJFRV2Support();
 /*[ENDIF] JFR_SUPPORT */
 
 /*[IF JAVA_SPEC_VERSION >= 24]*/

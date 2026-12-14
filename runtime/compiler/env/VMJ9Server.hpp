@@ -133,7 +133,7 @@ public:
     virtual bool isJavaLangObject(TR_OpaqueClassBlock *clazz) override;
     virtual void *getMethods(TR_OpaqueClassBlock *clazz) override;
     virtual void getResolvedMethods(TR_Memory *trMemory, TR_OpaqueClassBlock *classPointer,
-        List<TR_ResolvedMethod> *resolvedMethodsInClass) override;
+        List<TR_ResolvedMethod> *resolvedMethodsInClass, const char *methodName = NULL) override;
     virtual bool isPrimitiveArray(TR_OpaqueClassBlock *clazz) override;
     virtual uint32_t getAllocationSize(TR::StaticSymbol *classSym, TR_OpaqueClassBlock *clazz) override;
     virtual TR_OpaqueClassBlock *getObjectClass(uintptr_t objectPointer) override;
@@ -141,7 +141,7 @@ public:
     virtual uintptr_t getStaticReferenceFieldAtAddress(uintptr_t fieldAddress) override;
     virtual TR::KnownObjectTable::ObjectInfo getObjClassInfoFromKnotIndexNoCaching(TR::Compilation *comp,
         TR::KnownObjectTable::Index knotIndex) override;
-    virtual bool stackWalkerMaySkipFrames(TR_OpaqueMethodBlock *method, TR_OpaqueClassBlock *clazz) override;
+    virtual TR_YesNoMaybe stackWalkerMaySkipFrames(TR_OpaqueMethodBlock *method, TR_OpaqueClassBlock *clazz) override;
     virtual bool hasFinalFieldsInClass(TR_OpaqueClassBlock *clazz) override;
     virtual const char *sampleSignature(TR_OpaqueMethodBlock *aMethod, char *buf, int32_t bufLen,
         TR_Memory *memory) override;
@@ -255,7 +255,7 @@ public:
     //   safe answer, might change in the future
     virtual bool instanceOfOrCheckCast(J9Class *instanceClass, J9Class *castClass) override;
     virtual bool instanceOfOrCheckCastNoCacheUpdate(J9Class *instanceClass, J9Class *castClass) override;
-    virtual bool transformJlrMethodInvoke(J9Method *callerMethod, J9Class *callerClass) override;
+    virtual TR_YesNoMaybe transformJlrMethodInvoke(J9Method *callerMethod, J9Class *callerClass) override;
     using TR_J9VM ::isAnonymousClass;
     virtual bool isAnonymousClass(TR_OpaqueClassBlock *j9clazz) override;
     virtual bool isHiddenClass(TR_OpaqueClassBlock *j9clazz) override;
@@ -315,10 +315,16 @@ public:
     virtual TR::KnownObjectTable::Index getMethodAccessorIndex(TR::Compilation *comp,
         TR::KnownObjectTable::Index methodIndex) override;
 #endif
+    virtual TR::KnownObjectTable::Index getFieldAccessorIndex(TR::Compilation *comp,
+        TR::KnownObjectTable::Index fieldIndex) override;
+    virtual LayoutByteOrder getLayoutByteOrder(TR::Compilation *comp, TR::KnownObjectTable::Index layoutIndex) override;
+    virtual int64_t getLayoutByteAlignment(TR::Compilation *comp, TR::KnownObjectTable::Index layoutIndex) override;
     virtual TR::KnownObjectTable::Index getMemberNameFieldKnotIndexFromMethodHandleKnotIndex(TR::Compilation *comp,
         TR::KnownObjectTable::Index mhIndex, const char *fieldName) override;
     virtual bool isMethodHandleExpectedType(TR::Compilation *comp, TR::KnownObjectTable::Index mhIndex,
         TR::KnownObjectTable::Index expectedTypeIndex) override;
+    virtual OMR::KnownObjectTable::Index getConvertedMethodHandle(TR::Compilation *comp,
+        TR::KnownObjectTable::Index mhIndex, TR::KnownObjectTable::Index desiredTypeIndex) override;
     virtual bool inSnapshotMode() override;
     virtual bool isSnapshotModeEnabled() override;
     virtual bool isPortableRestoreModeEnabled() override;
@@ -343,6 +349,9 @@ protected:
     void getResolvedMethodsAndMethods(TR_Memory *trMemory, TR_OpaqueClassBlock *classPointer,
         List<TR_ResolvedMethod> *resolvedMethodsInClass, J9Method **methods = NULL, uint32_t *numMethods = NULL,
         bool relocatable = false);
+    void getResolvedMethodsAndMethodsForName(TR_Memory *trMemory, TR_OpaqueClassBlock *classPointer,
+        List<TR_ResolvedMethod> *resolvedMethodsInClass, const char *methodName, bool relocatable = false);
+
     bool jitFieldsOrStaticsAreIdentical(TR_ResolvedMethod *method1, I_32 cpIndex1, TR_ResolvedMethod *method2,
         I_32 cpIndex2, int32_t isStatic);
 }; // class TR_J9ServerVM
@@ -423,7 +432,8 @@ public:
     virtual bool isStable(J9Class *fieldClass, int32_t cpIndex) override { return false; }
 
     virtual bool isClassVisible(TR_OpaqueClassBlock *sourceClass, TR_OpaqueClassBlock *destClass) override;
-    virtual bool stackWalkerMaySkipFrames(TR_OpaqueMethodBlock *method, TR_OpaqueClassBlock *methodClass) override;
+    virtual TR_YesNoMaybe stackWalkerMaySkipFrames(TR_OpaqueMethodBlock *method,
+        TR_OpaqueClassBlock *methodClass) override;
     virtual bool isMethodTracingEnabled(TR_OpaqueMethodBlock *method) override;
     virtual bool traceableMethodsCanBeInlined() override;
     virtual bool canMethodEnterEventBeHooked() override;
@@ -436,7 +446,8 @@ public:
         const char *sig, uint32_t sigLen, UDATA options) override;
     virtual TR_OpaqueClassBlock *getClassOfMethod(TR_OpaqueMethodBlock *method) override;
     virtual TR_OpaqueClassBlock *getSuperClass(TR_OpaqueClassBlock *classPointer) override;
-    virtual void getResolvedMethods(TR_Memory *, TR_OpaqueClassBlock *, List<TR_ResolvedMethod> *) override;
+    virtual void getResolvedMethods(TR_Memory *, TR_OpaqueClassBlock *, List<TR_ResolvedMethod> *,
+        const char *methodName = NULL) override;
     virtual TR_ResolvedMethod *getResolvedMethodForNameAndSignature(TR_Memory *trMemory,
         TR_OpaqueClassBlock *classPointer, const char *methodName, const char *signature) override;
     virtual bool isClassLibraryMethod(TR_OpaqueMethodBlock *method, bool vettedForAOT = false) override;

@@ -198,6 +198,14 @@ Java_com_ibm_oti_vm_VM_isJFREnabled(JNIEnv *env, jclass unused)
 }
 
 jboolean JNICALL
+Java_com_ibm_oti_vm_VM_isJFRV2SupportEnabled(JNIEnv *env, jclass unused)
+{
+	J9JavaVM *vm = ((J9VMThread*)env)->javaVM;
+
+	return vm->internalVMFunctions->isJFRV2SupportEnabled(vm) ? JNI_TRUE : JNI_FALSE;
+}
+
+jboolean JNICALL
 Java_com_ibm_oti_vm_VM_isJFRRecordingStarted(JNIEnv *env, jclass unused)
 {
 	J9JavaVM *vm = ((J9VMThread *)env)->javaVM;
@@ -215,7 +223,7 @@ Java_com_ibm_oti_vm_VM_jfrDump(JNIEnv *env, jclass unused)
 	vmFuncs->internalEnterVMFromJNI(currentThread);
 	vmFuncs->acquireExclusiveVMAccess(currentThread);
 
-	vmFuncs->jfrDump(currentThread, FALSE);
+	vmFuncs->jfrDump(currentThread, TRUE);
 
 	vmFuncs->releaseExclusiveVMAccess(currentThread);
 	vmFuncs->internalExitVMToJNI(currentThread);
@@ -254,7 +262,9 @@ Java_com_ibm_oti_vm_VM_startJFR(JNIEnv *env, jclass unused)
 
 	if (!vmFuncs->isJFRRecordingStarted(vm)) {
 		/* this is to initalize JFR late after VM startup */
-		rc = vmFuncs->initializeJFR(vm, TRUE);
+		vmFuncs->internalEnterVMFromJNI(currentThread);
+		rc = vmFuncs->initializeJFR(vm);
+		vmFuncs->internalExitVMToJNI(currentThread);
 	}
 
 	return rc;

@@ -47,20 +47,22 @@ public class GetNativeDirectory
 
 	public static String getOSShortName()
 	{
-		// get the osName and make it lowercase
-		String osName = System.getProperty("os.name").toLowerCase();
+		// get the os name
+		String osName = System.getProperty("os.name");
 
-		// set the shortname to the osName if the current system is AIX this is all that is needed
+		// default the shortname to the osName
 		String osShortName = osName;
 
-		// if we are on z/OS remove the slash
-		if (osName.equals("z/os")) {
-			osShortName = "zos";
-		}
-
-		// if we are on a Windows machine use win as the shortname
-		if (osName.length() >= 6 && osName.substring(0, 6).equals("window")) {
+		if (osName.equals("AIX")) {
+			osShortName = "aix";
+		} else if (osName.equals("Linux")) {
+			osShortName = "linux";
+		} else if (osName.equals("Mac OS X")) {
+			osShortName = "mac";
+		} else if (osName.startsWith("Windows")) {
 			osShortName = "win";
+		} else if (osName.equals("z/OS")) {
+			osShortName = "zos";
 		}
 
 		return osShortName;
@@ -73,25 +75,18 @@ public class GetNativeDirectory
 		String osArch = System.getProperty("os.arch");
 
 		// if the current system is a 390 machine use 390 as the osArch
-		if (osArch.length() >= 4 && osArch.substring(0, 4).equals("s390")) {
+		if (osArch.startsWith("s390")) {
 			osArch = "390";
 		}
 
 		// if the current system is AMD64 use x86 as the osArch
-		else if (osArch.equals("amd64")) {
+		else if (osArch.equals("amd64") || osArch.equals("x86_64")) {
 			osArch = "x86";
 		}
 
 		// if the current system is PPC64 use ppc as the osArch
 		else if (osArch.equals("ppc64")) {
 			osArch = "ppc";
-		}
-
-		// if the current system is i?86 where ? is a digit use x86
-		else if (osArch.length() == 4 && osArch.charAt(0) == 'i'
-				&& Character.isDigit(osArch.charAt(1))
-				&& osArch.substring(2).equals("86")) {
-			osArch = "x86";
 		}
 
 		return osArch;

@@ -1664,6 +1664,9 @@ JVM_IsSupportedJNIVersion(jint version)
 #if JAVA_SPEC_VERSION >= 24
 	case JNI_VERSION_24:
 #endif /* JAVA_SPEC_VERSION >= 24 */
+#if JAVA_SPEC_VERSION >= 28
+	case JNI_VERSION_28:
+#endif /* JAVA_SPEC_VERSION >= 28 */
 		return JNI_TRUE;
 
 	default:
@@ -2728,13 +2731,6 @@ jobject JNICALL
 JVM_DefineClassWithSourceCond(jint arg0, jint arg1, jint arg2, jint arg3, jint arg4, jint arg5, jint arg6, jint arg7)
 {
 	assert(!"JVM_DefineClassWithSourceCond() stubbed!");
-	return NULL;
-}
-
-jobject JNICALL
-JVM_EnqueueOperation(jint arg0, jint arg1, jint arg2, jint arg3, jint arg4)
-{
-	assert(!"A HotSpot VM Attach API is attempting to connect to an OpenJ9 VM. This is not supported.");
 	return NULL;
 }
 

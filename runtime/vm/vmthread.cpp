@@ -461,7 +461,7 @@ void threadCleanup(J9VMThread * vmThread, UDATA forkedByVM)
 		/* Safe to call this whether handleUncaughtException clears the exception or not */
 		internalExceptionDescribe(vmThread);
 	}
-	VM_VMHelpers::setThreadState(vmThread, J9VMTHREAD_STATE_DEAD);
+	VM_VMHelpers::setThreadStateNoSave(vmThread, J9VMTHREAD_STATE_DEAD);
 	releaseVMAccess(vmThread);
 
 	/* Mark this thread as dead */
@@ -489,6 +489,11 @@ void threadCleanup(J9VMThread * vmThread, UDATA forkedByVM)
 	/* Do the java dance to indicate thread death */
 	acquireVMAccess(vmThread);
 	cleanUpAttachedThread(vmThread);
+#if defined(J9VM_OPT_JFR)
+	/* Delete the EventWriter global ref while VM access is still held. */
+	vm->internalVMFunctions->j9jni_deleteGlobalRef((JNIEnv *)vmThread, vmThread->eventWriterRef, FALSE);
+	vmThread->eventWriterRef = NULL;
+#endif /* defined(J9VM_OPT_JFR) */
 	releaseVMAccess(vmThread);
 
 #if defined(OMR_GC_CONCURRENT_SCAVENGER) && defined(J9VM_ARCH_S390)
@@ -762,6 +767,16 @@ threadParseArguments(J9JavaVM *vm, char *optArg)
 	**(UDATA **)omrthread_global("parkSleepCpuUtilThreshold") = 100;
 	**(UDATA **)omrthread_global("parkSleepTime") = 0;
 #endif /* defined(J9VM_ARCH_POWER) */
+
+#if defined(J9VM_ARCH_X86)
+	**(UDATA **)omrthread_global("yieldAlgorithm") = J9THREAD_LIB_YIELD_ALGORITHM_CONSTANT_USLEEP_WITH_CUTOFF;
+	**(UDATA **)omrthread_global("yieldUsleepMultiplier") = 1;
+	**(UDATA **)omrthread_global("yieldSleepCpuUtilThreshold") = 98;
+#elif defined(J9VM_ARCH_S390) /* defined(OMR_ARCH_X86) */
+	**(UDATA **)omrthread_global("yieldAlgorithm") = J9THREAD_LIB_YIELD_ALGORITHM_CONSTANT_USLEEP_WITH_CUTOFF;
+	**(UDATA **)omrthread_global("yieldUsleepMultiplier") = 1;
+	**(UDATA **)omrthread_global("yieldSleepCpuUtilThreshold") = 70;
+#endif
 
 	vm->cpuUtilCacheInterval = 5;
 #endif /* defined(OMR_THR_YIELD_ALG) */
@@ -1387,6 +1402,15 @@ threadParseArguments(J9JavaVM *vm, char *optArg)
 			**(UDATA **)omrthread_global("parkSleepCpuUtilThreshold") = threshold;
 			continue;
 		}
+
+		if (try_scan(&scan_start, "yieldSleepCpuUtilThreshold=")) {
+			UDATA threshold = 0;
+			if (scan_udata(&scan_start, &threshold)) {
+				goto _error;
+			}
+			**(UDATA **)omrthread_global("yieldSleepCpuUtilThreshold") = threshold;
+			continue;
+		}
 #endif /* defined(OMR_THR_YIELD_ALG) */
 
 		/* Couldn't find a match for arguments */
@@ -1570,18 +1594,10 @@ allocateJavaStack(J9JavaVM * vm, UDATA stackSize, J9JavaStack * previousStack)
 	 * Add one slot for possible double-slot alignment.
 	 * If stagger is in use, add the maximum stagger value to account for that alignment.
 	 */
-
-	mallocSize = J9_STACK_OVERFLOW_AND_HEADER_SIZE + (stackSize + sizeof(UDATA)) + vm->thrStaggerMax;
+	mallocSize = J9_STACK_OVERFLOW_AND_HEADER_SIZE + (stackSize + sizeof(UDATA)) + vm->thrStaggerMax + J9_EXTRA_STACK_SPACE_FOR_SIGNALS;
 	if (pageGuards) {
 		mallocSize += (pageSize * 2);
 	}
-#if defined(WIN32)
-	/* Extra space is needed for the XSAVE buffer when the processor has AMX capabilities. The amount
-	 * amount of space needed in XSAVE for AMX is 8K. TODO in the future we should detect AMX
-	 * capabilities and selectively increase the buffer size.
-	 */
-	mallocSize += 8 * 1024;
-#endif /* defined(WIN32) */
 
 	if (J9JAVAVM_COMPRESS_OBJECT_REFERENCES(vm)) {
 		stack = (J9JavaStack *)j9mem_allocate_memory32(mallocSize, OMRMEM_CATEGORY_THREADS_RUNTIME_STACK);
@@ -1619,7 +1635,7 @@ allocateJavaStack(J9JavaVM * vm, UDATA stackSize, J9JavaStack * previousStack)
 		UDATA end = 0;
 		UDATA stagger = vm->thrStagger;
 
-		end = ((UDATA) stack) + J9_STACK_OVERFLOW_AND_HEADER_SIZE + stackSize;
+		end = ((UDATA) stack) + J9_STACK_OVERFLOW_AND_HEADER_SIZE + stackSize + J9_EXTRA_STACK_SPACE_FOR_SIGNALS;
 		if (pageGuards) {
 			end += (pageSize * 2);
 		}

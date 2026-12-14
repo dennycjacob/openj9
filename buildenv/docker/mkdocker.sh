@@ -256,7 +256,7 @@ validate_options() {
     esac
   fi
 
-  all_versions="8 11 17 21 25 26 next"
+  all_versions="8 11 17 21 25 26 27 next"
   local -A known_version
   local version
   for version in $all_versions ; do
@@ -392,6 +392,7 @@ fi
   echo "    perl-IPC-Cmd \\" # required for openssl v3 compiles
   echo "    perl-libwww-perl \\"
   echo "    perl-Time-HiRes \\"
+  echo "    perl-Time-Piece \\" # required for openssl v3.5 compiles
   echo "    systemtap-devel \\"
   echo "    texinfo \\" # required to update make
   echo "    unzip \\"
@@ -447,10 +448,7 @@ fi
   echo " && unzip -q ant.zip -d /opt \\"
   echo " && ln -s apache-ant-$ant_version /opt/ant \\"
   echo " && ln -s /opt/ant/bin/ant /usr/bin/ant \\"
-  echo " && $wget_O ant-contrib.tar.gz https://sourceforge.net/projects/ant-contrib/files/ant-contrib/1.0b3/ant-contrib-1.0b3-bin.tar.gz \\"
-  echo " && tar -xzf ant-contrib.tar.gz \\"
-  echo " && mv ant-contrib/ant-contrib-1.0b3.jar /opt/ant/lib \\"
-  echo " && rm -rf ant-contrib ant.zip ant-contrib.tar.gz"
+  echo " && rm -f ant.zip"
   echo ""
   local git_version=2.5.3
   echo "# Install git."
@@ -483,9 +481,6 @@ if [ $arch = x86_64 ] ; then
   echo " && $wget_O gettext.tar.gz http://ftp.gnu.org/gnu/gettext/gettext-$gettext_version.tar.gz \\"
   echo " && tar -xzf gettext.tar.gz \\"
   echo " && cd gettext-$gettext_version \\"
-if [ $version != 6 ] ; then
-  echo " && ./autogen.sh --skip-gnulib \\"
-fi
   echo " && ./configure --disable-nls \\"
   echo " && make \\"
   echo " && make install \\"
@@ -538,7 +533,6 @@ if [ $version = 18.04 ] || [ $version = 20.04 ] ; then
 fi
   echo " && apt-get install -qq -y --no-install-recommends \\"
   echo "    ant \\"
-  echo "    ant-contrib \\"
   echo "    autoconf \\"
   echo "    build-essential \\"
   echo "    ca-certificates \\"
@@ -694,7 +688,7 @@ bootjdk_version() {
     26)
       echo 25
       ;;
-    next)
+    27 | next)
       echo 26
       ;;
     *)

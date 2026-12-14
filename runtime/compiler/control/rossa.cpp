@@ -136,10 +136,6 @@
 
 extern "C" int32_t encodeCount(int32_t count);
 
-extern "C" {
-struct J9RASdumpContext;
-}
-
 #if defined(TR_TARGET_X86) && defined(TR_HOST_32BIT)
 extern TR_X86CPUIDBuffer *queryX86TargetCPUID(void *javaVM);
 #endif
@@ -392,8 +388,8 @@ extern "C" IDATA j9jit_testarossa_err(struct J9JITConfig *jitConfig, J9VMThread 
             compInfo->getPersistentInfo()->setDisableFurtherCompilation(true);
             if (TR::Options::getCmdLineOptions()->getVerboseOption(TR_VerbosePerformance)) {
                 TR_VerboseLog::writeLineLocked(TR_Vlog_PERF,
-                    "t=%6u Disable further compilation due to OOM while creating an optimization plan",
-                    (uint32_t)compInfo->getPersistentInfo()->getElapsedTime());
+                    "t=%6llu Disable further compilation due to OOM while creating an optimization plan",
+                    (unsigned long long)compInfo->getPersistentInfo()->getElapsedTime());
             }
         }
     }
@@ -660,8 +656,8 @@ extern "C" void disableJit(J9JITConfig *jitConfig)
             persistentInfo->setLastTimeSamplerThreadWasSuspended(persistentInfo->getElapsedTime());
             if (TR::Options::getVerboseOption(TR_VerbosePerformance)) {
                 TR_VerboseLog::writeLineLocked(TR_Vlog_PERF,
-                    "t=%u\tSampling thread suspended and changed frequency to %d ms", persistentInfo->getElapsedTime(),
-                    jitConfig->samplingFrequency);
+                    "t=%llu\tSampling thread suspended and changed frequency to %d ms",
+                    (unsigned long long)persistentInfo->getElapsedTime(), jitConfig->samplingFrequency);
             }
         }
         // TODO: what are the implications of remaining in an appropriate JIT state?
@@ -712,8 +708,8 @@ extern "C" void enableJit(J9JITConfig *jitConfig)
             j9thread_interrupt(jitConfig->samplerThread); // interrupt the sampler to look at its new state
             if (TR::Options::getVerboseOption(TR_VerbosePerformance)) {
                 TR_VerboseLog::writeLineLocked(TR_Vlog_SAMPLING,
-                    "t=%u\tSampling thread interrupted and changed frequency to %d ms",
-                    persistentInfo->getElapsedTime(), jitConfig->samplingFrequency);
+                    "t=%llu\tSampling thread interrupted and changed frequency to %d ms",
+                    (unsigned long long)persistentInfo->getElapsedTime(), jitConfig->samplingFrequency);
             }
         }
 
@@ -1292,7 +1288,6 @@ extern "C" jint onLoadInternal(J9JavaVM *javaVM, J9JITConfig *jitConfig, char *x
         = (TR::CodeCacheManager *)j9mem_allocate_memory(sizeof(TR::CodeCacheManager), J9MEM_CATEGORY_JIT);
     if (codeCacheManager == NULL)
         return -1;
-    memset(codeCacheManager, 0, sizeof(TR::CodeCacheManager));
 
     // must initialize manager using the global (not thread specific) fe because current thread isn't guaranteed to live
     // longer than the manager

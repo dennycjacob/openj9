@@ -308,7 +308,10 @@ def fetchRef (REF1, REF2) {
 }
 
 def checkoutRef (REF) {
-    sh "git checkout refs/remotes/origin/${REF}"
+    // Remove git's index file, forcing all files to be checked out and
+    // encoded according to any .gitattributes files in the new branch,
+    // then "clean" to remove any unwanted files.
+    sh "rm -f .git/index && git checkout -f refs/remotes/origin/${REF} && git clean -fdx"
 }
 
 def build() {
@@ -584,7 +587,7 @@ def archive_diagnostics(javaVersionJdkImageDir = null) {
                         break;
                 }
                 dest = 'core' + '.' + filename + '.' + 'dmp'
-                fetchFile(src,dest)
+                fetchFile(src, dest)
             }
         }
         // Note: to preserve the files ACLs set _OS390_USTAR=Y env variable (see variable files)
@@ -858,7 +861,7 @@ def build_all() {
     stage ('Queue') {
         timeout(time: 10, unit: 'HOURS') {
             node("${NODE}") {
-                timeout(time: 5, unit: 'HOURS') {
+                timeout(time: 6, unit: 'HOURS') {
                     stage('Setup') {
                         if ("${DOCKER_IMAGE}") {
                             // TODO: Remove this workaround when https://github.com/adoptium/infrastructure/issues/3597 is resolved. Related: infra 9292.

@@ -244,29 +244,52 @@ findAndMatchStack (J9BytecodeVerificationData *verifyData, IDATA targetPC, IDATA
 #if defined(J9VM_OPT_VALHALLA_STRICT_FIELDS)
 		if (J9_CLASSFILE_OR_ROMCLASS_SUPPORTS_STRICT_FIELDS(verifyData->romClass)
 			&& liveStack->uninitializedThis
-			&& (hashTableGetCount(verifyData->strictFields) > 0)
-			&& (hashTableGetCount(verifyData->earlyLarvalFrames) > 0)
+			&& ((hashTableGetCount(verifyData->strictFields) > 0) || (hashTableGetCount(verifyData->earlyLarvalFrames) > 0))
 		) {
-			J9EarlyLarvalFrame query = {0};
-			query.baseFramePC = targetPC;
-			J9EarlyLarvalFrame *earlyLarvalFrame = hashTableFind(verifyData->earlyLarvalFrames, &query);
-			if (NULL == earlyLarvalFrame) {
-				earlyLarvalFrame = verifyData->earlyLarvalFramePrevious;
-			} else {
-				verifyData->earlyLarvalFramePrevious = earlyLarvalFrame;
+			J9EarlyLarvalFrame *earlyLarvalFrame = NULL;
+			BOOLEAN allFieldsUnset = TRUE;
+
+			if (hashTableGetCount(verifyData->earlyLarvalFrames) > 0) {
+				J9EarlyLarvalFrame query = {0};
+				query.baseFramePC = targetPC;
+				earlyLarvalFrame = hashTableFind(verifyData->earlyLarvalFrames, &query);
+				if (NULL != earlyLarvalFrame) {
+					allFieldsUnset = FALSE;
+				} else if (targetStack->uninitializedThis) {
+					/* When a restricted (uninitializedThis is true) frame has no
+					 * explicit early_larval wrapper the unset fields are inferred as:
+					 * - if the previous frame was restricted, the unset fields are
+					 * the same as the unset fields of the previous frame
+					 * - otherwise the list of unset fields is empty
+					 */
+					UDATA previousIndex = stackIndex;
+
+					for (; previousIndex > 0; previousIndex--) {
+						J9BranchTargetStack *previousStack = BCV_INDEX_STACK(previousIndex - 1);
+						if (!previousStack->uninitializedThis) {
+							/* Predecessor is not restricted: inferred unset field list is empty (all fields set). */
+							allFieldsUnset = FALSE;
+							break;
+						}
+						J9EarlyLarvalFrame previousQuery = {0};
+						previousQuery.baseFramePC = previousStack->pc;
+						earlyLarvalFrame = hashTableFind(verifyData->earlyLarvalFrames, &previousQuery);
+						if (NULL != earlyLarvalFrame) {
+							allFieldsUnset = FALSE;
+							break;
+						}
+					}
+				}
 			}
 
 			if (NULL != earlyLarvalFrame) {
-				J9ROMClass *romClass = verifyData->romClass;
-				J9ROMConstantPoolItem *constantPool = J9_ROM_CP_FROM_ROM_CLASS(romClass);
 				U_16 unsetFieldIndex = 0;
-				J9StrictFieldEntry *entry = NULL;
 				/* Mark each strict field that is in the target frame unset field list as referenced. */
 				for (; unsetFieldIndex < earlyLarvalFrame->numberOfUnsetFields; unsetFieldIndex++) {
 					J9ROMNameAndSignature *nas = earlyLarvalFrame->unsetFieldNASList[unsetFieldIndex];
 					J9StrictFieldEntry query = {0};
 					query.nas = nas;
-					entry = hashTableFind(verifyData->strictFields, &query);
+					J9StrictFieldEntry *entry = hashTableFind(verifyData->strictFields, &query);
 					if (NULL == entry) {
 						verifyData->errorDetailCode = BCV_ERR_STRICT_FIELD_NOT_VALID;
 						rc = BCV_FAIL;
@@ -274,35 +297,33 @@ findAndMatchStack (J9BytecodeVerificationData *verifyData, IDATA targetPC, IDATA
 					}
 					entry->isReferenced = TRUE;
 				}
+			}
 
-				/* The unset fields list is used to track which fields are guaranteed to be
-				 * set. If a field appears in the list it is either unset or it might be
-				 * unset on this new branch.
-				 * For fields that are in the unset list make sure they are tracked as unset
-				 * so we can verify whether they will be set in the new path.
-				 * For fields that are not in the unset list make sure they were set, otherwise
-				 * throw an error.
-				*/
-				J9HashTableState hashTableState = {0};
-				entry = (J9StrictFieldEntry *)hashTableStartDo(verifyData->strictFields, &hashTableState);
-				while (NULL != entry) {
-					if (entry->isReferenced) {
-						if (entry->isSet) {
-							entry->isSet = FALSE;
-							verifyData->strictFieldsUnsetCount++;
-						}
-						/* Reset for the next stack map frame match. */
-						entry->isReferenced = FALSE;
-					} else {
-						if (!entry->isSet) {
-							verifyData->errorDetailCode = BCV_ERR_STRICT_FIELD_STACK_MAP_INCONSISTENT;
-							rc = BCV_FAIL;
-							goto exit;
-						}
+			/* The unset fields list is used to track which fields are guaranteed to be
+			 * set. If a field appears in the list it is either unset or it might be
+			 * unset on this new branch.
+			 * For fields that are in the unset list make sure they are tracked as unset
+			 * so we can verify whether they will be set in the new path.
+			 * For fields that are not in the unset list make sure they were set, otherwise
+			 * throw an error.
+			 */
+			J9HashTableState hashTableState = {0};
+			J9StrictFieldEntry *entry = (J9StrictFieldEntry *)hashTableStartDo(verifyData->strictFields, &hashTableState);
+			while (NULL != entry) {
+				if (allFieldsUnset || entry->isReferenced) {
+					if (entry->isSet) {
+						entry->isSet = FALSE;
+						verifyData->strictFieldsUnsetCount++;
 					}
-
-					entry = hashTableNextDo(&hashTableState);
+					/* Reset for the next stack map frame match. */
+					entry->isReferenced = FALSE;
+				} else if (!entry->isSet) {
+					verifyData->errorDetailCode = BCV_ERR_STRICT_FIELD_STACK_MAP_INCONSISTENT;
+					rc = BCV_FAIL;
+					goto exit;
 				}
+
+				entry = hashTableNextDo(&hashTableState);
 			}
 		}
 #endif /* defined(J9VM_OPT_VALHALLA_STRICT_FIELDS) */
@@ -1150,13 +1171,13 @@ _inconsistentStack2:
 							goto _inconsistentStack;
 						}
 					} else {
-#if defined(J9VM_OPT_VALHALLA_VALUE_TYPES)
+#if JAVA_SPEC_VERSION >= 27
 						if ((JBifacmpeq == bc) || (JBifacmpne == bc) || (JBifnonnull == bc) || (JBifnull == bc)) {
-							errorType = J9NLS_BCV_ERR_UNINITIALIZED_VALUE_OBJECT__ID;
-							storeVerifyErrorData(verifyData, (I_16)bc, (U_32)errorStackIndex, (UDATA)-1, (UDATA)-1, start);
-							goto _verifyError;
+							errorType = J9NLS_BCV_ERR_UNINITIALIZED_OBJECT__ID;
+							verboseErrorCode = BCV_ERR_ILLEGAL_WITH_UNINITIALIZED_OBJECT;
+							goto _miscError;
 						}
-#endif /* defined(J9VM_OPT_VALHALLA_VALUE_TYPES) */
+#endif /* JAVA_SPEC_VERSION >= 27 */
 					}
 				} else {
 					POP_TOS_INTEGER;
@@ -1505,13 +1526,6 @@ _illegalPrimitiveReturn:
 			if (BCV_ERR_INSUFFICIENT_MEMORY == reasonCode) {
 				goto _outOfMemoryError;
 			}
-#if defined(J9VM_OPT_VALHALLA_STRICT_FIELDS)
-			if (BCV_ERR_INVALID_USE_STRICT_INSTANCE_FIELDS == reasonCode) {
-				errorType = J9NLS_BCV_ERR_UNKNOWN_STRICT_FIELD__ID;
-				verboseErrorCode = BCV_ERR_INVALID_USE_STRICT_INSTANCE_FIELDS;
-				goto _miscError;
-			}
-#endif /* defined(J9VM_OPT_VALHALLA_STRICT_FIELDS) */
 			inconsistentStack |= (FALSE == rc);
 			if (inconsistentStack) {
 				constantPool = (J9ROMConstantPoolItem *) (romClass + 1);

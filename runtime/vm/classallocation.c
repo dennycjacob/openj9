@@ -223,6 +223,9 @@ allocateClassLoader(J9JavaVM *javaVM)
 				classLoader->flags |= J9CLASSLOADER_SHARED_CLASSES_ENABLED;
 				Trc_VM_allocateClassLoader_SetFlag(classLoader);
 			}
+#if defined(J9VM_OPT_JFR)
+			classLoader->classLoaderID = javaVM->classLoaderCount++;
+#endif /* defined(J9VM_OPT_JFR) */
 			TRIGGER_J9HOOK_VM_CLASS_LOADER_CREATED(javaVM->hookInterface, javaVM, classLoader);
 		}
 	}
@@ -232,6 +235,19 @@ allocateClassLoader(J9JavaVM *javaVM)
 	return classLoader;
 }
 
+#if defined(J9VM_OPT_JFR)
+static UDATA
+freeClassLoaderTypeIDs(void *entry, void *userData)
+{
+	J9JFRTypeID *tableEntry = (J9JFRTypeID *) entry;
+
+	if (tableEntry->free) {
+		PORT_ACCESS_FROM_JAVAVM((J9JavaVM *)userData);
+		j9mem_free_memory(tableEntry->className);
+	}
+	return FALSE;
+}
+#endif /* defined(J9VM_OPT_JFR) */
 
 void
 freeClassLoader(J9ClassLoader *classLoader, J9JavaVM *javaVM, J9VMThread *vmThread, UDATA needsFrameBuild)
@@ -323,6 +339,11 @@ freeClassLoader(J9ClassLoader *classLoader, J9JavaVM *javaVM, J9VMThread *vmThre
 		classLoader->outlivingLoaders = NULL;
 	}
 
+	if (NULL != classLoader->redefinedClasses) {
+		hashTableFree(classLoader->redefinedClasses);
+		classLoader->redefinedClasses = NULL;
+	}
+
 #ifdef J9VM_NEEDS_JNI_REDIRECTION
 	if (classLoader->jniRedirectionBlocks != NULL) {
 		J9JNIRedirectionBlock* block = classLoader->jniRedirectionBlocks;
@@ -346,8 +367,13 @@ freeClassLoader(J9ClassLoader *classLoader, J9JavaVM *javaVM, J9VMThread *vmThre
 			Assert_VM_mustHaveVMAccess(vmThread);
 		}
 
-		while (NULL != nativeLibrary) {
+		for (; NULL != nativeLibrary; nativeLibrary = pool_nextDo(&sharedLibrariesWalkState)) {
 			BOOLEAN unloadPerformed = FALSE;
+
+			if (NULL == nativeLibrary->send_lifecycle_event) {
+				/* Libraries loaded by jdk17+ are processed by the class library code. */
+				continue;
+			}
 
 			if (needsFrameBuild) {
 				/* equivalent builder code:
@@ -410,7 +436,6 @@ freeClassLoader(J9ClassLoader *classLoader, J9JavaVM *javaVM, J9VMThread *vmThre
 			}
 
 			(*nativeLibrary->close)(vmThread, nativeLibrary);
-			nativeLibrary = pool_nextDo(&sharedLibrariesWalkState);
 		}
 		/* Can't free the library names or the pool without holding the lock as another thread may be
 		 * trying to load a shared library at the same time this thread is unloading.  See
@@ -430,7 +455,7 @@ freeClassLoader(J9ClassLoader *classLoader, J9JavaVM *javaVM, J9VMThread *vmThre
 	}
 
 	if (NULL != classLoader->jniIDs) {
-		if (J9VM_SHOULD_CLEAR_JNIIDS_FOR_ASGCT(javaVM, classLoader)) {
+		if (J9VM_SHOULD_KEEP_JNIIDS(javaVM, classLoader)) {
 			pool_state idWalkState;
 			J9GenericJNIID *jniID = pool_startDo(classLoader->jniIDs, &idWalkState);
 
@@ -447,6 +472,13 @@ freeClassLoader(J9ClassLoader *classLoader, J9JavaVM *javaVM, J9VMThread *vmThre
 	if (NULL != classLoader->classHashTable) {
 		hashClassTableFree(classLoader);
 	}
+#if defined(J9VM_OPT_JFR)
+	if (NULL != classLoader->typeIDs) {
+		hashTableForEachDo(classLoader->typeIDs, freeClassLoaderTypeIDs, javaVM);
+		hashTableFree(classLoader->typeIDs);
+		classLoader->typeIDs = NULL;
+	}
+#endif /* defined(J9VM_OPT_JFR) */
 	if (NULL != classLoader->moduleExtraInfoHashTable) {
 		J9HashTableState moduleExtraInfoWalkState;
 

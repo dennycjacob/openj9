@@ -52,14 +52,6 @@
 #include "j9protos.h"
 #include "ut_j9bcu.h"
 
-#if defined(J9VM_OPT_VALHALLA_VALUE_TYPES)
-#define J9ROM_BUILDER_SHARE_PREVIEW_CLASS true
-#else /* defined(J9VM_OPT_VALHALLA_VALUE_TYPES) */
-#define J9ROM_BUILDER_SHARE_PREVIEW_CLASS false
-#endif /* defined(J9VM_OPT_VALHALLA_VALUE_TYPES) */
-
-#define J9ROM_BUILDER_SHARE_ENABLED_FOR_CLASS_VERSION(classfile) (J9_IS_CLASSFILE_OR_ROMCLASS_PREVIEW_VERSION(classfile) ? J9ROM_BUILDER_SHARE_PREVIEW_CLASS : true)
-
 static const UDATA INITIAL_CLASS_FILE_BUFFER_SIZE = 4096;
 static const UDATA INITIAL_BUFFER_MANAGER_SIZE = 32768 * 10;
 
@@ -141,10 +133,11 @@ j9bcutil_compareRomClass(
 		struct J9BytecodeVerificationData * verifyBuffers,
 		UDATA bctFlags,
 		UDATA bcuFlags,
-		J9ROMClass *romClass)
+		J9ROMClass *romClass,
+		UDATA availableOSStackSpace)
 {
 	ROMClassBuilder romClassBuilder(NULL, portLib, 0, NULL == verifyBuffers ? NULL : verifyBuffers->excludeAttribute, NULL == verifyBuffers ? NULL : j9bcv_verifyClassStructure);
-	ROMClassCreationContext context(portLib, classFileBytes, classFileSize, bctFlags, bcuFlags, romClass);
+	ROMClassCreationContext context(portLib, classFileBytes, classFileSize, bctFlags, bcuFlags, romClass, availableOSStackSpace);
 	return (IDATA)romClassBuilder.buildROMClass(&context);
 }
 #endif
@@ -164,12 +157,13 @@ j9bcutil_buildRomClassIntoBuffer(
 		UDATA lineNumberBufferSize,
 		U_8 * varInfoBuffer,
 		UDATA varInfoBufferSize,
-		U_8 ** classFileBufferPtr
+		U_8 ** classFileBufferPtr,
+		UDATA availableOSStackSpace
 )
 {
 	SuppliedBufferAllocationStrategy suppliedBufferAllocationStrategy(romSegment, romSegmentSize, lineNumberBuffer, lineNumberBufferSize, varInfoBuffer, varInfoBufferSize);
 	ROMClassBuilder romClassBuilder(NULL, portLib, 0, NULL == verifyBuffers ? NULL : verifyBuffers->excludeAttribute, NULL == verifyBuffers ? NULL : j9bcv_verifyClassStructure);
-	ROMClassCreationContext context(portLib, classFileBytes, classFileSize, bctFlags, bcuFlags, findClassFlags, &suppliedBufferAllocationStrategy);
+	ROMClassCreationContext context(portLib, classFileBytes, classFileSize, bctFlags, bcuFlags, findClassFlags, &suppliedBufferAllocationStrategy, availableOSStackSpace);
 	IDATA result = IDATA(romClassBuilder.buildROMClass(&context));
 	if (NULL != classFileBufferPtr) {
 		*classFileBufferPtr = romClassBuilder.releaseClassFileBuffer();
@@ -178,7 +172,7 @@ j9bcutil_buildRomClassIntoBuffer(
 }
 
 extern "C" IDATA
-j9bcutil_buildRomClass(J9LoadROMClassData *loadData, U_8 * intermediateData, UDATA intermediateDataLength, J9JavaVM *javaVM, UDATA bctFlags, UDATA classFileBytesReplaced, UDATA isIntermediateROMClass, J9TranslationLocalBuffer *localBuffer)
+j9bcutil_buildRomClass(J9LoadROMClassData *loadData, U_8 * intermediateData, UDATA intermediateDataLength, J9JavaVM *javaVM, UDATA bctFlags, UDATA classFileBytesReplaced, UDATA isIntermediateROMClass, J9TranslationLocalBuffer *localBuffer, UDATA availableOSStackSpace)
 {
 	PORT_ACCESS_FROM_JAVAVM(javaVM);
 	UDATA bcuFlags = javaVM->dynamicLoadBuffers->flags;
@@ -193,7 +187,7 @@ j9bcutil_buildRomClass(J9LoadROMClassData *loadData, U_8 * intermediateData, UDA
 	ROMClassCreationContext context(
 			PORTLIB, javaVM, loadData->classData, loadData->classDataLength, bctFlags, bcuFlags, findClassFlags, &romClassSegmentAllocationStrategy,
 			loadData->className, loadData->classNameLength, loadData->hostPackageName, loadData->hostPackageLength, intermediateData, (U_32) intermediateDataLength, loadData->romClass, loadData->classBeingRedefined,
-			loadData->classLoader, (0 != classFileBytesReplaced), (TRUE == isIntermediateROMClass), localBuffer);
+			loadData->classLoader, (0 != classFileBytesReplaced), (TRUE == isIntermediateROMClass), localBuffer, availableOSStackSpace);
 
 	BuildResult result = romClassBuilder->buildROMClass(&context);
 	loadData->romClass = context.romClass();
@@ -255,6 +249,28 @@ ROMClassBuilder::buildROMClass(ROMClassCreationContext *context)
 
 	context->recordLoadEnd(result);
 	return result;
+}
+
+bool
+ROMClassBuilder::checkPreviewClass(ROMClassCreationContext *context, J9CfrClassFile *classFile)
+{
+	bool rc = true;
+#if defined(J9VM_OPT_VALHALLA_FLATTENABLE_VALUE_TYPES)
+	if (context->isBootstrapLoader()) {
+		/**
+		 * Store the classes from the JDK to the SCC when preview is on.
+		 * Do not store if preview is off. Valhalla build is to test new Valhalla features, which are all preview now.
+		 * The cached non-preview version of value class could cause Valhalla tests (expecting preview version)
+		 * running on the same machine to fail.
+		 */
+		rc = J9_ARE_ALL_BITS_SET(_javaVM->extendedRuntimeFlags2, J9_EXTENDED_RUNTIME2_ENABLE_PREVIEW);
+	}
+#else  /* defined(J9VM_OPT_VALHALLA_FLATTENABLE_VALUE_TYPES) */
+	if (J9_IS_CLASSFILE_OR_ROMCLASS_PREVIEW_VERSION(classFile)) {
+		rc = false;
+	}
+#endif /* defined(J9VM_OPT_VALHALLA_FLATTENABLE_VALUE_TYPES) */
+	return rc;
 }
 
 #if defined(J9VM_OPT_VALHALLA_VALUE_TYPES)
@@ -670,7 +686,7 @@ ROMClassBuilder::prepareAndLaydown( BufferManager *bufferManager, ClassFileParse
 
 #if defined(J9VM_OPT_SHARED_CLASSES)
 	if (context->isROMClassShareable()
-		&& J9ROM_BUILDER_SHARE_ENABLED_FOR_CLASS_VERSION(classFileParser->getParsedClassFile())
+		&& checkPreviewClass(context, classFileParser->getParsedClassFile())
 	) {
 		UDATA loadType = J9SHR_LOADTYPE_NORMAL;
 		if (context->isRedefining()) {
@@ -1351,7 +1367,10 @@ ROMClassBuilder::computeExtraModifiers(ClassFileOracle *classFileOracle, ROMClas
 		if ( classFileOracle->hasEmptyFinalizeMethod() ) {
 			/* If finalize() is empty, mark this class so it does not inherit CFR_ACC_FINALIZE_NEEDED from its superclass */
 			modifiers |= J9AccClassHasEmptyFinalize;
-		} else {
+		} else if (!classFileOracle->isValueType()) {
+			/* Value classes cannot override Object::finalize()
+			 * so do not set J9AccClassFinalizeNeeded.
+			 */
 			modifiers |= J9AccClassFinalizeNeeded;
 		}
 	}

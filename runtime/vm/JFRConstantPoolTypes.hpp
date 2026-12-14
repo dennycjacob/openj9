@@ -34,9 +34,9 @@
 #include "vm_internal.h"
 #include "ut_j9vm.h"
 #include "BufferWriter.hpp"
+#include "GCExtensions.hpp"
 #include "JFRUtils.hpp"
 #include "ObjectAccessBarrierAPI.hpp"
-#include "VMHelpers.hpp"
 
 #include <cstring>
 
@@ -88,6 +88,12 @@ enum GCCauseType {
 	GCCauseTypeCount,
 };
 
+enum GCWhenType {
+	BeforeGC = 0,
+	AfterGC = 1,
+	GCWhenTypeCount
+};
+
 enum ThreadState {
 	NEW = 0,
 	TERMINATED,
@@ -102,7 +108,7 @@ enum ThreadState {
 };
 
 struct ClassEntry {
-	J9Class *clazz;
+	U_32 classID;
 	U_32 classLoaderIndex;
 	U_32 nameStringUTF8Index;
 	U_32 packageIndex;
@@ -114,17 +120,18 @@ struct ClassEntry {
 };
 
 struct PackageEntry {
-	J9ROMClass *romClass;
+	UDATA romClass;
 	U_32 moduleIndex;
 	BOOLEAN exported;
 	U_32 packageNameLength;
 	const U_8 *packageName;
 	U_32 index;
+	U_32 symbolTableEntry;
 	PackageEntry *next;
 };
 
 struct ModuleEntry {
-	J9Module *module;
+	U_32 moduleID;
 	U_32 nameStringIndex;
 	U_32 versionStringIndex;
 	U_32 locationStringUTF8Index;
@@ -134,7 +141,7 @@ struct ModuleEntry {
 };
 
 struct ClassloaderEntry {
-	J9ClassLoader *classLoader;
+	U_32 classLoaderID;
 	U_32 classIndex;
 	U_32 nameIndex;
 	U_32 index;
@@ -142,7 +149,7 @@ struct ClassloaderEntry {
 };
 
 struct MethodEntry {
-	J9ROMMethod *romMethod;
+	UDATA methodID;
 	U_32 classIndex;
 	U_32 nameStringUTF8Index;
 	U_32 descriptorStringUTF8Index;
@@ -159,23 +166,37 @@ struct StringUTF8Entry {
 };
 
 struct ThreadEntry {
-	J9VMThread *vmThread;
-	U_32 index;
-	U_64 osTID;
-	U_64 javaTID;
+	U_64 index;
+	I_64 osTID;
+	I_64 javaTID;
 	J9UTF8 *javaThreadName;
 	J9UTF8 *osThreadName;
 	U_32 threadGroupIndex;
 	ThreadEntry *next;
+	BOOLEAN freeName;
 };
 
 struct ThreadGroupEntry {
-	j9object_t threadGroupName;
 	U_32 index;
 	U_32 parentIndex;
 	J9UTF8* name;
 	ThreadGroupEntry *next;
 };
+
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable: 4200) /* Suppress warning about use of flexible array. */
+#endif /* defined(_MSC_VER) */
+
+struct NetworkInterfaceNameEntry {
+	NetworkInterfaceNameEntry *next;
+	U_32 index;
+	char networkInterfaceName[0];
+};
+
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif /* defined(_MSC_VER) */
 
 struct StackFrame {
 	U_32 methodIndex;
@@ -185,33 +206,32 @@ struct StackFrame {
 };
 
 struct ExecutionSampleEntry {
-	J9VMThread *vmThread;
 	I_64 ticks;
 	ThreadState state;
 	U_32 stackTraceIndex;
-	U_32 threadIndex;
+	U_64 threadIndex;
 };
 
 struct ThreadStartEntry {
 	I_64 ticks;
 	U_32 stackTraceIndex;
-	U_32 threadIndex;
-	U_32 eventThreadIndex;
-	U_32 parentThreadIndex;
+	U_64 threadIndex;
+	U_64 eventThreadIndex;
+	U_64 parentThreadIndex;
 };
 
 struct ThreadEndEntry {
 	I_64 ticks;
-	U_32 threadIndex;
-	U_32 eventThreadIndex;
+	U_64 threadIndex;
+	U_64 eventThreadIndex;
 };
 
 struct ThreadSleepEntry {
 	I_64 ticks;
 	I_64 duration;
 	I_64 sleepTime;
-	U_32 threadIndex;
-	U_32 eventThreadIndex;
+	U_64 threadIndex;
+	U_64 eventThreadIndex;
 	U_32 stackTraceIndex;
 };
 
@@ -221,9 +241,9 @@ struct MonitorWaitEntry {
 	I_64 timeOut;
 	I_64 monitorAddress;
 	U_32 monitorClass;
-	U_32 notifierThread;
-	U_32 threadIndex;
-	U_32 eventThreadIndex;
+	U_64 notifierThread;
+	U_64 threadIndex;
+	U_64 eventThreadIndex;
 	U_32 stackTraceIndex;
 	BOOLEAN timedOut;
 };
@@ -233,17 +253,17 @@ struct MonitorEnterEntry {
 	I_64 duration;
 	I_64 monitorAddress;
 	U_32 monitorClass;
-	U_32 previousOwnerThread;
-	U_32 threadIndex;
-	U_32 eventThreadIndex;
+	I_64 previousOwnerThread;
+	U_64 threadIndex;
+	U_64 eventThreadIndex;
 	U_32 stackTraceIndex;
 };
 
 struct ThreadParkEntry {
 	I_64 ticks;
 	I_64 duration;
-	U_32 threadIndex;
-	U_32 eventThreadIndex;
+	U_64 threadIndex;
+	U_64 eventThreadIndex;
 	U_32 stackTraceIndex;
 	U_32 parkedClass;
 	I_64 timeOut;
@@ -252,7 +272,8 @@ struct ThreadParkEntry {
 };
 
 struct StackTraceEntry {
-	J9VMThread *vmThread;
+	U_64 currentThreadID;
+	U_64 vmThread;
 	I_64 ticks;
 	U_32 numOfFrames;
 	U_32 index;
@@ -270,7 +291,7 @@ struct CPULoadEntry {
 
 struct ThreadCPULoadEntry {
 	I_64 ticks;
-	U_32 threadIndex;
+	U_64 threadIndex;
 	float userCPULoad;
 	float systemCPULoad;
 };
@@ -294,6 +315,12 @@ struct ClassLoaderStatisticsEntry {
 	U_64 hiddenBlockSize;
 };
 
+struct ThreadAllocationStatisticsEntry {
+	I_64 ticks;
+	U_64 threadIndex;
+	U_64 allocated;
+};
+
 struct ThreadContextSwitchRateEntry {
 	I_64 ticks;
 	float switchRate;
@@ -310,7 +337,7 @@ struct ThreadStatisticsEntry {
 struct SystemGCEntry {
 	I_64 ticks;
 	I_64 duration;
-	U_32 eventThreadIndex;
+	U_64 eventThreadIndex;
 	U_32 stackTraceIndex;
 };
 
@@ -351,6 +378,13 @@ struct GCHeapSummaryEntry {
 	U_32 gcWhenID;
 	VirtualSpaceEntry heapSpace;
 	I_64 heapUsed;
+};
+
+struct NetworkUtilizationEntry {
+	I_64 ticks;
+	U_32 networkInterfaceIndex;
+	I_64 readRate;
+	I_64 writeRate;
 };
 
 struct ModuleRequireEntry {
@@ -405,6 +439,29 @@ struct YoungGenerationConfigurationEntry {
 	U_64 newRatio;
 };
 
+struct GCConfigurationEntry {
+	GCNameType youngCollector;
+	GCNameType oldCollector;
+	U_32 parallelGCThreads;
+	U_32 concurrentGCThreads;
+	BOOLEAN usesDynamicGCThreads;
+	BOOLEAN isExplicitGCConcurrent;
+	BOOLEAN isExplicitGCDisabled;
+	I_64 pauseTarget;
+	U_32 gcTimeRatio;
+};
+
+struct GCSurvivorConfigurationEntry {
+	U_8 maxTenuringThreshold;
+	U_8 initialTenuringThreshold;
+};
+
+struct GCTLABConfigurationEntry {
+	BOOLEAN usesTLABs;
+	U_64 minTLABSize;
+	U_64 tlabRefillWasteLimit;
+};
+
 struct VirtualizationInformationEntry {
 	const char *name;
 };
@@ -421,6 +478,37 @@ struct NativeLibraryEntry {
 	NativeLibraryEntry *next;
 };
 
+struct DataLossEntry {
+	I_64 ticks;
+	U_64 amount;
+	U_64 total;
+};
+
+struct ThreadDumpEntry {
+	I_64 ticks;
+	U_8 *result;
+	UDATA resultLength;
+};
+
+struct JavaEventDataEntry {
+	UDATA size;
+	U_8 *data;
+};
+
+struct PhysicalMemoryEntry {
+	I_64 ticks;
+	U_64 totalSize;
+	U_64 usedSize;
+};
+
+struct ObjectAllocationSampleEntry {
+	I_64 ticks;
+	U_64 eventThreadIndex;
+	U_32 stackTraceIndex;
+	U_32 objectClassIndex;
+	U_64 weight;
+};
+
 struct JFRConstantEvents {
 	JVMInformationEntry JVMInfoEntry;
 	CPUInformationEntry CPUInfoEntry;
@@ -428,6 +516,9 @@ struct JFRConstantEvents {
 	OSInformationEntry OSInfoEntry;
 	GCHeapConfigurationEntry GCHeapConfigEntry;
 	YoungGenerationConfigurationEntry YoungGenConfigEntry;
+	GCConfigurationEntry GCConfigEntry;
+	GCSurvivorConfigurationEntry GCSurvivorConfigEntry;
+	GCTLABConfigurationEntry GCTLABConfigEntry;
 };
 
 class VM_JFRConstantPoolTypes {
@@ -438,6 +529,8 @@ private:
 	JfrBuildResult _buildResult;
 	bool _debug;
 	J9PortLibrary *privatePortLibrary;
+	bool _newChunk;
+	bool _jfrV2;
 
 	/* Constantpool types */
 	J9HashTable *_classTable;
@@ -447,7 +540,7 @@ private:
 	J9HashTable *_methodTable;
 	J9HashTable *_stackTraceTable;
 	J9HashTable *_stringUTF8Table;
-	J9HashTable *_threadTable;
+	J9Pool *_threadTable;
 	J9HashTable *_threadGroupTable;
 	U_32 _classCount;
 	U_32 _packageCount;
@@ -460,6 +553,7 @@ private:
 	U_32 _threadCount;
 	U_32 _threadGroupCount;
 	U_32 _packageNameCount;
+	U_32 _networkInterfaceNameCount;
 
 	/* Event Types */
 	J9Pool *_executionSampleTable;
@@ -508,6 +602,37 @@ private:
 	UDATA _garbageCollectionCount;
 	J9Pool *_gcHeapSummaryTable;
 	UDATA _gcHeapSummaryCount;
+	J9Pool *_networkUtilizationTable;
+	UDATA _networkUtilizationCount;
+	J9Pool *_dataLossTable;
+	UDATA _dataLossCount;
+	J9Pool *_threadDumpTable;
+	UDATA _threadDumpCount;
+	J9Pool *_threadAllocationStatisticsTable;
+	UDATA _threadAllocationStatisticsCount;
+	J9Pool *_physicalMemoryTable;
+	UDATA _physicalMemoryCount;
+	J9Pool *_javaEventDataTable;
+	UDATA _javaEventDataCount;
+	J9Pool *_objectAllocationSampleTable;
+	UDATA _objectAllocationSampleCount;
+
+	/* Periodic events. */
+	bool _shouldWriteJVMInformation;
+	bool _shouldWriteCPUInformationEvent;
+	bool _shouldWriteVirtualizationInformationEvent;
+	bool _shouldWriteOSInformationEvent;
+	bool _shouldWriteInitialSystemPropertyEvents;
+	bool _shouldWriteInitialEnvironmentVariableEvents;
+	bool _shouldWritewriteGCHeapConfigurationEvent;
+	bool _shouldWriteYoungGenerationConfigurationEvent;
+	bool _shouldWriteGCConfigurationEvent;
+	bool _shouldWriteGCTLABConfigurationEvent;
+	bool _shouldWriteSystemProcess;
+	bool _shouldWriteNativeLibrary;
+	bool _shouldWriteModuleRequire;
+	bool _shouldWriteModuleExport;
+	bool _shouldWriteGCSurvivorConfigurationEvent;
 
 	/* Processing buffers */
 	StackFrame *_currentStackFrameBuffer;
@@ -519,6 +644,9 @@ private:
 	ThreadGroupEntry *_firstThreadGroupEntry;
 	ModuleEntry *_previousModuleEntry;
 	ModuleEntry *_firstModuleEntry;
+	NetworkInterfaceNameEntry *_previousNetworkInterfaceNameEntry;
+	NetworkInterfaceNameEntry *_firstNetworkInterfaceNameEntry;
+
 	MethodEntry *_previousMethodEntry;
 	MethodEntry *_firstMethodEntry;
 	ClassEntry *_previousClassEntry;
@@ -545,6 +673,8 @@ private:
 	UDATA _requiredBufferSize;
 	U_32 _currentFrameCount;
 	void **_globalStringTable;
+	U_32 _newStringUTF8Count;
+	U_32 _newPackageCount;
 
 protected:
 
@@ -553,13 +683,13 @@ public:
 
 	/* Function members */
 private:
-	static UDATA classloaderNameHashFn(void *key, void *userData);
+	static UDATA classloaderHashFn(void *key, void *userData);
 
-	static UDATA classloaderNameHashEqualFn(void *tableNode, void *queryNode, void *userData);
+	static UDATA classloaderHashEqualFn(void *tableNode, void *queryNode, void *userData);
 
-	static UDATA methodNameHashFn(void *key, void *userData);
+	static UDATA methodHashFn(void *key, void *userData);
 
-	static UDATA methodNameHashEqualFn(void *tableNode, void *queryNode, void *userData);
+	static UDATA methodHashEqualFn(void *tableNode, void *queryNode, void *userData);
 
 	static UDATA jfrStringHashFn(void *key, void *userData);
 
@@ -601,7 +731,11 @@ private:
 
 	static UDATA walkClassLoadersTablePrint(void *entry, void *userData);
 
-	static UDATA walkThreadTablePrint(void *entry, void *userData);
+	static void walkThreadTablePrint(void *entry, void *userData);
+
+	static void walkThreadStartTablePrint(void *entry, void *userData);
+
+	static void walkThreadParkTablePrint(void *entry, void *userData);
 
 	static UDATA walkThreadGroupTablePrint(void *entry, void *userData);
 
@@ -627,9 +761,11 @@ private:
 
 	static UDATA freeStackStraceEntries(void *entry, void *userData);
 
-	static UDATA freeThreadNameEntries(void *entry, void *userData);
+	static void freeThreadNameEntries(void *entry, void *userData);
 
 	static UDATA freeThreadGroupNameEntries(void *entry, void *userData);
+
+	void freeNetworkInterfaceNames();
 
 	U_32 getMethodEntry(J9ROMMethod *romMethod, J9Class *ramClass);
 
@@ -655,22 +791,30 @@ private:
 
 	U_32 addStringUTF8Entry(J9UTF8 *string, bool free);
 
-	U_32 addThreadEntry(J9VMThread *vmThread);
+	U_32 addNetworkInterfaceNameEntry(const char *networkInterfaceName);
 
 	U_32 addThreadGroupEntry(j9object_t threadGroup);
 
-	U_32 addStackTraceEntry(J9VMThread *vmThread, I_64 ticks, U_32 numOfFrames);
+	U_32 addStackTraceEntry(U_64 walkThreadID, I_64 ticks, U_32 numOfFrames, U_32 stackTraceID);
+
+	void addAllThreads();
 
 	void printMergedStringTables();
+
+	void copyToPersistentHashTable(J9HashTable *persistentTable, J9HashTable *transientTable);
 
 	bool isResultNotOKay() {
 		if (_buildResult != OK) {
 			if (_debug) {
-				printf("failure!!!\n");
+				j9tty_printf(PORTLIB, "failure!!!\n");
 			}
 			return true;
 		}
 		return false;
+	}
+
+	bool isOkay() {
+		return _buildResult == OK;
 	}
 
 	static UDATA stackTraceCallback(J9VMThread *vmThread, void *userData, UDATA bytecodeOffset, J9ROMClass *romClass, J9ROMMethod *romMethod, J9UTF8 *fileName, UDATA lineNumber, J9ClassLoader *classLoader, J9Class *ramClass, UDATA frameType)
@@ -704,18 +848,30 @@ skipFrame:
 	}
 
 	void mergeStringTables() {
-		_buildResult = OK;
+		/* _stringUTF8Count starts at globalStringTableCount (strings and packages share one index space). */
+		_newStringUTF8Count = _stringUTF8Count - _vm->jfrState.checkpointEventTables.globalStringTableCount;
+		_newPackageCount = _packageCount - _vm->jfrState.checkpointEventTables.packageCount;
+		void **oldGlobalStringTable = _vm->jfrState.checkpointEventTables.globalStringTable;
+		U_32 oldGlobalStringTableCount = _vm->jfrState.checkpointEventTables.globalStringTableCount;
 
-		_globalStringTable = (void **)j9mem_allocate_memory(sizeof(void *) * (_stringUTF8Count + _packageCount), J9MEM_CATEGORY_JFR);
+		U_32 newTableCount = _vm->jfrState.checkpointEventTables.globalStringTableCount + _newStringUTF8Count + _newPackageCount;
+		_globalStringTable = (void **)j9mem_allocate_memory(sizeof(void *) * newTableCount, J9MEM_CATEGORY_JFR);
 		if (NULL == _globalStringTable) {
 			_buildResult = OutOfMemory;
 			goto done;
 		}
+
+		if (NULL != oldGlobalStringTable) {
+			memcpy(_globalStringTable, oldGlobalStringTable, sizeof(void *) * oldGlobalStringTableCount);
+		}
+		/* Slots 0-4 must always point at this object's default entries; any pointers
+		 * inherited from a previous (now destroyed) object are dangling.
+		 */
 		_globalStringTable[0] = &_defaultStringUTF8Entry;
 		_globalStringTable[1] = &_unknownClassStringUTF8Entry;
 		_globalStringTable[2] = &_nativeMethodStringUTF8Entry;
 		_globalStringTable[3] = &_nativeMethodSignatureStringUTF8Entry;
-		_globalStringTable[_stringUTF8Count] = &_defaultPackageEntry;
+		_globalStringTable[4] = &_defaultPackageEntry;
 
 		hashTableForEachDo(_stringUTF8Table, &mergeStringUTF8EntriesToGlobalTable, this);
 		hashTableForEachDo(_packageTable, &mergePackageEntriesToGlobalTable, this);
@@ -723,6 +879,7 @@ skipFrame:
 		if (_debug) {
 			printMergedStringTables();
 		}
+		j9mem_free_memory(oldGlobalStringTable);
 done:
 		return;
 	}
@@ -745,18 +902,21 @@ done:
 	}
 
 	void addUnknownThreadEntry() {
-		ThreadEntry unknownThreadEntry = {0};
-		unknownThreadEntry.vmThread = NULL;
-		unknownThreadEntry.index = 0;
-		unknownThreadEntry.osTID = 0;
-		unknownThreadEntry.javaTID = 0;
-		unknownThreadEntry.javaThreadName = (J9UTF8 *)&unknownThread;
-		unknownThreadEntry.osThreadName = (J9UTF8 *)&unknownThread;
-		unknownThreadEntry.threadGroupIndex = 0;
+		ThreadEntry *unknownThreadEntry = (ThreadEntry *)pool_newElement(_threadTable);
+		if (NULL == unknownThreadEntry) {
+			_buildResult = OutOfMemory;
+		} else {
+			unknownThreadEntry->index = 0;
+			unknownThreadEntry->osTID = (U_64)I_64_MAX;
+			unknownThreadEntry->javaTID = (U_64)I_64_MAX;
+			unknownThreadEntry->javaThreadName = (J9UTF8 *)&unknownThread;
+			unknownThreadEntry->osThreadName = (J9UTF8 *)&unknownThread;
+			unknownThreadEntry->threadGroupIndex = 0;
+			unknownThreadEntry->freeName = FALSE;
 
-		ThreadEntry *entry = (ThreadEntry *)hashTableAdd(_threadTable, &unknownThreadEntry);
-		_firstThreadEntry = entry;
-		_previousThreadEntry = entry;
+			_firstThreadEntry = unknownThreadEntry;
+			_previousThreadEntry = unknownThreadEntry;
+		}
 	}
 
 protected:
@@ -796,6 +956,24 @@ public:
 	void addGarbageCollectionEntry(J9JFRGarbageCollection *garbageCollectionData);
 
 	void addGCHeapSummaryEntry(J9JFRGCHeapSummary *gcHeapSummaryData);
+
+	void addNetworkUtilizationEntry(J9JFRNetworkUtilization *networkUtilizationData);
+
+	void addPhysicalMemoryEntry(J9JFRPhysicalMemory *physicalMemoryData);
+
+	void addDataLossEntry(J9JFRDataLoss *dataLossData);
+
+	void addThreadDumpEntry(J9JFRThreadDump *threadDumpData);
+
+	void addThreadAllocationStatistics(J9JFRThreadAllocationStatistics *threadAlocationData);
+
+	void addThreadObjectEntry(J9JFRThreadObject *tableEntry);
+
+	void addJavaEventDataEntry(J9JFRJavaEventData *event);
+
+	void addObjectAllocationSampleEntry(J9JFRObjectAllocationSample *objectAllocationSampleData);
+
+	void addClassLoaderStatisticsEntry(J9JFRClassLoaderStatistics *classLoaderStatisticsData);
 
 	J9Pool *getExecutionSampleTable()
 	{
@@ -850,6 +1028,11 @@ public:
 	J9Pool *getClassLoaderStatisticsTable()
 	{
 		return _classLoaderStatisticsTable;
+	}
+
+	J9Pool *getThreadAllocationStatisticsTable()
+	{
+		return _threadAllocationStatisticsTable;
 	}
 
 	J9Pool *getThreadContextSwitchRateTable()
@@ -937,6 +1120,56 @@ public:
 		return _gcHeapSummaryCount;
 	}
 
+	J9Pool *getNetworkUtilizationTable()
+	{
+		return _networkUtilizationTable;
+	}
+
+	UDATA getNetworkUtilizationCount()
+	{
+		return _networkUtilizationCount;
+	}
+
+	J9Pool *getDataLossTable()
+	{
+		return _dataLossTable;
+	}
+
+	UDATA getDataLossCount()
+	{
+		return _dataLossCount;
+	}
+
+	J9Pool *getJavaEventDataTable()
+	{
+		return _javaEventDataTable;
+	}
+
+	UDATA getJavaEventDataCount()
+	{
+		return _javaEventDataCount;
+	}
+
+	J9Pool *getThreadDumpTable()
+	{
+		return _threadDumpTable;
+	}
+
+	UDATA getThreadDumpCount()
+	{
+		return _threadDumpCount;
+	}
+
+	J9Pool *getObjectAllocationSampleTable()
+	{
+		return _objectAllocationSampleTable;
+	}
+
+	UDATA getObjectAllocationSampleCount()
+	{
+		return _objectAllocationSampleCount;
+	}
+
 	UDATA getThreadStartCount()
 	{
 		return _threadStartCount;
@@ -987,6 +1220,11 @@ public:
 		return _classLoaderStatisticsCount;
 	}
 
+	UDATA getThreadAllocationStatisticsCount()
+	{
+		return _threadAllocationStatisticsCount;
+	}
+
 	UDATA getThreadContextSwitchRateCount()
 	{
 		return _threadContextSwitchRateCount;
@@ -1034,7 +1272,7 @@ public:
 
 	U_32 getClassloaderCount()
 	{
-		return _classLoaderCount;
+		return _classLoaderCount - _vm->jfrState.checkpointEventTables.classLoaderCount;
 	}
 
 	ClassEntry *getClassEntry()
@@ -1044,7 +1282,7 @@ public:
 
 	U_32 getClassCount()
 	{
-		return _classCount;
+		return _classCount - _vm->jfrState.checkpointEventTables.classCount;
 	}
 
 	ModuleEntry *getModuleEntry()
@@ -1054,7 +1292,7 @@ public:
 
 	U_32 getModuleCount()
 	{
-		return _moduleCount;
+		return _moduleCount - _vm->jfrState.checkpointEventTables.moduleCount;
 	}
 
 	MethodEntry *getMethodEntry()
@@ -1064,7 +1302,7 @@ public:
 
 	U_32 getMethodCount()
 	{
-		return _methodCount;
+		return _methodCount - _vm->jfrState.checkpointEventTables.methodCount;
 	}
 
 	void *getSymbolTableEntry(UDATA index)
@@ -1074,12 +1312,12 @@ public:
 
 	U_32 getSymbolTableCount()
 	{
-		return _stringUTF8Count + _packageCount;
+		return _newStringUTF8Count + _newPackageCount;
 	}
 
 	U_32 getStringUTF8Count()
 	{
-		return _stringUTF8Count;
+		return _newStringUTF8Count;
 	}
 
 	PackageEntry *getPackageEntry()
@@ -1089,7 +1327,7 @@ public:
 
 	U_32 getPackageCount()
 	{
-		return _packageCount;
+		return _newPackageCount;
 	}
 
 	UDATA getRequiredBufferSize()
@@ -1099,7 +1337,7 @@ public:
 
 	U_32 getThreadGroupCount()
 	{
-		return _threadGroupCount;
+		return _threadGroupCount - _vm->jfrState.checkpointEventTables.threadGroupCount;
 	}
 
 	ThreadGroupEntry *getThreadGroupEntry()
@@ -1112,6 +1350,16 @@ public:
 		return _threadCount;
 	}
 
+	U_32 getNetworkInterfaceNameCount()
+	{
+		return _networkInterfaceNameCount;
+	}
+
+	NetworkInterfaceNameEntry *getNetworkInterfaceNameEntry()
+	{
+		return _firstNetworkInterfaceNameEntry;
+	}
+
 	ThreadEntry *getThreadEntry()
 	{
 		return _firstThreadEntry;
@@ -1119,7 +1367,7 @@ public:
 
 	U_32 getStackTraceCount()
 	{
-		return _stackTraceCount;
+		return _stackTraceCount - _vm->jfrState.checkpointEventTables.stackTraceCount;
 	}
 
 	StackTraceEntry *getStackTraceEntry()
@@ -1130,6 +1378,90 @@ public:
 	U_32 getStackFrameCount()
 	{
 		return _stackFrameCount;
+	}
+
+	UDATA getPhysicalMemoryCount()
+	{
+		return _physicalMemoryCount;
+	}
+
+	J9Pool *getPhysicalMemoryTable()
+	{
+		return _physicalMemoryTable;
+	}
+
+	bool shouldWriteJVMInformation()
+	{
+		return _shouldWriteJVMInformation;
+	}
+
+	bool shouldWriteCPUInformationEvent()
+	{
+		return _shouldWriteCPUInformationEvent;
+	}
+
+	bool shouldWriteVirtualizationInformationEvent()
+	{
+		return _shouldWriteVirtualizationInformationEvent;
+	}
+
+	bool shouldWriteOSInformationEvent()
+	{
+		return _shouldWriteOSInformationEvent;
+	}
+
+	bool shouldWriteInitialSystemPropertyEvents()
+	{
+		return _shouldWriteInitialSystemPropertyEvents;
+	}
+
+	bool shouldWriteInitialEnvironmentVariableEvents()
+	{
+		return _shouldWriteInitialEnvironmentVariableEvents;
+	}
+
+	bool shouldWriteGCHeapConfigurationEvent()
+	{
+		return _shouldWritewriteGCHeapConfigurationEvent;
+	}
+
+	bool shouldWriteYoungGenerationConfigurationEvent()
+	{
+		return _shouldWriteYoungGenerationConfigurationEvent;
+	}
+
+	bool shouldWriteGCConfigurationEvent()
+	{
+		return _shouldWriteGCConfigurationEvent;
+	}
+
+	bool shouldWriteGCSurvivorConfigurationEvent()
+	{
+		return _shouldWriteGCSurvivorConfigurationEvent;
+	}
+	bool shouldWriteGCTLABConfigurationEvent()
+	{
+		return _shouldWriteGCTLABConfigurationEvent;
+	}
+
+	bool shouldWriteSystemProcess()
+	{
+		return _shouldWriteSystemProcess;
+	}
+
+	bool shouldWriteNativeLibrary()
+	{
+		return _shouldWriteNativeLibrary;
+	}
+
+	bool shouldWriteModuleRequire()
+	{
+		return _shouldWriteModuleRequire;
+	}
+
+	bool shouldWriteModuleExport()
+	{
+		return _shouldWriteModuleExport;
 	}
 
 	/**
@@ -1149,7 +1481,7 @@ public:
 		return _buildResult;
 	}
 
-	void loadEvents(bool dumpCalled)
+	void loadEvents()
 	{
 		J9JFRBufferWalkState walkstate = {0};
 		J9Pool *shallowEntries = NULL;
@@ -1208,6 +1540,81 @@ public:
 			case J9JFR_EVENT_TYPE_GC_HEAP_SUMMARY_ENTRY:
 				addGCHeapSummaryEntry((J9JFRGCHeapSummary *)event);
 				break;
+			case J9JFR_EVENT_TYPE_NETWORKUTILIZATION:
+				addNetworkUtilizationEntry((J9JFRNetworkUtilization *)event);
+				break;
+			case J9JFR_EVENT_TYPE_JVM_INFORMATION:
+				_shouldWriteJVMInformation = true;
+				break;
+			case J9JFR_EVENT_TYPE_CPU_INFORMATION:
+				_shouldWriteCPUInformationEvent = true;
+				break;
+			case J9JFR_EVENT_TYPE_VIRTUALIZATION_INFORMATION:
+				_shouldWriteVirtualizationInformationEvent = true;
+				break;
+			case J9JFR_EVENT_TYPE_OS_INFORMATION:
+				_shouldWriteOSInformationEvent = true;
+				break;
+			case J9JFR_EVENT_TYPE_INITIAL_SYSTEM_PROPERTY:
+				_shouldWriteInitialSystemPropertyEvents = true;
+				break;
+			case J9JFR_EVENT_TYPE_INITIAL_ENVIRONMENT_VARIABLE:
+				_shouldWriteInitialEnvironmentVariableEvents = true;
+				break;
+			case J9JFR_EVENT_TYPE_GC_HEAP_CONFIGURATION:
+				_shouldWritewriteGCHeapConfigurationEvent = true;
+				break;
+			case J9JFR_EVENT_TYPE_YOUNG_GENERATION_CONFIGURATION:
+				_shouldWriteYoungGenerationConfigurationEvent = true;
+				break;
+			case J9JFR_EVENT_TYPE_GC_CONFIGURATION:
+				_shouldWriteGCConfigurationEvent = true;
+				break;
+			case J9JFR_EVENT_TYPE_PHYSICAL_MEMORY:
+				addPhysicalMemoryEntry((J9JFRPhysicalMemory *)event);
+				break;
+			case J9JFR_EVENT_TYPE_SYSTEM_PROCESS:
+				_shouldWriteSystemProcess = true;
+				break;
+			case J9JFR_EVENT_TYPE_NATIVE_LIBRARY:
+				_shouldWriteNativeLibrary = true;
+				break;
+			case J9JFR_EVENT_TYPE_MODULE_REQUIRE:
+				_shouldWriteModuleRequire = true;
+				break;
+			case J9JFR_EVENT_TYPE_MODULE_EXPORT:
+				_shouldWriteModuleExport = true;
+				break;
+			case J9JFR_EVENT_TYPE_CLASS_LOADER_STATISTICS:
+				addClassLoaderStatisticsEntry((J9JFRClassLoaderStatistics *)event);
+				break;
+			case J9JFR_EVENT_TYPE_THREAD_DUMP:
+				addThreadDumpEntry((J9JFRThreadDump *)event);
+				break;
+			case J9JFR_EVENT_TYPE_DATA_LOSS:
+				addDataLossEntry((J9JFRDataLoss *)event);
+				break;
+			case J9JFR_EVENT_TYPE_THREAD_ALLOCATION_STATISTICS:
+				addThreadAllocationStatistics((J9JFRThreadAllocationStatistics *)event);
+				break;
+			case J9JFR_EVENT_TYPE_GC_SURVIVOR_CONFIGURATION:
+				_shouldWriteGCSurvivorConfigurationEvent = true;
+				break;
+			case J9JFR_EVENT_TYPE_GC_TLAB_CONFIGURATION:
+				_shouldWriteGCTLABConfigurationEvent = true;
+				break;
+			case J9JFR_EVENT_TYPE_STACKTRACE:
+			{
+				J9JFREventWithStackTrace *stackTraceEvent = (J9JFREventWithStackTrace *)event;
+				consumeStackTrace(stackTraceEvent->currentThreadTID, J9JFRSTACKTRACEEVENT_STACKTRACE(stackTraceEvent), stackTraceEvent->stackTraceSize, stackTraceEvent->stackTraceID);
+				break;
+			}
+			case J9JFR_EVENT_TYPE_JAVA_EVENT_DATA:
+				addJavaEventDataEntry((J9JFRJavaEventData *)event);
+				break;
+			case J9JFR_EVENT_TYPE_OBJECT_ALLOCATION_SAMPLE:
+				addObjectAllocationSampleEntry((J9JFRObjectAllocationSample *)event);
+				break;
 			default:
 				Assert_VM_unreachable();
 				break;
@@ -1219,12 +1626,42 @@ public:
 			goto done;
 		}
 
-		if (dumpCalled) {
+		if (FALSE == _vm->jfrState.isConstantEventsInitialized) {
+			omrthread_monitor_enter(_vm->jfrState.isConstantEventsInitializedMutex);
+			if (FALSE == _vm->jfrState.isConstantEventsInitialized) {
+				VM_JFRConstantPoolTypes::initializeJFRConstantEvents(_vm, _currentThread, &_buildResult);
+				if (isResultNotOKay()) {
+					VM_JFRConstantPoolTypes::freeJFRConstantEvents(_vm);
+					omrthread_monitor_exit(_vm->jfrState.isConstantEventsInitializedMutex);
+					goto done;
+				}
+				/* Ensure that initialization is complete when the initialized variable is set to true */
+				VM_AtomicSupport::writeBarrier();
+				_vm->jfrState.isConstantEventsInitialized = TRUE;
+			}
+			omrthread_monitor_exit(_vm->jfrState.isConstantEventsInitializedMutex);
+		}
+
+		if (J9_ARE_NO_BITS_SET(_vm->extendedRuntimeFlags3, J9_EXTENDED_RUNTIME3_JFR_V2_SUPPORT)) {
 			loadSystemProcesses(_currentThread);
 			loadNativeLibraries(_currentThread);
 			loadModuleRequireAndModuleExportEvents();
 			loadClassLoaderStatisticsEvents(_currentThread);
+			loadThreadDumpEvents(_currentThread);
+			loadThreadAllocationStatisticsEvents();
+		} else {
+			if (_shouldWriteSystemProcess) {
+				loadSystemProcesses(_currentThread);
+			}
+			if (_shouldWriteNativeLibrary) {
+				loadNativeLibraries(_currentThread);
+			}
+			if (_shouldWriteModuleRequire || _shouldWriteModuleExport) {
+				loadModuleRequireAndModuleExportEvents();
+			}
 		}
+
+		addAllThreads();
 
 		shallowEntries = pool_new(sizeof(ClassEntry **), 0, sizeof(U_64), 0, J9_GET_CALLSITE(), OMRMEM_CATEGORY_VM, POOL_FOR_PORT(privatePortLibrary));
 		if (NULL == shallowEntries) {
@@ -1243,7 +1680,7 @@ done:
 		return;
 	}
 
-	U_32 consumeStackTrace(J9VMThread *walkThread, UDATA *walkStateCache, UDATA numberOfFrames) {
+	U_32 consumeStackTrace(U_64 walkThreadTID, UDATA *walkStateCache, UDATA numberOfFrames, U_32 stackTraceID) {
 		U_32 index = U_32_MAX;
 		UDATA expandedStackTraceCount = 0;
 
@@ -1263,7 +1700,7 @@ done:
 
 		iterateStackTraceImpl(_currentThread, (j9object_t *)walkStateCache, &stackTraceCallback, this, FALSE, FALSE, numberOfFrames, FALSE);
 
-		index = addStackTraceEntry(walkThread, j9time_nano_time(), _currentFrameCount);
+		index = addStackTraceEntry(walkThreadTID, j9time_nano_time(), _currentFrameCount, stackTraceID);
 		_stackFrameCount += (U_32)expandedStackTraceCount;
 		_currentStackFrameBuffer = NULL;
 
@@ -1284,6 +1721,9 @@ done:
 		initializeOSInformation(vm, result);
 		initializeGCHeapConfigurationEvent(vm);
 		initializeYoungGenerationConfigurationEvent(vm);
+		initializeGCConfigurationEvent(vm);
+		initializeGCSurvivorConfigurationEvent(vm);
+		initializeGCTLABConfigurationEvent(vm);
 	}
 
 	/**
@@ -1543,6 +1983,115 @@ done:
 		}
 	}
 
+	/**
+	 * Initialize GCConfigurationEntry
+	 *
+	 * @param vm[in] the J9JavaVM
+	 */
+	static void initializeGCConfigurationEvent(J9JavaVM *vm)
+	{
+		J9MemoryManagerFunctions *mmFuncs = vm->memoryManagerFunctions;
+		GCConfigurationEntry *gcConfiguration = &(getJFRConstantEvents(vm)->GCConfigEntry);
+		uintptr_t value = 0;
+
+		/* Determine young and old collector names based on GC policy. */
+		switch (vm->gcPolicy) {
+		case J9_GC_POLICY_GENCON:
+			gcConfiguration->youngCollector = Scavenge;
+			gcConfiguration->oldCollector = Global;
+			break;
+		case J9_GC_POLICY_OPTAVGPAUSE:
+		case J9_GC_POLICY_OPTTHRUPUT:
+		case J9_GC_POLICY_METRONOME:
+			gcConfiguration->youngCollector = Default;
+			gcConfiguration->oldCollector = Global;
+			break;
+		case J9_GC_POLICY_BALANCED:
+			gcConfiguration->youngCollector = PartialGarbageCollect;
+			gcConfiguration->oldCollector = GlobalGarbageCollect;
+			break;
+		case J9_GC_POLICY_NOGC:
+			gcConfiguration->youngCollector = Epsilon;
+			gcConfiguration->oldCollector = Epsilon;
+			break;
+		default:
+			gcConfiguration->youngCollector = Default;
+			gcConfiguration->oldCollector = Default;
+			break;
+		}
+
+		/* Parallel GC thread count. */
+		gcConfiguration->parallelGCThreads = mmFuncs->j9gc_modron_getConfigurationValueForKey(vm, j9gc_modron_configuration_gcThreadCount, &value) ? (U_32)value : 0;
+
+		/* Concurrent GC thread count. */
+		value = 0;
+		gcConfiguration->concurrentGCThreads = mmFuncs->j9gc_modron_getConfigurationValueForKey(vm, j9gc_modron_configuration_gcConcurrentThreadCount, &value) ? (U_32)value : 0;
+
+		/* Whether dynamic GC thread count is used. */
+		value = 0;
+		gcConfiguration->usesDynamicGCThreads = mmFuncs->j9gc_modron_getConfigurationValueForKey(vm, j9gc_modron_configuration_gcUsesDynamicThreads, &value) ? (BOOLEAN)value : FALSE;
+
+		/* System.gc() is never concurrent in OpenJ9. */
+		gcConfiguration->isExplicitGCConcurrent = FALSE;
+
+		/* Whether explicit GC (System.gc()) is disabled. */
+		gcConfiguration->isExplicitGCDisabled = mmFuncs->j9gc_get_explicit_GC_disabled(vm);
+
+		/* Pause target in milliseconds. Use the GC policy specific pause target where applicable,
+		 * or -1 to indicate "not applicable" for policies without a pause target concept.
+		 */
+		MM_GCExtensions *gcExtensions = MM_GCExtensions::getExtensions(vm);
+		switch (vm->gcPolicy) {
+		case J9_GC_POLICY_METRONOME:
+			/* beatMicro is in microseconds; convert to milliseconds. */
+			gcConfiguration->pauseTarget = (I_64)(gcExtensions->beatMicro / 1000);
+			break;
+		case J9_GC_POLICY_BALANCED:
+			gcConfiguration->pauseTarget = (I_64)gcExtensions->tarokTargetMaxPauseTime;
+			break;
+		default:
+			gcConfiguration->pauseTarget = -1;
+			break;
+		}
+
+		/* OpenJ9 does not have a GC time ratio concept; use 0 to indicate not applicable. */
+		gcConfiguration->gcTimeRatio = 0;
+	}
+
+	/**
+	 * Initialize GCSurvivorConfigurationEntry
+	 *
+	 * @param vm[in] the J9JavaVM
+	 */
+	static void initializeGCSurvivorConfigurationEvent(J9JavaVM *vm)
+	{
+		J9MemoryManagerFunctions *mmFuncs = vm->memoryManagerFunctions;
+		GCSurvivorConfigurationEntry *survivorConfiguration = &(getJFRConstantEvents(vm)->GCSurvivorConfigEntry);
+
+		survivorConfiguration->maxTenuringThreshold = (U_8)mmFuncs->j9gc_get_max_tenuring_threshold(vm);
+		survivorConfiguration->initialTenuringThreshold = (U_8)mmFuncs->j9gc_get_initial_tenuring_threshold(vm);
+	}
+
+	/**
+	 * Initialize GCTLABConfigurationEntry
+	 *
+	 * @param vm[in] the J9JavaVM
+	 */
+	static void initializeGCTLABConfigurationEvent(J9JavaVM *vm)
+	{
+		J9MemoryManagerFunctions *mmFuncs = vm->memoryManagerFunctions;
+		GCTLABConfigurationEntry *tlabConfiguration = &(getJFRConstantEvents(vm)->GCTLABConfigEntry);
+
+		tlabConfiguration->usesTLABs = mmFuncs->j9gc_is_tlab_enabled(vm);
+		tlabConfiguration->minTLABSize = mmFuncs->j9gc_get_tlh_minimum_size(vm);
+		/* The closest OMR equivalent to tlabRefillWasteLimit is abandonSize:
+		 * max(tlhMinimumSize, refreshSize / 2). tlhMaxAbandonSize is a cycle-average
+		 * estimate of this value maintained by TLHAllocationSupport::restart() across
+		 * all threads. Initialised to tlhMaximumSize / 2 before any GC cycle has run.
+		 */
+		tlabConfiguration->tlabRefillWasteLimit = mmFuncs->j9gc_get_tlh_refill_waste_limit(vm);
+	}
+
 	static uintptr_t recordSystemProcessEvent(uintptr_t pid, const char *commandLine, void *userData)
 	{
 		VM_JFRConstantPoolTypes *constantPoolTypes = reinterpret_cast<VM_JFRConstantPoolTypes *>(userData);
@@ -1753,34 +2302,8 @@ done:
 				}
 			}
 			entry->classLoaderData = (U_64)classLoader;
-			if (classLoader == _vm->anonClassLoader) {
-				entry->classCount = _vm->anonClassCount;
-			} else {
-				entry->classCount = classLoader->loadedClassCount;
-			}
 
-			J9MemorySegment *segment = classLoader->classSegments;
-			while (NULL != segment) {
-				entry->chunkSize += segment->heapAlloc - segment->baseAddress;
-				segment = segment->nextSegmentInClassLoader;
-			}
-
-			entry->blockSize = (I_64)entry->chunkSize;
-
-			J9RAMClassFreeLists *sub4gBlockPtr = &classLoader->sub4gBlock;
-			J9RAMClassFreeLists *frequentlyAccessedBlockPtr = &classLoader->frequentlyAccessedBlock;
-			J9RAMClassFreeLists *inFrequentlyAccessedBlockPtr = &classLoader->inFrequentlyAccessedBlock;
-			UDATA *ramClassSub4gUDATABlockFreeListPtr = sub4gBlockPtr->ramClassUDATABlockFreeList;
-			UDATA *ramClassFreqUDATABlockFreeListPtr = frequentlyAccessedBlockPtr->ramClassUDATABlockFreeList;
-			UDATA *ramClassInFreqUDATABlockFreeListPtr = inFrequentlyAccessedBlockPtr->ramClassUDATABlockFreeList;
-
-			VM_VMHelpers::subtractUDATABlockChain(ramClassSub4gUDATABlockFreeListPtr, &entry->blockSize);
-			VM_VMHelpers::subtractUDATABlockChain(ramClassFreqUDATABlockFreeListPtr, &entry->blockSize);
-			VM_VMHelpers::subtractUDATABlockChain(ramClassInFreqUDATABlockFreeListPtr, &entry->blockSize);
-
-			VM_VMHelpers::subtractFreeListBlocks(sub4gBlockPtr, &entry->blockSize);
-			VM_VMHelpers::subtractFreeListBlocks(frequentlyAccessedBlockPtr, &entry->blockSize);
-			VM_VMHelpers::subtractFreeListBlocks(inFrequentlyAccessedBlockPtr, &entry->blockSize);
+			VM_JFRUtils::getClassloaderStats(_vm, classLoader, &(entry->classCount), &(entry->chunkSize), &(entry->blockSize));
 
 			entry->hiddenClassCount = 0;
 			entry->hiddenChunkSize = 0;
@@ -1797,12 +2320,84 @@ done:
 		vmFuncs->allClassLoadersEndDo(&walkState);
 	}
 
-	VM_JFRConstantPoolTypes(J9VMThread *currentThread)
+	/**
+	 * @brief Generate and add ThreadDump events to _threadDumpTable.
+	 * This function is only used by JFR v1.
+	 *
+	 * @param currentThread[in] The pointer to the current J9VMThread
+	 */
+	void loadThreadDumpEvents(J9VMThread *currentThread)
+	{
+		J9JavaVM *vm = currentThread->javaVM;
+		PORT_ACCESS_FROM_JAVAVM(vm);
+		UDATA bufferSize = vm->peakThreadCount * VM_JFRUtils::THREAD_DUMP_EVENT_SIZE_PER_THREAD;
+		ThreadDumpEntry *entry = (ThreadDumpEntry *)pool_newElement(_threadDumpTable);
+
+		if (NULL == entry) {
+			_buildResult = OutOfMemory;
+			goto done;
+		}
+
+		entry->ticks = (I_64)j9time_nano_time();
+		entry->result = (U_8 *)j9mem_allocate_memory(sizeof(U_8) * bufferSize, J9MEM_CATEGORY_JFR);
+		if (NULL == entry->result) {
+			_buildResult = OutOfMemory;
+			goto done;
+		}
+		entry->resultLength = getThreadDump(currentThread, entry->result, bufferSize);
+
+		_threadDumpCount += 1;
+
+	done:
+		return;
+	}
+
+   /**
+	* @brief Generate and add ThreadAllocationStatistics events to _threadAllocationStatisticsTable.
+	*/
+	void loadThreadAllocationStatisticsEvents()
+	{
+		int64_t time = j9time_nano_time();
+		J9InternalVMFunctions *vmFuncs = _vm->internalVMFunctions;
+		J9MemoryManagerFunctions *mmfns = _vm->memoryManagerFunctions;
+
+		Assert_VM_mustHaveVMAccess(_currentThread);
+		vmFuncs->acquireExclusiveVMAccess(_currentThread);
+
+		J9VMThread *walkThread = J9_LINKED_LIST_START_DO(_vm->mainThread);
+
+		while (NULL != walkThread) {
+			ThreadAllocationStatisticsEntry *entry = (ThreadAllocationStatisticsEntry *)pool_newElement(_threadAllocationStatisticsTable);
+			if (NULL == entry) {
+				_buildResult = OutOfMemory;
+				break;
+			}
+			memset(entry, 0, sizeof(*entry));
+
+			entry->ticks = time;
+			entry->threadIndex = getThreadTID(_currentThread, walkThread);
+			if (isResultNotOKay()) {
+				goto done;
+			}
+			UDATA allocated = 0;
+			mmfns->j9gc_get_cumulative_bytes_allocated_by_thread(walkThread, &allocated);
+			entry->allocated = (U_64)allocated;
+
+			_threadAllocationStatisticsCount += 1;
+			walkThread = J9_LINKED_LIST_NEXT_DO(_vm->mainThread, walkThread);
+		}
+done:
+		vmFuncs->releaseExclusiveVMAccess(_currentThread);
+	}
+
+	VM_JFRConstantPoolTypes(J9VMThread *currentThread, bool newChunk)
 		: _currentThread(currentThread)
 		, _vm(currentThread->javaVM)
 		, _buildResult(OK)
 		, _debug(false)
 		, privatePortLibrary(_vm->portLibrary)
+		, _newChunk(newChunk)
+		, _jfrV2(isJFRV2SupportEnabled(_vm))
 		, _classTable(NULL)
 		, _packageTable(NULL)
 		, _moduleTable(NULL)
@@ -1822,6 +2417,7 @@ done:
 		, _stringUTF8Count(0)
 		, _threadCount(0)
 		, _threadGroupCount(0)
+		, _networkInterfaceNameCount(0)
 		, _executionSampleTable(NULL)
 		, _executionSampleCount(0)
 		, _threadStartTable(NULL)
@@ -1868,6 +2464,35 @@ done:
 		, _garbageCollectionCount(0)
 		, _gcHeapSummaryTable(NULL)
 		, _gcHeapSummaryCount(0)
+		, _networkUtilizationTable(NULL)
+		, _networkUtilizationCount(0)
+		, _dataLossTable(NULL)
+		, _dataLossCount(0)
+		, _threadDumpTable(NULL)
+		, _threadDumpCount(0)
+		, _threadAllocationStatisticsTable(NULL)
+		, _threadAllocationStatisticsCount(0)
+		, _physicalMemoryTable(NULL)
+		, _physicalMemoryCount(0)
+		, _javaEventDataTable(NULL)
+		, _javaEventDataCount(0)
+		, _objectAllocationSampleTable(NULL)
+		, _objectAllocationSampleCount(0)
+		, _shouldWriteJVMInformation(false)
+		, _shouldWriteCPUInformationEvent(false)
+		, _shouldWriteVirtualizationInformationEvent(false)
+		, _shouldWriteOSInformationEvent(false)
+		, _shouldWriteInitialSystemPropertyEvents(false)
+		, _shouldWriteInitialEnvironmentVariableEvents(false)
+		, _shouldWritewriteGCHeapConfigurationEvent(false)
+		, _shouldWriteYoungGenerationConfigurationEvent(false)
+		, _shouldWriteGCConfigurationEvent(false)
+		, _shouldWriteGCTLABConfigurationEvent(false)
+		, _shouldWriteSystemProcess(false)
+		, _shouldWriteNativeLibrary(false)
+		, _shouldWriteModuleRequire(false)
+		, _shouldWriteModuleExport(false)
+		, _shouldWriteGCSurvivorConfigurationEvent(false)
 		, _previousStackTraceEntry(NULL)
 		, _firstStackTraceEntry(NULL)
 		, _previousThreadEntry(NULL)
@@ -1876,6 +2501,8 @@ done:
 		, _firstThreadGroupEntry(NULL)
 		, _previousModuleEntry(NULL)
 		, _firstModuleEntry(NULL)
+		, _previousNetworkInterfaceNameEntry(NULL)
+		, _firstNetworkInterfaceNameEntry(NULL)
 		, _previousMethodEntry(NULL)
 		, _firstMethodEntry(NULL)
 		, _previousClassEntry(NULL)
@@ -1900,13 +2527,13 @@ done:
 			goto done;
 		}
 
-		_classLoaderTable = hashTableNew(OMRPORT_FROM_J9PORT(privatePortLibrary), J9_GET_CALLSITE(), 0, sizeof(ClassloaderEntry), sizeof(J9ClassLoader *), 0, J9MEM_CATEGORY_JFR, classloaderNameHashFn, classloaderNameHashEqualFn, NULL, _vm);
+		_classLoaderTable = hashTableNew(OMRPORT_FROM_J9PORT(privatePortLibrary), J9_GET_CALLSITE(), 0, sizeof(ClassloaderEntry), sizeof(J9ClassLoader *), 0, J9MEM_CATEGORY_JFR, classloaderHashFn, classloaderHashEqualFn, NULL, _vm);
 		if (NULL == _classLoaderTable) {
 			_buildResult = OutOfMemory;
 			goto done;
 		}
 
-		_methodTable = hashTableNew(OMRPORT_FROM_J9PORT(privatePortLibrary), J9_GET_CALLSITE(), 0, sizeof(MethodEntry), sizeof(J9ROMMethod *), 0, J9MEM_CATEGORY_JFR, methodNameHashFn, methodNameHashEqualFn, NULL, _vm);
+		_methodTable = hashTableNew(OMRPORT_FROM_J9PORT(privatePortLibrary), J9_GET_CALLSITE(), 0, sizeof(MethodEntry), sizeof(J9ROMMethod *), 0, J9MEM_CATEGORY_JFR, methodHashFn, methodHashEqualFn, NULL, _vm);
 		if (NULL == _methodTable) {
 			_buildResult = OutOfMemory;
 			goto done;
@@ -1924,12 +2551,6 @@ done:
 			goto done;
 		}
 
-		_threadTable = hashTableNew(OMRPORT_FROM_J9PORT(privatePortLibrary), J9_GET_CALLSITE(), 0, sizeof(ThreadEntry), sizeof(U_64), 0, J9MEM_CATEGORY_JFR, threadHashFn, threadHashEqualFn, NULL, _currentThread);
-		if (NULL == _threadTable) {
-			_buildResult = OutOfMemory;
-			goto done;
-		}
-
 		_stackTraceTable = hashTableNew(OMRPORT_FROM_J9PORT(privatePortLibrary), J9_GET_CALLSITE(), 0, sizeof(StackTraceEntry), sizeof(U_64), 0, J9MEM_CATEGORY_JFR, stackTraceHashFn, stackTraceHashEqualFn, NULL, _vm);
 		if (NULL == _stackTraceTable) {
 			_buildResult = OutOfMemory;
@@ -1938,6 +2559,12 @@ done:
 
 		_threadGroupTable = hashTableNew(OMRPORT_FROM_J9PORT(privatePortLibrary), J9_GET_CALLSITE(), 0, sizeof(ThreadGroupEntry), sizeof(U_64), 0, J9MEM_CATEGORY_JFR, threadGroupHashFn, threadGroupHashEqualFn, NULL, _vm);
 		if (NULL == _threadGroupTable) {
+			_buildResult = OutOfMemory;
+			goto done;
+		}
+
+		_threadTable = pool_new(sizeof(ThreadEntry), 0, sizeof(U_64), 0, J9_GET_CALLSITE(), OMRMEM_CATEGORY_VM, POOL_FOR_PORT(privatePortLibrary));
+		if (NULL == _threadTable) {
 			_buildResult = OutOfMemory;
 			goto done;
 		}
@@ -2008,6 +2635,12 @@ done:
 			goto done;
 		}
 
+		_threadAllocationStatisticsTable = pool_new(sizeof(ThreadAllocationStatisticsEntry), 0, sizeof(U_64), 0, J9_GET_CALLSITE(), OMRMEM_CATEGORY_VM, POOL_FOR_PORT(privatePortLibrary));
+		if (NULL == _threadAllocationStatisticsTable) {
+			_buildResult = OutOfMemory;
+			goto done;
+		}
+
 		_threadContextSwitchRateTable = pool_new(sizeof(ThreadContextSwitchRateEntry), 0, sizeof(U_64), 0, J9_GET_CALLSITE(), OMRMEM_CATEGORY_VM, POOL_FOR_PORT(privatePortLibrary));
 		if (NULL == _threadContextSwitchRateTable) {
 			_buildResult = OutOfMemory;
@@ -2019,6 +2652,13 @@ done:
 			_buildResult = OutOfMemory;
 			goto done;
 		}
+
+		_physicalMemoryTable = pool_new(sizeof(PhysicalMemoryEntry), 0, sizeof(U_64), 0, J9_GET_CALLSITE(), OMRMEM_CATEGORY_VM, POOL_FOR_PORT(privatePortLibrary));
+		if (NULL == _physicalMemoryTable) {
+			_buildResult = OutOfMemory;
+			goto done;
+		}
+
 
 		_systemProcessTable = pool_new(sizeof(SystemProcessEntry), 0, sizeof(U_64), 0, J9_GET_CALLSITE(), OMRMEM_CATEGORY_VM, POOL_FOR_PORT(privatePortLibrary));
 		if (NULL == _systemProcessTable) {
@@ -2074,63 +2714,124 @@ done:
 			goto done;
 		}
 
-		/* Add reserved index for default entries. For strings zero is the empty or NUll string.
-		 * For package zero is the deafult package, for Module zero is the unnamed module. ThreadGroup
-		 * zero is NULL threadGroup.
-		 */
-		_stringUTF8Count += 1;
+		_networkUtilizationTable = pool_new(sizeof(NetworkUtilizationEntry), 0, sizeof(U_64), 0, J9_GET_CALLSITE(), OMRMEM_CATEGORY_VM, POOL_FOR_PORT(privatePortLibrary));
+		if (NULL == _networkUtilizationTable) {
+			_buildResult = OutOfMemory;
+			goto done;
+		}
+
+		_dataLossTable = pool_new(sizeof(DataLossEntry), 0, sizeof(U_64), 0, J9_GET_CALLSITE(), OMRMEM_CATEGORY_VM, POOL_FOR_PORT(privatePortLibrary));
+		if (NULL == _dataLossTable) {
+			_buildResult = OutOfMemory;
+			goto done;
+		}
+
+		_threadDumpTable = pool_new(sizeof(ThreadDumpEntry), 0, sizeof(U_64), 0, J9_GET_CALLSITE(), OMRMEM_CATEGORY_VM, POOL_FOR_PORT(privatePortLibrary));
+		if (NULL == _threadDumpTable) {
+			_buildResult = OutOfMemory;
+			goto done;
+		}
+
+		_javaEventDataTable = pool_new(sizeof(JavaEventDataEntry), 0, sizeof(UDATA), 0, J9_GET_CALLSITE(), OMRMEM_CATEGORY_VM, POOL_FOR_PORT(privatePortLibrary));
+		if (NULL == _javaEventDataTable) {
+			_buildResult = OutOfMemory;
+			goto done;
+		}
+
+		_objectAllocationSampleTable = pool_new(
+				sizeof(ObjectAllocationSampleEntry), 0, sizeof(U_64),
+				0, J9_GET_CALLSITE(), OMRMEM_CATEGORY_VM, POOL_FOR_PORT(privatePortLibrary));
+		if (NULL == _objectAllocationSampleTable) {
+			_buildResult = OutOfMemory;
+			goto done;
+		}
+
 		memset(&_defaultStringUTF8Entry, 0, sizeof(_defaultStringUTF8Entry));
 		_defaultStringUTF8Entry.string = (J9UTF8 *)&nullString;
 
-		_stringUTF8Count += 1;
 		memset(&_unknownClassStringUTF8Entry , 0, sizeof(_unknownClassStringUTF8Entry));
 		_unknownClassStringUTF8Entry.string = (J9UTF8 *)&unknownClass;
 
-		_stringUTF8Count += 1;
 		memset(&_nativeMethodStringUTF8Entry, 0, sizeof(_nativeMethodStringUTF8Entry));
 		_nativeMethodStringUTF8Entry.string = (J9UTF8 *)&nativeMethod;
 
-		_stringUTF8Count += 1;
 		memset(&_nativeMethodSignatureStringUTF8Entry, 0, sizeof(_nativeMethodSignatureStringUTF8Entry));
 		_nativeMethodSignatureStringUTF8Entry.string = (J9UTF8 *)&nativeMethodSignature;
+		if (NULL == _vm->jfrState.checkpointEventTables.stringUTF8Table) {
+			/* Add reserved index for default entries. For strings zero is the empty or NULL string.
+			 * For package zero is the default package, for Module zero is the unnamed module. ThreadGroup
+			 * zero is NULL threadGroup.
+			 */
+			_stringUTF8Count += 5;
+		} else {
+			_globalStringTable = _vm->jfrState.checkpointEventTables.globalStringTable;
+			_stringUTF8Count = _vm->jfrState.checkpointEventTables.globalStringTableCount;
+		}
 
-		_moduleCount += 1;
-		memset(&_defaultModuleEntry, 0, sizeof(_defaultModuleEntry));
-		_firstModuleEntry = &_defaultModuleEntry;
-		_previousModuleEntry = _firstModuleEntry;
-
-		_packageCount += 1;
 		memset(&_defaultPackageEntry, 0, sizeof(_defaultPackageEntry));
 		_defaultPackageEntry.exported = TRUE;
+		_defaultPackageEntry.symbolTableEntry = 4;
 		_defaultPackageEntry.packageName = J9UTF8_DATA((J9UTF8 *)&defaultPackage);
 		_defaultPackageEntry.packageNameLength = J9UTF8_LENGTH((J9UTF8 *)&defaultPackage);
-		_firstPackageEntry = &_defaultPackageEntry;
-		_previousPackageEntry = _firstPackageEntry;
+		if (NULL == _vm->jfrState.checkpointEventTables.packageTable) {
+			_packageCount += 1;
+			_firstPackageEntry = &_defaultPackageEntry;
+			_previousPackageEntry = _firstPackageEntry;
+		} else {
+			_packageCount = _vm->jfrState.checkpointEventTables.packageCount;
+		}
 
-		_threadGroupCount += 1;
-		memset(&_defaultThreadGroup, 0, sizeof(_defaultThreadGroup));
-		_firstThreadGroupEntry = &_defaultThreadGroup;
-		_previousThreadGroupEntry = _firstThreadGroupEntry;
+		if (0 == _vm->jfrState.checkpointEventTables.moduleCount) {
+			_moduleCount += 1;
+			memset(&_defaultModuleEntry, 0, sizeof(_defaultModuleEntry));
+			_firstModuleEntry = &_defaultModuleEntry;
+			_previousModuleEntry = _firstModuleEntry;
+		} else {
+			_moduleCount = _vm->jfrState.checkpointEventTables.moduleCount;
+		}
 
-		_classCount += 1;
-		memset(&_defaultClassEntry, 0, sizeof(_defaultClassEntry));
-		_defaultClassEntry.nameStringUTF8Index = (U_32)UnknownClass;
-		_firstClassEntry = &_defaultClassEntry;
-		_previousClassEntry = _firstClassEntry;
+		if (0 == _vm->jfrState.checkpointEventTables.threadGroupCount) {
+			_threadGroupCount += 1;
+			memset(&_defaultThreadGroup, 0, sizeof(_defaultThreadGroup));
+			_firstThreadGroupEntry = &_defaultThreadGroup;
+			_previousThreadGroupEntry = _firstThreadGroupEntry;
+		} else {
+			_threadGroupCount = _vm->jfrState.checkpointEventTables.threadGroupCount;
+		}
 
-		_methodCount += 1;
-		memset(&_defaultMethodEntry, 0, sizeof(_defaultMethodEntry));
-		_defaultMethodEntry.nameStringUTF8Index = (U_32)NativeMethod;
-		_defaultMethodEntry.descriptorStringUTF8Index = (U_32)NativeMethodSignature;
-		/* default class */
-		_defaultMethodEntry.classIndex = 0;
-		_firstMethodEntry = &_defaultMethodEntry;
-		_previousMethodEntry = _firstMethodEntry;
+		if (0 == _vm->jfrState.checkpointEventTables.classCount) {
+			_classCount += 1;
+			memset(&_defaultClassEntry, 0, sizeof(_defaultClassEntry));
+			_defaultClassEntry.nameStringUTF8Index = (U_32)UnknownClass;
+			_firstClassEntry = &_defaultClassEntry;
+			_previousClassEntry = _firstClassEntry;
+		} else {
+			_classCount = _vm->jfrState.checkpointEventTables.classCount;
+		}
 
-		_stackTraceCount += 1;
-		memset(&_defaultStackTraceEntry, 0, sizeof(_defaultStackTraceEntry));
-		_firstStackTraceEntry = &_defaultStackTraceEntry;
-		_previousStackTraceEntry = _firstStackTraceEntry;
+		if (0 == _vm->jfrState.checkpointEventTables.methodCount) {
+			_methodCount += 1;
+			memset(&_defaultMethodEntry, 0, sizeof(_defaultMethodEntry));
+			_defaultMethodEntry.nameStringUTF8Index = (U_32)NativeMethod;
+			_defaultMethodEntry.descriptorStringUTF8Index = (U_32)NativeMethodSignature;
+			/* default class */
+			_defaultMethodEntry.classIndex = 0;
+			_firstMethodEntry = &_defaultMethodEntry;
+			_previousMethodEntry = _firstMethodEntry;
+		} else {
+			_methodCount = _vm->jfrState.checkpointEventTables.methodCount;
+		}
+
+		_classLoaderCount = _vm->jfrState.checkpointEventTables.classLoaderCount;
+
+		if (0 == _vm->jfrState.checkpointEventTables.stackTraceCount) {
+			memset(&_defaultStackTraceEntry, 0, sizeof(_defaultStackTraceEntry));
+			_firstStackTraceEntry = &_defaultStackTraceEntry;
+			_previousStackTraceEntry = _firstStackTraceEntry;
+			_stackTraceCount += 1;
+		} else {
+			_stackTraceCount = _vm->jfrState.checkpointEventTables.stackTraceCount;
+		}
 
 		/* Leave index 0 as a NULL entry for unknown notifier thread. */
 		_threadCount += 1;
@@ -2142,17 +2843,95 @@ done:
 
 	~VM_JFRConstantPoolTypes()
 	{
-		hashTableForEachDo(_stringUTF8Table, &freeUTF8Strings, _currentThread);
+		if (_newChunk) {
+			hashTableForEachDo(_threadGroupTable, &freeThreadGroupNameEntries, _currentThread);
+			hashTableForEachDo(_stringUTF8Table, &freeUTF8Strings, _currentThread);
+			j9mem_free_memory(_globalStringTable);
+			if (NULL != _vm->jfrState.checkpointEventTables.classTable) {
+				/* Free owned strings and tables persisted across prior chunks.
+				 * Generation 1 has no persisted tables; generation > 1 has tables
+				 * populated by copyToPersistentHashTable in prior non-final instances. */
+				hashTableForEachDo(_vm->jfrState.checkpointEventTables.threadGroupTable, &freeThreadGroupNameEntries, _currentThread);
+				hashTableForEachDo(_vm->jfrState.checkpointEventTables.stringUTF8Table, &freeUTF8Strings, _currentThread);
+				hashTableFree(_vm->jfrState.checkpointEventTables.classTable);
+				hashTableFree(_vm->jfrState.checkpointEventTables.packageTable);
+				hashTableFree(_vm->jfrState.checkpointEventTables.moduleTable);
+				hashTableFree(_vm->jfrState.checkpointEventTables.classLoaderTable);
+				hashTableFree(_vm->jfrState.checkpointEventTables.methodTable);
+				hashTableFree(_vm->jfrState.checkpointEventTables.threadGroupTable);
+				hashTableFree(_vm->jfrState.checkpointEventTables.stringUTF8Table);
+
+				_vm->jfrState.checkpointEventTables.classTable = NULL;
+				_vm->jfrState.checkpointEventTables.packageTable = NULL;
+				_vm->jfrState.checkpointEventTables.moduleTable = NULL;
+				_vm->jfrState.checkpointEventTables.classLoaderTable = NULL;
+				_vm->jfrState.checkpointEventTables.methodTable = NULL;
+				_vm->jfrState.checkpointEventTables.threadGroupTable = NULL;
+				_vm->jfrState.checkpointEventTables.stringUTF8Table = NULL;
+				_vm->jfrState.checkpointEventTables.globalStringTable = NULL;
+				_vm->jfrState.checkpointEventTables.classCount = 0;
+				_vm->jfrState.checkpointEventTables.packageCount = 0;
+				_vm->jfrState.checkpointEventTables.moduleCount = 0;
+				_vm->jfrState.checkpointEventTables.classLoaderCount = 0;
+				_vm->jfrState.checkpointEventTables.methodCount = 0;
+				_vm->jfrState.checkpointEventTables.threadGroupCount = 0;
+				_vm->jfrState.checkpointEventTables.globalStringTableCount = 0;
+				_vm->jfrState.checkpointEventTables.globalStringTable = NULL;
+				_vm->jfrState.checkpointEventTables.stackTraceCount = 0;
+			}
+			_vm->jfrState.chunkGeneration = 0;
+		} else {
+			if (isOkay()) {
+				if (1 == _vm->jfrState.chunkGeneration && (NULL == _vm->jfrState.checkpointEventTables.classTable)) {
+					/* Instead of allocating new tables to persist, simply use the existing tables.
+					 * This is only done for the first generation. NULL check the class table as we may be dealing with
+					 * a generation overflow.
+					 */
+					_vm->jfrState.checkpointEventTables.classTable = _classTable;
+					_vm->jfrState.checkpointEventTables.packageTable = _packageTable;
+					_vm->jfrState.checkpointEventTables.moduleTable = _moduleTable;
+					_vm->jfrState.checkpointEventTables.classLoaderTable = _classLoaderTable;
+					_vm->jfrState.checkpointEventTables.methodTable = _methodTable;
+					_vm->jfrState.checkpointEventTables.threadGroupTable = _threadGroupTable;
+					_vm->jfrState.checkpointEventTables.stringUTF8Table = _stringUTF8Table;
+					_classTable = NULL;
+					_packageTable = NULL;
+					_moduleTable = NULL;
+					_classLoaderTable = NULL;
+					_methodTable = NULL;
+					_threadGroupTable = NULL;
+					_stringUTF8Table = NULL;
+				} else {
+					copyToPersistentHashTable(_vm->jfrState.checkpointEventTables.classTable, _classTable);
+					copyToPersistentHashTable(_vm->jfrState.checkpointEventTables.packageTable, _packageTable);
+					copyToPersistentHashTable(_vm->jfrState.checkpointEventTables.moduleTable, _moduleTable);
+					copyToPersistentHashTable(_vm->jfrState.checkpointEventTables.classLoaderTable, _classLoaderTable);
+					copyToPersistentHashTable(_vm->jfrState.checkpointEventTables.methodTable, _methodTable);
+					copyToPersistentHashTable(_vm->jfrState.checkpointEventTables.threadGroupTable, _threadGroupTable);
+					copyToPersistentHashTable(_vm->jfrState.checkpointEventTables.stringUTF8Table, _stringUTF8Table);
+				}
+
+				_vm->jfrState.checkpointEventTables.globalStringTable = _globalStringTable;
+				_vm->jfrState.checkpointEventTables.globalStringTableCount += _newStringUTF8Count + _newPackageCount;
+				_vm->jfrState.checkpointEventTables.classCount = _classCount;
+				_vm->jfrState.checkpointEventTables.packageCount = _packageCount;
+				_vm->jfrState.checkpointEventTables.moduleCount = _moduleCount;
+				_vm->jfrState.checkpointEventTables.classLoaderCount = _classLoaderCount;
+				_vm->jfrState.checkpointEventTables.methodCount = _methodCount;
+				_vm->jfrState.checkpointEventTables.threadGroupCount = _threadGroupCount;
+				_vm->jfrState.checkpointEventTables.stackTraceCount = _stackTraceCount;
+			}
+		}
+
 		hashTableForEachDo(_stackTraceTable, &freeStackStraceEntries, _currentThread);
-		hashTableForEachDo(_threadTable, &freeThreadNameEntries, _currentThread);
-		hashTableForEachDo(_threadGroupTable, &freeThreadGroupNameEntries, _currentThread);
+		pool_do(_threadTable, &freeThreadNameEntries, _currentThread);
 		hashTableFree(_classTable);
 		hashTableFree(_packageTable);
 		hashTableFree(_moduleTable);
 		hashTableFree(_classLoaderTable);
 		hashTableFree(_methodTable);
 		hashTableFree(_stackTraceTable);
-		hashTableFree(_threadTable);
+		pool_kill(_threadTable);
 		hashTableFree(_threadGroupTable);
 		hashTableFree(_stringUTF8Table);
 		pool_kill(_executionSampleTable);
@@ -2177,7 +2956,14 @@ done:
 		pool_kill(_youngGarbageCollectionTable);
 		pool_kill(_garbageCollectionTable);
 		pool_kill(_gcHeapSummaryTable);
-		j9mem_free_memory(_globalStringTable);
+		pool_kill(_networkUtilizationTable);
+		pool_kill(_dataLossTable);
+		pool_kill(_threadDumpTable);
+		pool_kill(_threadAllocationStatisticsTable);
+		pool_kill(_physicalMemoryTable);
+		pool_kill(_javaEventDataTable);
+		pool_kill(_objectAllocationSampleTable);
+		freeNetworkInterfaceNames();
 	}
 
 };

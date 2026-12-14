@@ -18,6 +18,7 @@
  * [2] https://openjdk.org/legal/assembly-exception.html
  *
  * SPDX-License-Identifier: EPL-2.0 OR Apache-2.0 OR GPL-2.0-only WITH Classpath-exception-2.0 OR GPL-2.0-only WITH OpenJDK-assembly-exception-1.0
+ * Assisted-by: IBM Bob
  *******************************************************************************/
 
 #define J9_EXTERNAL_TO_VM
@@ -45,7 +46,7 @@
 #include "codegen/Instruction.hpp"
 #include "codegen/PrivateLinkage.hpp"
 #include "compile/CompilationTypes.hpp"
-#include "compile/ResolvedMethod.hpp"
+#include "compile/TRResolvedMethod.hpp"
 #include "control/JitDump.hpp"
 #include "control/Recompilation.hpp"
 #include "control/RecompilationInfo.hpp"
@@ -165,6 +166,32 @@ extern TR::OptionSet *findOptionSet(J9Method *, bool);
 #define COMPRESSION_FAILED -1
 #define DECOMPRESSION_FAILED -1
 #define DECOMPRESSION_SUCCEEDED 0
+
+// NOTE: entries here must match the entries in enum AOTIneligibilityReason
+static const char *AOTIneligibilityReasonNames[] = {
+    "",
+    "jniNative",
+    "newInstanceThunk",
+    "methodHandleThunk",
+    "dltCompile",
+    "recompilation",
+    "fullSpeedDebug",
+    "methodIneligible",
+    "nonBootstrapClass",
+    "previousFailure",
+    "fieldWatch",
+    "noSharedCache",
+    "alreadyInSCC",
+    "classNotInSCC",
+    "invalidClassChain",
+    "noStoreAOT",
+    "heuristic",
+    "checkpointInProgress",
+    "jitserver instructed",
+};
+
+static_assert(sizeof(AOTIneligibilityReasonNames) / sizeof(AOTIneligibilityReasonNames[0]) == AOT_INELIGIBLE_LAST_ENTRY,
+    "AOTIneligibilityReasonNames must match AOTIneligibilityReason enum");
 
 #if defined(WINDOWS)
 void setThreadAffinity(unsigned _int64 handle, unsigned long mask)
@@ -774,10 +801,6 @@ bool TR::CompilationInfo::createCompilationInfo(J9JITConfig *jitConfig)
     try {
         TR::RawAllocator rawAllocator(jitConfig->javaVM);
         void *alloc = rawAllocator.allocate(sizeof(TR::CompilationInfo));
-        /* FIXME: Replace this with the appropriate initializers in the constructor */
-        /* Note: there are embedded objects in TR::CompilationInfo that rely on the fact
-           that we do memset this object to 0 */
-        memset(alloc, 0, sizeof(TR::CompilationInfo));
         _compilationRuntime = new (alloc) TR::CompilationInfo(jitConfig);
         jitConfig->compilationRuntime = (void *)_compilationRuntime;
 #ifdef DEBUG
@@ -997,6 +1020,7 @@ TR::CompilationInfoPerThreadBase::CompilationInfoPerThreadBase(TR::CompilationIn
     , _compilationCanBeInterrupted(false)
     , _uninterruptableOperationDepth(0)
     , _compilationThreadState(COMPTHREAD_UNINITIALIZED)
+    , _previousCompilationThreadState(COMPTHREAD_UNINITIALIZED)
     , _compilationShouldBeInterrupted(false)
     ,
 #if defined(J9VM_OPT_JITSERVER)
@@ -1107,7 +1131,8 @@ TR::CompilationInfo::CompilationInfo(J9JITConfig *jitConfig)
     , _classesCachedAtServer(decltype(_classesCachedAtServer)::allocator_type(TR::Compiler->persistentAllocator()))
     ,
 #endif /* defined(J9VM_OPT_JITSERVER) */
-    _persistentMemory(pointer_cast<TR_PersistentMemory *>(jitConfig->scratchSegment))
+    _jitConfig(jitConfig)
+    , _persistentMemory(pointer_cast<TR_PersistentMemory *>(jitConfig->scratchSegment))
     , _sharedCacheReloRuntime(jitConfig)
     , _samplingThreadWaitTimeInDeepIdleToNotifyVM(-1)
     ,
@@ -1124,26 +1149,145 @@ TR::CompilationInfo::CompilationInfo(J9JITConfig *jitConfig)
     , _lastCompThreadID(0)
     , _lastDiagnosticTheadID(0)
     , _arrayOfCompilationInfoPerThread(NULL)
+    , _compInfoForDiagnosticCompilationThread(NULL)
     , _lastAllocatedCompThreadID(0)
+    , _stats()
+    , _intervalStats()
+    , _persistedMethods(NULL)
+    , _methodQueue(NULL)
+    , _methodPool(NULL)
+    , _methodPoolSize(0)
+    , _compilationMonitor(NULL)
+    , _classUnloadMonitor(NULL)
+    , _logMonitor(NULL)
+    , _schedulingMonitor(NULL)
+#if defined(J9VM_JIT_DYNAMIC_LOOP_TRANSFER)
+    , _dltMonitor(NULL)
+    , _freeDLTRecord(NULL)
+    , _numDLTRecords(0)
+#endif
+    , _dltHT(NULL)
+    , _vlogMonitor(NULL)
+    , _rtlogMonitor(NULL)
+    , _iprofilerBufferArrivalMonitor(NULL)
+    , _j9MonitorTable(NULL)
+    , _numSyncCompilations(0)
+    , _numAsyncCompilations(0)
+    , _numCompsUsedForCompDensityCalculations(0)
+    , _numCompThreadsActive(0)
+    , _numCompThreadsJobless(0)
+    , _numCompThreadsCompilingHotterMethods(0)
+    , _numAppThreadsActive(0)
+    , _elapsedTimeNumAppThreadsActiveWasSet(0)
+    , _numQueuedMethods(0)
+    , _maxQueueSize(0)
+    , _numQueuedFirstTimeCompilations(0)
+    , _queueWeight(0)
+    , _cpuUtil(NULL)
+    , _overallCompCpuUtilization(0)
+    , _idleThreshold(0)
+    , _compilationBudget(0)
+    , _warmSCC(TR_maybe)
+    , _compBudgetSupport(false)
+    , _rampDownMCT(false)
+    , _exceedsCompCpuEntitlement(TR_no)
+    , _samplerThread(NULL)
+    , _samplerState(TR::CompilationInfo::SAMPLER_NOT_INITIALIZED)
+    , _prevSamplerState(TR::CompilationInfo::SAMPLER_NOT_INITIALIZED)
+    , _samplingThreadLifetimeState(TR::CompilationInfo::SAMPLE_THR_NOT_CREATED)
+    , _numMethodsFoundInSharedCache(0)
+    , _numInvRequestsInCompQueue(0)
+    , _lastReqStartTime(0)
+    , _lastCompilationsShouldBeInterruptedTime(0)
+    , _statNumAotedMethods(0)
+    , _statNumMethodsFromSharedCache(0)
+    , _statNumAotedMethodsRecompiled(0)
+    , _statNumForcedAotUpgrades(0)
+    , _statNumJNIMethodsCompiled(0)
+    , statCompErrors()
+    , _statNumPriorityChanges(0)
+    , _statNumYields(0)
+    , _statNumUpgradeInterpretedMethod(0)
+    , _statNumDowngradeInterpretedMethod(0)
+    , _statNumUpgradeJittedMethod(0)
+    , _statNumQueuePromotions(0)
+    , _statNumGCRInducedCompilations(0)
+    , _statNumSamplingJProfilingBodies(0)
+    , _statNumJProfilingBodies(0)
+    , _statNumRecompilationForBodiesWithJProfiling(0)
+    , _statNumMethodsFromJProfilingQueue(0)
+    , _statTotalAotQueryTime(0)
+    , _statTotalAotRelocationTime(0)
+    , _numberBytesReadInaccessible(0)
+    , _numberBytesWriteInaccessible(0)
+    , _flags()
+    , _numSeriousFailures(0)
+    , _gpuInitMonitor(NULL)
+#ifdef DEBUG
+    , _traceCompiling(false)
+#endif
+    , _isInShutdownMode(false)
+    , _isSwapMemoryDisabled(false)
+    , _canDisclaimOnSwap(false)
+    , _canDisclaimOnFile(false)
+    , _iprofilerMaxCount(0)
+    , _numGCRQueued(0)
+    , _appSleepNano(0)
+    , _starvationDetected(false)
+    , _totalCompThreadCpuUtilWhenStarvationComputed(0)
+    , _numActiveCompThreadsWhenStarvationComputed(0)
+    , _vmStateOfCrashedThread(0)
+    , _crashWasDueToOrphanedConstRefs(false)
+    , _cachedFreePhysicalMemoryB(0)
+    , _cachedIncompleteFreePhysicalMemory(false)
+    , _cgroupMemorySubsystemEnabled(false)
+    , _suspendThreadDueToLowPhysicalMemory(false)
+    , _interpSamplTrackingInfo(NULL)
+    , _lowCompDensityMode(false)
+    , _hasEnteredLowCompDensityModeInThePast(false)
+    , _compileFromLPQRegardlessOfCPU(false)
+    , _jvmIsStarved(false)
+#if defined(J9VM_OPT_JITSERVER)
+    , _clientSessionHT(NULL)
+    , _classesCachedAtServerMonitor(NULL)
+    , _unloadedClassesTempList(NULL)
+    , _illegalFinalFieldModificationList(NULL)
+    , _sequencingMonitor(NULL)
+    , _compReqSeqNo(0)
+    , _lastCriticalCompReqSeqNo(0)
+    , _newlyExtendedClasses(NULL)
+    , _chTableUpdateFlags(0)
+    , _localGCCounter(0)
+    , _sslRootCerts()
+    , _activationPolicy(JITServer::CompThreadActivationPolicy::AGGRESSIVE)
+    , _sharedROMClassCache(NULL)
+    , _JITServerAOTCacheMap(NULL)
+    , _JITServerAOTDeserializer(NULL)
+#endif
+#if defined(J9VM_OPT_CRIU_SUPPORT)
+    , _crRuntime(NULL)
+#endif
 {
-    // The object is zero-initialized before this method is called
-    //
+#if defined(J9VM_JIT_DYNAMIC_LOOP_TRANSFER)
+    memset(_dltHash, 0, sizeof(_dltHash)); ///< in C++11 notation: _dltHash = {0};
+#endif
+    memset(_statsOptLevels, 0, sizeof(_statsOptLevels)); ///< in C++11 notation: _statsOptLevels = {0};
+#if defined(J9VM_OPT_JITSERVER)
+    memset(_statsRemoteOptLevels, 0,
+        sizeof(_statsRemoteOptLevels)); ///< in C++11 notation: _statsRemoteOptLevels = {0};
+#endif
+#if defined(J9VM_OPT_SHARED_CLASSES)
+    memset(&_javacoreData, 0, sizeof(_javacoreData)); ///< in C++11 notation: _javacoreData = {0};
+#endif
     ::jitConfig = jitConfig;
-    _jitConfig = jitConfig;
 
     // For normal case with compilation on application thread this
     // initialization will be done later after we are sure that
     // the options have been processed
 
-    _vmStateOfCrashedThread = 0;
-    _crashWasDueToOrphanedConstRefs = false;
-
-    _cachedFreePhysicalMemoryB = 0;
-    _cachedIncompleteFreePhysicalMemory = false;
     OMRPORT_ACCESS_FROM_J9PORT(jitConfig->javaVM->portLibrary);
     _cgroupMemorySubsystemEnabled
         = (OMR_CGROUP_SUBSYSTEM_MEMORY == omrsysinfo_cgroup_are_subsystems_enabled(OMR_CGROUP_SUBSYSTEM_MEMORY));
-    _suspendThreadDueToLowPhysicalMemory = false;
     J9MemoryInfo memInfo;
     _isSwapMemoryDisabled = ((omrsysinfo_get_memory_info(&memInfo) == 0) && (0 == memInfo.totalSwap));
 
@@ -1208,19 +1352,8 @@ TR::CompilationInfo::CompilationInfo(J9JITConfig *jitConfig)
     _JProfilingQueue.setCompInfo(this);
     _interpSamplTrackingInfo = new (PERSISTENT_NEW) TR_InterpreterSamplingTracking(this);
 #if defined(J9VM_OPT_JITSERVER)
-    _clientSessionHT = NULL; // This will be set later when options are processed
-    _unloadedClassesTempList = NULL;
-    _illegalFinalFieldModificationList = NULL;
-    _newlyExtendedClasses = NULL;
     _sequencingMonitor = TR::Monitor::create("JIT-SequencingMonitor");
     _classesCachedAtServerMonitor = TR::Monitor::create("JIT-ClassesCachedAtServerMonitor");
-    _compReqSeqNo = 0;
-    _chTableUpdateFlags = 0;
-    _localGCCounter = 0;
-    _activationPolicy = JITServer::CompThreadActivationPolicy::AGGRESSIVE;
-    _sharedROMClassCache = NULL;
-    _JITServerAOTCacheMap = NULL;
-    _JITServerAOTDeserializer = NULL;
 #endif /* defined(J9VM_OPT_JITSERVER) */
 }
 
@@ -1835,7 +1968,8 @@ bool TR::CompilationInfo::SmoothCompilation(TR_MethodToBeCompiled *entry, int32_
         *optLevelAdjustment = 0; // unchanged opt level (default)
     }
 
-    if (shouldAddRequestToUpgradeQueue && entry->getMethodDetails().isNewInstanceThunk())
+    if (shouldAddRequestToUpgradeQueue
+        && (entry->getMethodDetails().isNewInstanceThunk() || entry->getMethodDetails().isMethodHandleThunk()))
         shouldAddRequestToUpgradeQueue = false;
     return shouldAddRequestToUpgradeQueue;
 }
@@ -2070,6 +2204,8 @@ void TR::CompilationInfo::invalidateRequestsForUnloadedMethods(TR_OpaqueClassBlo
                 updateCompQueueAccountingOnDequeue(cur);
                 // decrease the queue weight
                 decreaseQueueWeightBy(cur->_weight);
+                if (vmThread && (vmThread->publicFlags & J9_PUBLIC_FLAGS_VM_ACCESS))
+                    releaseMethodHandleThunkRefs(vmThread, cur);
                 // put back into the pool
                 recycleCompilationEntry(cur);
             } else {
@@ -2420,6 +2556,8 @@ void TR::CompilationInfo::purgeMethodQueue(TR_CompilationErrorCode errorCode)
 
         startPC = compilationEnd(vmThread, cur->getMethodDetails(), _jitConfig, NULL, cur->_oldStartPC,
             false /*preventFutureMethodCountingOnFailure*/);
+        if (vmThread && (vmThread->publicFlags & J9_PUBLIC_FLAGS_VM_ACCESS))
+            releaseMethodHandleThunkRefs(vmThread, cur);
         cur->_newStartPC = startPC;
         cur->_compErrCode = errorCode;
 
@@ -2465,8 +2603,8 @@ void TR::CompilationInfoPerThread::suspendCompilationThread()
             getCompilationInfo()->decNumCompThreadsActive();
 
         if (TR::Options::getCmdLineOptions()->getVerboseOption(TR_VerboseCompilationThreads)) {
-            TR_VerboseLog::writeLineLocked(TR_Vlog_PERF, "t=%6u Suspension request for compThread %d sleeping=%s",
-                (uint32_t)getCompilationInfo()->getPersistentInfo()->getElapsedTime(), getCompThreadId(),
+            TR_VerboseLog::writeLineLocked(TR_Vlog_PERF, "t=%6llu Suspension request for compThread %d sleeping=%s",
+                (unsigned long long)getCompilationInfo()->getPersistentInfo()->getElapsedTime(), getCompThreadId(),
                 getMethodBeingCompiled() ? "NO" : "YES");
         }
 
@@ -2504,8 +2642,8 @@ void TR::CompilationInfo::suspendCompilationThread(bool purgeCompQueue)
             // should we try to interrupt the compilation in progress?
             stoppedOneCompilationThread = true;
             if (TR::Options::getCmdLineOptions()->getVerboseOption(TR_VerboseCompilationThreads)) {
-                TR_VerboseLog::writeLineLocked(TR_Vlog_PERF, "t=%6u Suspension request for compThread %d sleeping=%s",
-                    (uint32_t)getPersistentInfo()->getElapsedTime(), curCompThreadInfoPT->getCompThreadId(),
+                TR_VerboseLog::writeLineLocked(TR_Vlog_PERF, "t=%6llu Suspension request for compThread %d sleeping=%s",
+                    (unsigned long long)getPersistentInfo()->getElapsedTime(), curCompThreadInfoPT->getCompThreadId(),
                     curCompThreadInfoPT->getMethodBeingCompiled() ? "NO" : "YES");
             }
         }
@@ -2537,8 +2675,8 @@ void TR::CompilationInfoPerThread::resumeCompilationThread()
             getCompilationInfo()->incNumCompThreadsActive();
 
         if (TR::Options::getCmdLineOptions()->getVerboseOption(TR_VerboseCompilationThreads)) {
-            TR_VerboseLog::writeLineLocked(TR_Vlog_INFO, "t=%6u Resume request for compThread %d",
-                (uint32_t)getCompilationInfo()->getPersistentInfo()->getElapsedTime(), getCompThreadId());
+            TR_VerboseLog::writeLineLocked(TR_Vlog_INFO, "t=%6llu Resume request for compThread %d",
+                (unsigned long long)getCompilationInfo()->getPersistentInfo()->getElapsedTime(), getCompThreadId());
         }
     }
 
@@ -2602,9 +2740,9 @@ void TR::CompilationInfo::resumeCompilationThread()
         compInfoPTHot->setCompilationThreadState(COMPTHREAD_ACTIVE);
         incNumCompThreadsActive();
         if (TR::Options::getCmdLineOptions()->getVerboseOption(TR_VerboseCompilationThreads)) {
-            TR_VerboseLog::writeLineLocked(TR_Vlog_INFO, "t=%6u Resume compThread %d Qweight=%d active=%d",
-                (uint32_t)getPersistentInfo()->getElapsedTime(), compInfoPTHot->getCompThreadId(), getQueueWeight(),
-                getNumCompThreadsActive());
+            TR_VerboseLog::writeLineLocked(TR_Vlog_INFO, "t=%6llu Resume compThread %d Qweight=%d active=%d",
+                (unsigned long long)getPersistentInfo()->getElapsedTime(), compInfoPTHot->getCompThreadId(),
+                getQueueWeight(), getNumCompThreadsActive());
         }
     }
 
@@ -3213,8 +3351,28 @@ void TR::CompilationInfo::stopCompilationThreads()
 
     static char *printPersistentMem = feGetEnv("TR_PrintPersistentMem");
     if (printPersistentMem) {
-        if (trPersistentMemory)
+        if (trPersistentMemory) {
             trPersistentMemory->printMemStats();
+
+            // Print number of segments from the global persistent allocator.
+            int32_t globalNumSegments = TR::Compiler->persistentMemory()->_persistentAllocator.get().getNumSegments();
+            fprintf(stderr, "Global persistent allocator: %d segments\n", globalNumSegments);
+        }
+
+        // Print RuntimeAssumption allocator segment count when disclaiming is enabled.
+        if (!TR::Options::getCmdLineOptions()->getOption(TR_DisableRuntimeAssumptionDataDisclaiming)) {
+            int32_t raNumSegments = TR_RuntimeAssumptionTable::getRANumSegments();
+            fprintf(stderr, "RuntimeAssumption allocator: %d segments\n", raNumSegments);
+        }
+
+        // Print IProfiler allocator segment count when disclaiming is enabled.
+        if (!TR::Options::getCmdLineOptions()->getOption(TR_DisableIProfilerDataDisclaiming)) {
+            TR::PersistentAllocator *iprofilerAllocator = TR_IProfiler::allocator();
+            if (iprofilerAllocator) {
+                int32_t iProfilerNumSegments = iprofilerAllocator->getNumSegments();
+                fprintf(stderr, "IProfiler allocator: %d segments\n", iProfilerNumSegments);
+            }
+        }
     }
 
     TR_DataCacheManager::getManager()->printStatistics();
@@ -3619,15 +3777,15 @@ IDATA J9THREAD_PROC compilationThreadProc(void *entryarg)
         compInfoPT->setCompilationThreadState(COMPTHREAD_ACTIVE);
         compInfo->incNumCompThreadsActive();
         if (TR::Options::getCmdLineOptions()->getVerboseOption(TR_VerboseCompilationThreads)) {
-            TR_VerboseLog::writeLineLocked(TR_Vlog_INFO, "t=%6u Created compThread %d as ACTIVE",
-                (uint32_t)compInfo->getPersistentInfo()->getElapsedTime(), compInfoPT->getCompThreadId());
+            TR_VerboseLog::writeLineLocked(TR_Vlog_INFO, "t=%6llu Created compThread %d as ACTIVE",
+                (unsigned long long)compInfo->getPersistentInfo()->getElapsedTime(), compInfoPT->getCompThreadId());
         }
     } else // all other compilation threads should start as suspended
     {
         compInfoPT->setCompilationThreadState(COMPTHREAD_SIGNAL_SUSPEND);
         if (TR::Options::getCmdLineOptions()->getVerboseOption(TR_VerboseCompilationThreads)) {
-            TR_VerboseLog::writeLineLocked(TR_Vlog_INFO, "t=%6u Created compThread %d as SUSPENDED",
-                (uint32_t)compInfo->getPersistentInfo()->getElapsedTime(), compInfoPT->getCompThreadId());
+            TR_VerboseLog::writeLineLocked(TR_Vlog_INFO, "t=%6llu Created compThread %d as SUSPENDED",
+                (unsigned long long)compInfo->getPersistentInfo()->getElapsedTime(), compInfoPT->getCompThreadId());
         }
     }
     compInfo->releaseCompMonitor(compThread);
@@ -4012,8 +4170,8 @@ void TR::CompilationInfoPerThread::processEntries()
                     compInfo->decNumCompThreadsActive();
                     if (TR::Options::getCmdLineOptions()->getVerboseOption(TR_VerboseCompilationThreads)) {
                         TR_VerboseLog::writeLineLocked(TR_Vlog_INFO,
-                            "t=%6u Suspending compThread %d due to %s Qweight=%d active=%d overallCompCpuUtil=%d",
-                            (uint32_t)compInfo->getPersistentInfo()->getElapsedTime(), getCompThreadId(),
+                            "t=%6llu Suspending compThread %d due to %s Qweight=%d active=%d overallCompCpuUtil=%d",
+                            (unsigned long long)compInfo->getPersistentInfo()->getElapsedTime(), getCompThreadId(),
                             compThreadAction == TR::CompilationInfo::SUSPEND_COMP_THREAD_EXCEED_CPU_ENTITLEMENT
                                 ? "exceeding CPU entitlement"
                                 : "empty queue",
@@ -4029,10 +4187,10 @@ void TR::CompilationInfoPerThread::processEntries()
                     int32_t sleepTimeMs = compInfo->computeCompThreadSleepTime(getLastCompilationDuration());
                     if (TR::Options::getCmdLineOptions()->getVerboseOption(TR_VerboseCompilationThreads)) {
                         TR_VerboseLog::writeLineLocked(TR_Vlog_INFO,
-                            "t=%6u compThread %d sleeping %d ms due to throttling Qweight=%d active=%d "
+                            "t=%6llu compThread %d sleeping %d ms due to throttling Qweight=%d active=%d "
                             "overallCompCpuUtil=%d",
-                            (uint32_t)compInfo->getPersistentInfo()->getElapsedTime(), getCompThreadId(), sleepTimeMs,
-                            compInfo->getQueueWeight(), compInfo->getNumCompThreadsActive(),
+                            (unsigned long long)compInfo->getPersistentInfo()->getElapsedTime(), getCompThreadId(),
+                            sleepTimeMs, compInfo->getQueueWeight(), compInfo->getNumCompThreadsActive(),
                             compInfo->getOverallCompCpuUtilization());
                     }
                     compInfo->debugPrint(compThread, "\tcompilation thread waiting some time\n");
@@ -4066,8 +4224,8 @@ void TR::CompilationInfoPerThread::processEntries()
                 compInfo->decNumCompThreadsActive();
                 if (TR::Options::isAnyVerboseOptionSet(TR_VerboseCompilationThreads, TR_VerbosePerformance)) {
                     TR_VerboseLog::writeLineLocked(TR_Vlog_PERF,
-                        "t=%6u Suspending compilation thread %d due to insufficient resources",
-                        (uint32_t)compInfo->getPersistentInfo()->getElapsedTime(), getCompThreadId());
+                        "t=%6llu Suspending compilation thread %d due to insufficient resources",
+                        (unsigned long long)compInfo->getPersistentInfo()->getElapsedTime(), getCompThreadId());
                 }
             }
         } else {
@@ -4079,8 +4237,8 @@ void TR::CompilationInfoPerThread::processEntries()
             if (TR::Options::isAnyVerboseOptionSet(TR_VerboseCompilationThreads, TR_VerbosePerformance,
                     TR_VerboseCompFailure)) {
                 TR_VerboseLog::writeLineLocked(TR_Vlog_PERF,
-                    "t=%6u Disable further compilation due to OOM while processing compile entries",
-                    (uint32_t)compInfo->getPersistentInfo()->getElapsedTime());
+                    "t=%6llu Disable further compilation due to OOM while processing compile entries",
+                    (unsigned long long)compInfo->getPersistentInfo()->getElapsedTime());
             }
             compInfo->purgeMethodQueue(compilationVirtualAddressExhaustion);
             // Must change the state to prevent an infinite loop
@@ -4177,6 +4335,8 @@ void TR::CompilationInfoPerThread::processEntry(TR_MethodToBeCompiled &entry,
         compInfo->debugPrint(compThread, "\tacquiring compilation monitor\n");
         compInfo->acquireCompMonitor(compThread);
         compInfo->debugPrint(compThread, "+CM\n");
+
+        TR::CompilationInfo::releaseMethodHandleThunkRefs(compThread, &entry);
 
         // Release VM access
         //
@@ -4284,8 +4444,8 @@ void TR::CompilationInfoPerThread::processEntry(TR_MethodToBeCompiled &entry,
                 if (TR::Options::isAnyVerboseOptionSet(TR_VerboseJITServer, TR_VerboseCompilationDispatch,
                         TR_VerbosePerformance, TR_VerboseCompFailure))
                     TR_VerboseLog::writeLineLocked(TR_Vlog_JITServer,
-                        "t=%6u Buffering an upgrade request into the LPQ: j9method=%p",
-                        (uint32_t)compInfo->getPersistentInfo()->getElapsedTime(),
+                        "t=%6llu Buffering an upgrade request into the LPQ: j9method=%p",
+                        (unsigned long long)compInfo->getPersistentInfo()->getElapsedTime(),
                         entry.getMethodDetails().getMethod());
                 compInfo->getLowPriorityCompQueue().addUpgradeReqToLPQ(getMethodBeingCompiled(),
                     TR_MethodToBeCompiled::REASON_SERVER_UNAVAILABLE);
@@ -4400,8 +4560,8 @@ void TR::CompilationInfoPerThread::processEntry(TR_MethodToBeCompiled &entry,
         setCompilationThreadState(COMPTHREAD_SIGNAL_SUSPEND);
         compInfo->decNumCompThreadsActive();
         if (TR::Options::getCmdLineOptions()->getVerboseOption(TR_VerboseCompilationThreads)) {
-            TR_VerboseLog::writeLineLocked(TR_Vlog_INFO, "t=%6u Suspend compThread %d Qweight=%d active=%d %s %s %s",
-                (uint32_t)compInfo->getPersistentInfo()->getElapsedTime(), getCompThreadId(),
+            TR_VerboseLog::writeLineLocked(TR_Vlog_INFO, "t=%6llu Suspend compThread %d Qweight=%d active=%d %s %s %s",
+                (unsigned long long)compInfo->getPersistentInfo()->getElapsedTime(), getCompThreadId(),
                 compInfo->getQueueWeight(), compInfo->getNumCompThreadsActive(),
                 compInfo->getRampDownMCT() ? "RampDownMCT" : "",
                 compInfo->getSuspendThreadDueToLowPhysicalMemory() ? "LowPhysicalMem" : "",
@@ -4419,8 +4579,8 @@ void TR::CompilationInfoPerThread::processEntry(TR_MethodToBeCompiled &entry,
             compInfo->getCompilationMonitor()->notifyAll();
             if (TR::Options::getCmdLineOptions()->getVerboseOption(TR_VerboseCompilationThreads)) {
                 TR_VerboseLog::writeLineLocked(TR_Vlog_INFO,
-                    "t=%6u compThread %d notifying other sleeping comp threads. Jobless=%d",
-                    (uint32_t)compInfo->getPersistentInfo()->getElapsedTime(), getCompThreadId(),
+                    "t=%6llu compThread %d notifying other sleeping comp threads. Jobless=%d",
+                    (unsigned long long)compInfo->getPersistentInfo()->getElapsedTime(), getCompThreadId(),
                     compInfo->getNumCompThreadsJobless());
             }
         }
@@ -4848,8 +5008,8 @@ TR_MethodToBeCompiled *TR::CompilationInfo::addMethodToBeCompiled(TR::IlGenerato
                 }
                 if (TR::Options::getCmdLineOptions()->getVerboseOption(TR_VerboseCompilationThreads))
                     TR_VerboseLog::writeLineLocked(TR_Vlog_INFO,
-                        "t=%6u High priority req (0x%x) blocked by priority 0x%x",
-                        (uint32_t)getPersistentInfo()->getElapsedTime(), priority, lowPriCompReq->_priority);
+                        "t=%6llu High priority req (0x%x) blocked by priority 0x%x",
+                        (unsigned long long)getPersistentInfo()->getElapsedTime(), priority, lowPriCompReq->_priority);
             }
         }
 
@@ -4874,9 +5034,9 @@ TR_MethodToBeCompiled *TR::CompilationInfo::addMethodToBeCompiled(TR::IlGenerato
 
             compInfoPT->resumeCompilationThread();
             if (TR::Options::getCmdLineOptions()->getVerboseOption(TR_VerboseCompilationThreads)) {
-                TR_VerboseLog::writeLineLocked(TR_Vlog_INFO, "t=%6u Activate compThread %d Qweight=%d active=%d",
-                    (uint32_t)getPersistentInfo()->getElapsedTime(), compInfoPT->getCompThreadId(), getQueueWeight(),
-                    getNumCompThreadsActive());
+                TR_VerboseLog::writeLineLocked(TR_Vlog_INFO, "t=%6llu Activate compThread %d Qweight=%d active=%d",
+                    (unsigned long long)getPersistentInfo()->getElapsedTime(), compInfoPT->getCompThreadId(),
+                    getQueueWeight(), getNumCompThreadsActive());
             }
         }
     }
@@ -5481,23 +5641,37 @@ void TR::CompilationInfo::recycleCompilationEntry(TR_MethodToBeCompiled *entry)
     }
 }
 
-static void deleteMethodHandleRef(J9::MethodHandleThunkDetails &details, J9VMThread *vmThread, TR_FrontEnd *fe)
+void TR::CompilationInfo::releaseMethodHandleThunkRefs(J9VMThread *vmThread, TR::IlGeneratorMethodDetails &details)
 {
-    bool verboseDetails = TR::Options::getCmdLineOptions()->getVerboseOption(TR_VerboseMethodHandleDetails);
-    TR_J9VMBase *fej9 = (TR_J9VMBase *)fe;
+    TR_ASSERT(vmThread && (vmThread->publicFlags & J9_PUBLIC_FLAGS_VM_ACCESS),
+        "%p must have VM access to release MethodHandle thunk refs", vmThread);
 
-    if (verboseDetails) {
-        TR::VMAccessCriticalSection deleteMethodHandleRef(fej9);
-        uintptr_t methodHandle = *details.getHandleRef();
+    if (!details.isMethodHandleThunk())
+        return;
+
+    J9::MethodHandleThunkDetails &thunkDetails = static_cast<J9::MethodHandleThunkDetails &>(details);
+    uintptr_t *handleRef = thunkDetails.getHandleRef();
+    uintptr_t *argRef = thunkDetails.getArgRef();
+    if (!handleRef) // already released
+        return;
+
+    if (TR::Options::getCmdLineOptions()->getVerboseOption(TR_VerboseMethodHandleDetails))
         TR_VerboseLog::writeLineLocked(TR_Vlog_MHD, "%p   Deleting MethodHandle %p global reference", vmThread,
-            (j9object_t)methodHandle);
-    }
+            (void *)*handleRef);
 
-    vmThread->javaVM->internalVMFunctions->j9jni_deleteGlobalRef((JNIEnv *)vmThread, (jobject)details.getHandleRef(),
-        false);
-    if (details.getArgRef())
-        vmThread->javaVM->internalVMFunctions->j9jni_deleteGlobalRef((JNIEnv *)vmThread, (jobject)details.getArgRef(),
-            false);
+    J9InternalVMFunctions *vmFuncs = vmThread->javaVM->internalVMFunctions;
+    vmFuncs->j9jni_deleteGlobalRef((JNIEnv *)vmThread, (jobject)handleRef, false);
+    if (argRef)
+        vmFuncs->j9jni_deleteGlobalRef((JNIEnv *)vmThread, (jobject)argRef, false);
+    thunkDetails.clearRefs();
+}
+
+void TR::CompilationInfo::releaseMethodHandleThunkRefs(J9VMThread *vmThread, TR_MethodToBeCompiled *entry)
+{
+    // do nothing in JITServer mode as the references belong to the client
+    if (entry->isOutOfProcessCompReq())
+        return;
+    releaseMethodHandleThunkRefs(vmThread, entry->getMethodDetails());
 }
 
 /**
@@ -5701,9 +5875,9 @@ void *TR::CompilationInfo::compileOnSeparateThread(J9VMThread *vmThread, TR::IlG
             shouldReturn = false;
             if (TR::Options::isAnyVerboseOptionSet(TR_VerboseCompFailure, TR_VerboseCompileRequest)) {
                 TR_VerboseLog::writeLineLocked(TR_Vlog_FAILURE,
-                    "t=%u <WARNING: JIT Compilations are suspended. Current request will be coalesced with existing "
+                    "t=%llu <WARNING: JIT Compilations are suspended. Current request will be coalesced with existing "
                     "one in the queue>",
-                    (uint32_t)getPersistentInfo()->getElapsedTime());
+                    (unsigned long long)getPersistentInfo()->getElapsedTime());
             }
         }
 
@@ -5718,8 +5892,8 @@ void *TR::CompilationInfo::compileOnSeparateThread(J9VMThread *vmThread, TR::IlG
             updateCompilationErrorStats(compilationSuspended);
 
             if (TR::Options::isAnyVerboseOptionSet(TR_VerboseCompFailure, TR_VerboseCompileRequest)) {
-                TR_VerboseLog::writeLineLocked(TR_Vlog_FAILURE, "t=%u <WARNING: JIT Compilations are suspended>",
-                    (uint32_t)getPersistentInfo()->getElapsedTime());
+                TR_VerboseLog::writeLineLocked(TR_Vlog_FAILURE, "t=%llu <WARNING: JIT Compilations are suspended>",
+                    (unsigned long long)getPersistentInfo()->getElapsedTime());
             }
 
             return startPC;
@@ -5908,8 +6082,8 @@ void *TR::CompilationInfo::compileOnSeparateThread(J9VMThread *vmThread, TR::IlG
             *compErrCode = compilationInProgress; // Will be performed later
         if (TR::Options::isAnyVerboseOptionSet(TR_VerbosePerformance, TR_VerboseJITServer, TR_VerboseCompileRequest)) {
             TR_VerboseLog::writeLineLocked(TR_Vlog_CR,
-                "t=%u Postponing recompilation for j9method=%p due to low compilation density mode",
-                (uint32_t)getPersistentInfo()->getElapsedTime(), method);
+                "t=%llu Postponing recompilation for j9method=%p due to low compilation density mode",
+                (unsigned long long)getPersistentInfo()->getElapsedTime(), method);
         }
         return 0; // mark that compilation is not yet done
     }
@@ -6612,8 +6786,8 @@ void TR::CompilationInfoPerThreadBase::generatePerfToolEntry()
         if (!getPerfFile()) // couldn't open the file
         {
             if (TR::Options::getJITCmdLineOptions()->getVerboseOption(TR_VerboseCompFailure))
-                TR_VerboseLog::writeLineLocked(TR_Vlog_FAILURE, "t=%u WARNING: Cannot open perf tool file: %s",
-                    (uint32_t)_compInfo.getPersistentInfo()->getElapsedTime(),
+                TR_VerboseLog::writeLineLocked(TR_Vlog_FAILURE, "t=%llu WARNING: Cannot open perf tool file: %s",
+                    (unsigned long long)_compInfo.getPersistentInfo()->getElapsedTime(),
                     perfFilename); // even if snprintf failed above we should still be ok.
             // Do we want a message without verbose log being specified?
         }
@@ -6820,8 +6994,8 @@ void TR::CompilationInfoPerThreadBase::downgradeLocalCompilationIfLowPhysicalMem
             if (TR::Options::isAnyVerboseOptionSet(TR_VerboseJITServer, TR_VerboseCompilationDispatch,
                     TR_VerbosePerformance, TR_VerboseCompFailure))
                 TR_VerboseLog::writeLineLocked(TR_Vlog_JITServer,
-                    "t=%6u Downgraded a forced local compilation to cold due to low memory: j9method=%p",
-                    (uint32_t)_compInfo.getPersistentInfo()->getElapsedTime(), method);
+                    "t=%6llu Downgraded a forced local compilation to cold due to low memory: j9method=%p",
+                    (unsigned long long)_compInfo.getPersistentInfo()->getElapsedTime(), method);
             entry->_optimizationPlan->setOptLevel(cold);
             entry->_optimizationPlan->setOptLevelDowngraded(true);
             entry->_optimizationPlan->setDisableGCR(); // disable GCR to prevent aggressive recompilation
@@ -6840,8 +7014,8 @@ void TR::CompilationInfoPerThreadBase::downgradeLocalCompilationIfLowPhysicalMem
  * @param aotCachedMethod Pointer to a pointer to the AOT code to be relocated (if it exists) (output)
  * @param trMemory Reference to the TR_Memory associated with this compilation (input)
  * @param canDoRelocatableCompile Reference to a bool; indicates if the current compilation can be AOT compiled (output)
- * @param eligibleForRelocatableCompile Reference to a bool; Indicates if the current compilation is eligible for AOT
- * (output)
+ * @param ineligibleForRelocatableCompile Reference to a AOTIneligibilityReason; Indicates the reason the current
+ * compilation is ineligible for AOT compilation, or RELOCATABLE_COMPILE_OK if eligible. (output)
  * @param reloRuntime Pointer to a TR_RelocationRuntime; NULL if JVM does not have AOT support (input)
  *
  * This method is used to perform a set of tasks needed before attempting a compilation.
@@ -6850,7 +7024,7 @@ void TR::CompilationInfoPerThreadBase::downgradeLocalCompilationIfLowPhysicalMem
  */
 void TR::CompilationInfoPerThreadBase::preCompilationTasks(J9VMThread *vmThread, TR_MethodToBeCompiled *entry,
     J9Method *method, const void **aotCachedMethod, TR_Memory &trMemory, bool &canDoRelocatableCompile,
-    bool &eligibleForRelocatableCompile, TR_RelocationRuntime *reloRuntime)
+    AOTIneligibilityReason &ineligibleForRelocatableCompile, TR_RelocationRuntime *reloRuntime)
 {
     TR_J9VMBase *fe = TR_J9VMBase::get(_jitConfig, vmThread);
     if (NULL == fe)
@@ -7035,63 +7209,78 @@ void TR::CompilationInfoPerThreadBase::preCompilationTasks(J9VMThread *vmThread,
         // Determine if we need to perform an AOT compilation
         //
         if (entry->isOutOfProcessCompReq()) {
+#if defined(J9VM_OPT_JITSERVER)
             // Since all of the preliminary checks have already been done at the client,
-            // eligibleForRelocatableCompile should be true at the server side if the client
+            // ineligibleForRelocatableCompile should be true at the server side if the client
             // requests AOT.
-            eligibleForRelocatableCompile = entry->_useAotCompilation;
+            ineligibleForRelocatableCompile
+                = entry->_useAotCompilation ? RELOCATABLE_COMPILE_OK : AOT_INELIGIBLE_JITSERVER_INSTRUCTED;
+#endif
         } else {
             TR::IlGeneratorMethodDetails &details = entry->getMethodDetails();
             // Test for this method's suitability for a relocatable compile, ignoring any
             // local SCC criteria.
-            bool withoutSCCEligibleForRelocatableCompile =
-                // Unsupported compilations
-                !entry->isJNINative() && !details.isNewInstanceThunk() && !details.isMethodHandleThunk()
-                && !entry->isDLTCompile()
+            AOTIneligibilityReason ineligibilityReasonForRelocatableCompileDisregardingSCC = RELOCATABLE_COMPILE_OK;
 
-                // Only generate AOT compilations for first time compiles
-                && !TR::CompilationInfo::isCompiled(method)
+            // Unsupported compilations
+            if (entry->isJNINative())
+                ineligibilityReasonForRelocatableCompileDisregardingSCC = AOT_INELIGIBLE_JNI;
+            else if (details.isNewInstanceThunk())
+                ineligibilityReasonForRelocatableCompileDisregardingSCC = AOT_INELIGIBLE_NEW_INSTANCE_THUNK;
+            else if (details.isMethodHandleThunk())
+                ineligibilityReasonForRelocatableCompileDisregardingSCC = AOT_INELIGIBLE_METHOD_HANDLE_THUNK;
+            else if (entry->isDLTCompile())
+                ineligibilityReasonForRelocatableCompileDisregardingSCC = AOT_INELIGIBLE_DLT;
+            // Only generate AOT compilations for first time compiles
+            else if (TR::CompilationInfo::isCompiled(method))
+                ineligibilityReasonForRelocatableCompileDisregardingSCC = AOT_INELIGIBLE_RECOMP;
+            // See eclipse-openj9/openj9#11879 for details
+            else if (TR::Options::getCmdLineOptions()->getOption(TR_FullSpeedDebug) && entry->_oldStartPC)
+                ineligibilityReasonForRelocatableCompileDisregardingSCC = AOT_INELIGIBLE_FSD;
+            // Eligibility checks
+            else if (_compInfo.isMethodIneligibleForAot(method, &trMemory, fe))
+                ineligibilityReasonForRelocatableCompileDisregardingSCC = AOT_INELIGIBLE_METHOD;
+            else if (TR::Options::getAOTCmdLineOptions()->getOption(TR_AOTCompileOnlyFromBootstrap)
+                && !fe->isClassLibraryMethod((TR_OpaqueMethodBlock *)method))
+                ineligibilityReasonForRelocatableCompileDisregardingSCC = AOT_INELIGIBLE_BOOTSTRAP_ONLY;
+            // Including this here has the effect of forbidding JITServer AOT cache compilations
+            // following local AOT failures that we could technically recover from (e.g., failing
+            // to load a method from the SCC because initial class chain validation failed). We
+            // have it here nevertheless because in most cases we should not send remote AOT cache
+            // compilation requests if this flag is set, and distinguishing these two types of failures
+            // would complicate the retry logic.
+            else if (entry->_doNotAOTCompile)
+                ineligibilityReasonForRelocatableCompileDisregardingSCC = AOT_INELIGIBLE_PREV_FAIL;
+            // Do not perform AOT compilation if field watch is enabled; there
+            // is no benefit to having an AOT body with field watch as it increases
+            // the validation complexity, and in case the fields being watched changes,
+            // the AOT body cannot be loaded
+            else if (_jitConfig->inlineFieldWatches)
+                ineligibilityReasonForRelocatableCompileDisregardingSCC = AOT_INELIGIBLE_FIELD_WATCH;
 
-                // See eclipse-openj9/openj9#11879 for details
-                && (!TR::Options::getCmdLineOptions()->getOption(TR_FullSpeedDebug) || !entry->_oldStartPC)
-
-                // Eligibility checks
-                && !_compInfo.isMethodIneligibleForAot(method, &trMemory, fe)
-                && (!TR::Options::getAOTCmdLineOptions()->getOption(TR_AOTCompileOnlyFromBootstrap)
-                        || fe->isClassLibraryMethod((TR_OpaqueMethodBlock *)method),
-                    true)
-                // Including this here has the effect of forbidding JITServer AOT cache compilations
-                // following local AOT failures that we could technically recover from (e.g., failing
-                // to load a method from the SCC because initial class chain validation failed). We
-                // have it here nevertheless because in most cases we should not send remote AOT cache
-                // compilation requests if this flag is set, and distinguishing these two types of failures
-                // would complicate the retry logic.
-                && !entry->_doNotAOTCompile
-
-                // Do not perform AOT compilation if field watch is enabled; there
-                // is no benefit to having an AOT body with field watch as it increases
-                // the validation complexity, and in case the fields being watched changes,
-                // the AOT body cannot be loaded
-                && !_jitConfig->inlineFieldWatches;
-
-            eligibleForRelocatableCompile = withoutSCCEligibleForRelocatableCompile
-
+            AOTIneligibilityReason ineligibilityReasonForRelocatableCompile
+                = ineligibilityReasonForRelocatableCompileDisregardingSCC;
+            if (ineligibilityReasonForRelocatableCompile == RELOCATABLE_COMPILE_OK) {
                 // Shared Classes Enabled
-                && TR::Options::sharedClassCache()
-
+                if (!TR::Options::sharedClassCache())
+                    ineligibilityReasonForRelocatableCompile = AOT_INELIGIBLE_NO_SCC;
                 // If using a loadLimit/loadLimitFile, don't do an AOT compilation
                 // for a method body that's already in the SCC
-                && entry->_methodIsInSharedCache != TR_yes
-
+                else if (entry->_methodIsInSharedCache == TR_yes)
+                    ineligibilityReasonForRelocatableCompile = AOT_INELIGIBLE_ALREADY_IN_SCC;
                 // Eligibility checks
-                && fe->sharedCache()->isClassInSharedCache(J9_CLASS_FROM_METHOD(method))
-
+                else if (!fe->sharedCache()->isClassInSharedCache(J9_CLASS_FROM_METHOD(method)))
+                    ineligibilityReasonForRelocatableCompile = AOT_INELIGIBLE_CLASS_NOT_IN_SCC;
                 // Ensure we can generate a class chain for the class of the
                 // method to be compiled
-                && (TR_SharedCache::INVALID_CLASS_CHAIN_OFFSET
-                    != fe->sharedCache()->rememberClass(J9_CLASS_FROM_METHOD(method)));
+                else if (TR_SharedCache::INVALID_CLASS_CHAIN_OFFSET
+                    == fe->sharedCache()->rememberClass(J9_CLASS_FROM_METHOD(method)))
+                    ineligibilityReasonForRelocatableCompile = AOT_INELIGIBLE_CLASS_CHAIN;
+            }
 
 #if defined(J9VM_OPT_JITSERVER)
-            eligibleForRemoteAOTNoSCCCompile = withoutSCCEligibleForRelocatableCompile
+            eligibleForRemoteAOTNoSCCCompile
+                = (ineligibilityReasonForRelocatableCompileDisregardingSCC == RELOCATABLE_COMPILE_OK)
                 && persistentInfo->getRemoteCompilationMode() == JITServer::CLIENT
                 && persistentInfo->getJITServerUseAOTCache() // Ideally we would check if the options allow us to use
                                                              // the AOT cache for this method
@@ -7101,6 +7290,7 @@ void TR::CompilationInfoPerThreadBase::preCompilationTasks(J9VMThread *vmThread,
                                                       // JITServer any messages in this mode
                 && !cannotDoRemoteCompilation; // Make sure remote compilations are possible (no strong guarantees)
 #endif /* defined(J9VM_OPT_JITSERVER) */
+            ineligibleForRelocatableCompile = ineligibilityReasonForRelocatableCompile;
         }
 
 #if defined(J9VM_OPT_CRIU_SUPPORT)
@@ -7112,7 +7302,7 @@ void TR::CompilationInfoPerThreadBase::preCompilationTasks(J9VMThread *vmThread,
 #endif /* defined(J9VM_OPT_JITSERVER) */
 #endif
 
-        bool sharedClassTest = eligibleForRelocatableCompile
+        bool sharedClassTest = (ineligibleForRelocatableCompile == RELOCATABLE_COMPILE_OK)
 #if defined(J9VM_OPT_CRIU_SUPPORT)
             && !checkpointInProgress
 #endif
@@ -7169,6 +7359,19 @@ void TR::CompilationInfoPerThreadBase::preCompilationTasks(J9VMThread *vmThread,
                     }
 #endif /* defined(J9VM_OPT_JITSERVER) */
                 }
+            }
+        }
+        if (!canDoRelocatableCompile && ineligibleForRelocatableCompile == RELOCATABLE_COMPILE_OK) {
+#if defined(J9VM_OPT_CRIU_SUPPORT)
+            if (checkpointInProgress)
+                ineligibleForRelocatableCompile = AOT_INELIGIBLE_CHECKPOINT_IN_PROGRESS;
+            else
+#endif
+            {
+                if (TR::Options::getAOTCmdLineOptions()->getOption(TR_NoStoreAOT))
+                    ineligibleForRelocatableCompile = AOT_INELIGIBLE_NO_STORE_AOT;
+                else
+                    ineligibleForRelocatableCompile = AOT_INELIGIBLE_HEURISTIC;
             }
         }
 #if defined(J9VM_OPT_JITSERVER)
@@ -7256,8 +7459,8 @@ void TR::CompilationInfoPerThreadBase::preCompilationTasks(J9VMThread *vmThread,
                 if (TR::Options::isAnyVerboseOptionSet(TR_VerbosePerformance, TR_VerboseJITServer,
                         TR_VerboseCompilationDispatch))
                     TR_VerboseLog::writeLineLocked(TR_Vlog_DISPATCH,
-                        "t=%u Changed the remote sync compilation to a local sync cold compilation: j9method=%p",
-                        (uint32_t)persistentInfo->getElapsedTime(), method);
+                        "t=%llu Changed the remote sync compilation to a local sync cold compilation: j9method=%p",
+                        (unsigned long long)persistentInfo->getElapsedTime(), method);
             }
             // We want to suppress remote compilations when the JVM has compiled most
             // of the methods that are important to performance.
@@ -7286,9 +7489,9 @@ void TR::CompilationInfoPerThreadBase::preCompilationTasks(J9VMThread *vmThread,
                         if (TR::Options::isAnyVerboseOptionSet(TR_VerbosePerformance, TR_VerboseJITServer,
                                 TR_VerboseCompilationDispatch)) {
                             TR_VerboseLog::writeLineLocked(TR_Vlog_DISPATCH,
-                                "t=%u Changed remote warm compilation into local cold for j9method=%p due to low "
+                                "t=%llu Changed remote warm compilation into local cold for j9method=%p due to low "
                                 "compilation density mode",
-                                (uint32_t)persistentInfo->getElapsedTime(), method);
+                                (unsigned long long)persistentInfo->getElapsedTime(), method);
                         }
                         // Add an upgrade recomp if possible
                         if (!entry->isJNINative() && !details.isNewInstanceThunk() && !details.isMethodHandleThunk()
@@ -7303,8 +7506,8 @@ void TR::CompilationInfoPerThreadBase::preCompilationTasks(J9VMThread *vmThread,
                                 if (TR::Options::isAnyVerboseOptionSet(TR_VerbosePerformance, TR_VerboseJITServer,
                                         TR_VerboseCompilationDispatch)) {
                                     TR_VerboseLog::writeLineLocked(TR_Vlog_DISPATCH,
-                                        "t=%u Will enqueue an upgrade compilation into LPQ for j9method=%p",
-                                        (uint32_t)persistentInfo->getElapsedTime(), method);
+                                        "t=%llu Will enqueue an upgrade compilation into LPQ for j9method=%p",
+                                        (unsigned long long)persistentInfo->getElapsedTime(), method);
                                 }
                             }
                         }
@@ -7330,7 +7533,7 @@ void TR::CompilationInfoPerThreadBase::preCompilationTasks(J9VMThread *vmThread,
  * @param aotCachedMethod Pointer to the AOT code to be relocated (if it exists) (input)
  * @param metaData Pointer to the TR_MethodMetaData created on a successful compile (input)
  * @param canDoRelocatableCompile Indicates if the current compilation could be AOT compiled (input)
- * @param eligibleForRelocatableCompile Indicates if the current compilation was eligible for AOT (input)
+ * @param ineligibleForRelocatableCompile Indicates if the current compilation was eligible for AOT (input)
  * @param reloRuntime Pointer to a TR_RelocationRuntime; NULL if JVM does not have AOT support (input)
  * @return StartPC of the compiled body, NULL if the compilation failed
  *
@@ -7344,7 +7547,7 @@ void TR::CompilationInfoPerThreadBase::preCompilationTasks(J9VMThread *vmThread,
  */
 void *TR::CompilationInfoPerThreadBase::postCompilationTasks(J9VMThread *vmThread, TR_MethodToBeCompiled *entry,
     J9Method *method, const void *aotCachedMethod, TR_MethodMetaData *metaData, bool canDoRelocatableCompile,
-    bool eligibleForRelocatableCompile, TR_RelocationRuntime *reloRuntime)
+    AOTIneligibilityReason ineligibleForRelocatableCompile, TR_RelocationRuntime *reloRuntime)
 {
 #if defined(J9VM_OPT_JITSERVER)
     // JITServer cleanup tasks
@@ -7382,7 +7585,9 @@ void *TR::CompilationInfoPerThreadBase::postCompilationTasks(J9VMThread *vmThrea
     if (!TR::Options::getCmdLineOptions()->getOption(TR_DisableUpdateAOTBytesSize) && metaData
         && // Compilation succeeded
         !canDoRelocatableCompile && // Non-AOT Compilation
-        eligibleForRelocatableCompile && // Was eligible for AOT Compilation
+        (ineligibleForRelocatableCompile == RELOCATABLE_COMPILE_OK
+            || ineligibleForRelocatableCompile == AOT_INELIGIBLE_NO_STORE_AOT)
+        && // Was eligible for AOT Compilation
         TR::Options::getAOTCmdLineOptions()->getOption(TR_NoStoreAOT) && // AOT Disabled
         TR_J9SharedCache::isSharedCacheDisabledBecauseFull(&_compInfo)
             == TR_yes) // AOT Compilation Disabled because SCC is full
@@ -7408,8 +7613,8 @@ void *TR::CompilationInfoPerThreadBase::postCompilationTasks(J9VMThread *vmThrea
 
             // May issue a message in the vlog if requested
             if (TR::Options::getCmdLineOptions()->getVerboseOption(TR_VerboseCompilationThreads))
-                TR_VerboseLog::writeLineLocked(TR_Vlog_PERF, "t=%6u CPU time spent so far in compThread:%d = %d ms",
-                    (uint32_t)_compInfo.getPersistentInfo()->getElapsedTime(), getCompThreadId(), CPUmillis);
+                TR_VerboseLog::writeLineLocked(TR_Vlog_PERF, "t=%6llu CPU time spent so far in compThread:%d = %d ms",
+                    (unsigned long long)_compInfo.getPersistentInfo()->getElapsedTime(), getCompThreadId(), CPUmillis);
         }
     }
 
@@ -7565,6 +7770,10 @@ void *TR::CompilationInfoPerThreadBase::postCompilationTasks(J9VMThread *vmThrea
             _compInfo._statNumAotedMethods++;
     }
 
+    // Unless _tryCompilingAgain is true, the MH thunk ref is no longer needed
+    if (!entry->_tryCompilingAgain)
+        TR::CompilationInfo::releaseMethodHandleThunkRefs(vmThread, entry);
+
 #if defined(J9VM_OPT_JITSERVER) && defined(J9VM_OPT_OPENJDK_METHODHANDLE)
     // The known object table may not have been freed above.
     if (_compiler != NULL && _compiler->getKnownObjectTable() != NULL) {
@@ -7692,7 +7901,7 @@ void *TR::CompilationInfoPerThreadBase::compile(J9VMThread *vmThread, TR_MethodT
     const void *aotCachedMethod = NULL;
     J9Method *method = entry->getMethodDetails().getMethod();
     bool canDoRelocatableCompile = false;
-    bool eligibleForRelocatableCompile = false;
+    AOTIneligibilityReason ineligibleForRelocatableCompile = RELOCATABLE_COMPILE_OK;
     _qszWhenCompStarted = getCompilationInfo()->getMethodQueueSize();
 
     TR_RelocationRuntime *reloRuntime = NULL;
@@ -7724,7 +7933,7 @@ void *TR::CompilationInfoPerThreadBase::compile(J9VMThread *vmThread, TR_MethodT
         TR_Memory trMemory(*TR::Compiler->persistentMemory(), dispatchRegion);
 
         preCompilationTasks(vmThread, entry, method, &aotCachedMethod, trMemory, canDoRelocatableCompile,
-            eligibleForRelocatableCompile, reloRuntime);
+            ineligibleForRelocatableCompile, reloRuntime);
 
         CompileParameters compParam(this, _vm, vmThread, reloRuntime, entry->_optimizationPlan, regionSegmentProvider,
             dispatchRegion, trMemory, TR::CompileIlGenRequest(entry->getMethodDetails()), entry->_checkpointInProgress
@@ -7736,10 +7945,10 @@ void *TR::CompilationInfoPerThreadBase::compile(J9VMThread *vmThread, TR_MethodT
         if (TR::Options::getVerboseOption(TR_VerboseCompilationDispatch))
             TR_VerboseLog::writeLineLocked(TR_Vlog_DISPATCH,
                 "Compilation thread executing compile(): j9method=%p isAotLoad=%d canDoRelocatableCompile=%d "
-                "eligibleForRelocatableCompile=%d isRemoteCompReq=%d _doNotAOTCompile=%d AOTfe=%d isDLT=%d",
-                method, entry->isAotLoad(), canDoRelocatableCompile, eligibleForRelocatableCompile,
-                entry->isRemoteCompReq(), entry->_doNotAOTCompile, _vm->isAOT_DEPRECATED_DO_NOT_USE(),
-                entry->isDLTCompile());
+                "ineligibleForRelocatableCompile=%s isRemoteCompReq=%d _doNotAOTCompile=%d AOTfe=%d isDLT=%d",
+                method, entry->isAotLoad(), canDoRelocatableCompile,
+                AOTIneligibilityReasonNames[ineligibleForRelocatableCompile], entry->isRemoteCompReq(),
+                entry->_doNotAOTCompile, _vm->isAOT_DEPRECATED_DO_NOT_USE(), entry->isDLTCompile());
 
         if ((TR::Options::canJITCompile() || canDoRelocatableCompile || entry->isAotLoad() || entry->isRemoteCompReq())
 #if defined(TR_HOST_ARM)
@@ -7780,7 +7989,7 @@ void *TR::CompilationInfoPerThreadBase::compile(J9VMThread *vmThread, TR_MethodT
         // otherwise, the TR_Memory, TR::Region, and TR::SegmentAllocator
         // objects go out of scope and get destroyed.
         startPC = postCompilationTasks(vmThread, entry, method, aotCachedMethod, metaData, canDoRelocatableCompile,
-            eligibleForRelocatableCompile, reloRuntime);
+            ineligibleForRelocatableCompile, reloRuntime);
     } catch (const std::exception &e) {
         entry->_compErrCode = compilationFailure;
 
@@ -7806,7 +8015,7 @@ void *TR::CompilationInfoPerThreadBase::compile(J9VMThread *vmThread, TR_MethodT
         // since moving it outside would result in it getting invoked
         // twice on a successful compilation.
         startPC = postCompilationTasks(vmThread, entry, method, aotCachedMethod, metaData, canDoRelocatableCompile,
-            eligibleForRelocatableCompile, reloRuntime);
+            ineligibleForRelocatableCompile, reloRuntime);
     }
 
     // Re-acquire execution permission of JIT code cache for this thread
@@ -7899,8 +8108,8 @@ TR_MethodMetaData *TR::CompilationInfoPerThreadBase::wrappedCompile(J9PortLibrar
         } else if (jitConfig->runtimeFlags & (J9JIT_CODE_CACHE_FULL | J9JIT_DATA_CACHE_FULL)) {
             if (TR::Options::isAnyVerboseOptionSet(TR_VerboseCompileEnd, TR_VerboseCompFailure,
                     TR_VerbosePerformance)) {
-                TR_VerboseLog::writeLineLocked(TR_Vlog_PERF, "t=%6u <WARNING: JIT CACHES FULL>",
-                    (uint32_t)that->getCompilationInfo()->getPersistentInfo()->getElapsedTime());
+                TR_VerboseLog::writeLineLocked(TR_Vlog_PERF, "t=%6llu <WARNING: JIT CACHES FULL>",
+                    (unsigned long long)that->getCompilationInfo()->getPersistentInfo()->getElapsedTime());
             }
             if (jitConfig->runtimeFlags & J9JIT_CODE_CACHE_FULL)
                 Trc_JIT_cacheFull(vmThread);
@@ -8168,8 +8377,8 @@ TR_MethodMetaData *TR::CompilationInfoPerThreadBase::wrappedCompile(J9PortLibrar
                     if (that->_methodBeingCompiled->_reqFromJProfilingQueue) {
                         doJProfile = true;
                         if (TR::Options::getCmdLineOptions()->getVerboseOption(TR_VerbosePerformance))
-                            TR_VerboseLog::writeLineLocked(TR_Vlog_INFO, "t=%6u Processing req from JPQ",
-                                (uint32_t)that->getCompilationInfo()->getPersistentInfo()->getElapsedTime());
+                            TR_VerboseLog::writeLineLocked(TR_Vlog_INFO, "t=%6llu Processing req from JPQ",
+                                (unsigned long long)that->getCompilationInfo()->getPersistentInfo()->getElapsedTime());
                     } else {
                         // Is this request a candidate for JProfiling?
                         if (TR_JProfilingQueue::isJProfilingCandidate(that->_methodBeingCompiled, options, vm)) {
@@ -8212,6 +8421,9 @@ TR_MethodMetaData *TR::CompilationInfoPerThreadBase::wrappedCompile(J9PortLibrar
                             if (methodInfo->getNumberOfInlinedMethodRedefinition() >= 2)
                                 options->setOption(TR_DisableNextGenHCR);
 
+                            if (methodInfo->getHasRecompiledDueToPhaseChange()) {
+                                p->_optimizationPlan->setDoNotInsertPhaseChangeRecomp(true);
+                            }
                             // If this method has been invalidated due to unloading of
                             // inlined code, then from now on we should only inline
                             // methods that will not be unloaded before this one.
@@ -8347,17 +8559,13 @@ TR_MethodMetaData *TR::CompilationInfoPerThreadBase::wrappedCompile(J9PortLibrar
                         if (TR::Options::getAOTCmdLineOptions()->getOption(TR_DisableSVMDuringStartup))
                             options->setOption(TR_UseSymbolValidationManager, false);
                     }
-
                     // See if we need to insert GCR trees
                     if (!details.supportsInvalidation()
                         || options->getOptLevel()
                             >= hot) // Workaround for a bug with GCR inserted in hot bodies. See #4549 for details.
                     { // Upgrades hot-->scorching should be done through sampling, not GCR
                         options->setOption(TR_DisableGuardedCountingRecompilations);
-                    } else if (vm->isAOT_DEPRECATED_DO_NOT_USE()
-                        || (options->getOptLevel() < warm
-                            && !(that->_methodBeingCompiled->_jitStateWhenQueued == IDLE_STATE
-                                && that->getCompilationInfo()->getPersistentInfo()->getJitState() == IDLE_STATE))) {
+                    } else if (vm->isAOT_DEPRECATED_DO_NOT_USE() || (options->getOptLevel() < warm)) {
                         options->setInsertGCRTrees(); // This is a recommendation not a directive
                     }
 
@@ -8546,8 +8754,12 @@ TR_MethodMetaData *TR::CompilationInfoPerThreadBase::wrappedCompile(J9PortLibrar
             } else
 #endif /* defined(J9VM_OPT_JITSERVER) */
             {
-                TR::SimpleRegex *regex = compiler->getOptions()->getTransientClassRegex();
-                if (regex) {
+                if (that->_methodBeingCompiled->isAotLoad()
+                    && !TR::Options::getCmdLineOptions()->getOption(TR_DisableAOTCodeCacheDisclaiming)) {
+                    compiler->getOptions()->setCodeCacheKind(TR::CodeCacheKind::AOT);
+                }
+
+                if (TR::SimpleRegex *regex = compiler->getOptions()->getTransientClassRegex()) {
                     J9Method *method = details.getMethod();
                     J9Class *clazz = J9_CLASS_FROM_METHOD(method);
                     J9UTF8 *className = J9ROMCLASS_CLASSNAME(clazz->romClass);
@@ -9368,6 +9580,20 @@ TR_MethodMetaData *TR::CompilationInfoPerThreadBase::compile(J9VMThread *vmThrea
             optimizationPlan);
 
         TRIGGER_J9HOOK_JIT_COMPILING_END(_jitConfig->hookInterface, vmThread, method);
+
+        if (_compiler && _methodBeingCompiled->isOutOfProcessCompReq()) {
+            // In JITServer mode preemtively call _compiler->retainedMethods() to
+            // create the retainedMethod set if it doesn't exist. If this operation
+            // is not done now, it will be done later during:
+            // postCompilationTasks
+            //   - compilationEnd
+            //     - outOfProcessCompilationEnd
+            //       - computeDataForCHTableCommit
+            //         - getDataForClient
+            // The server will send a message to the client, which could cause an
+            // exception and exceptions are not allowed to be triggerred from postCompilationTasks()
+            _compiler->retainedMethods();
+        }
     } catch (const std::exception &e) {
         const char *exceptionName;
 
@@ -9544,6 +9770,8 @@ void *TR::CompilationInfo::compilationEnd(J9VMThread *vmThread, TR::IlGeneratorM
     TR_J9VMBase *trvm = (TR_J9VMBase *)fe;
 
     if (details.isMethodHandleThunk()) {
+        // Note: whether or not the compilation succeeded, the JNI global refs in the details are
+        // released by their owner, not here.
 #if defined(J9VM_OPT_JITSERVER)
         if (isJITServerMode) {
             if (startPC) // compilation succeeded
@@ -9582,9 +9810,6 @@ void *TR::CompilationInfo::compilationEnd(J9VMThread *vmThread, TR::IlGeneratorM
                 trvm->setInt64Field(thunks, "invokeExactThunk", jitEntryPoint);
                 trvm->setInt64Field(thunks, "i2jInvokeExactThunk", (intptr_t)startPC);
 #endif
-                deleteMethodHandleRef(mhDetails, vmThread, trvm);
-            } else // TODO:JSR292: Handle compile failures gracefully
-            {
             }
         }
 
@@ -10184,6 +10409,9 @@ void TR::CompilationInfoPerThreadBase::logCompilationSuccess(J9VMThread *vmThrea
                         case TR_PersistentMethodInfo::RecompDueToJProfiling:
                             recompReason = 'J';
                             break;
+                        case TR_PersistentMethodInfo::RecompDueToPhaseChange:
+                            recompReason = 'P';
+                            break;
                         case TR_PersistentMethodInfo::RecompDueToInlinedMethodRedefinition:
                             recompReason = 'H';
                             break;
@@ -10212,6 +10440,7 @@ void TR::CompilationInfoPerThreadBase::logCompilationSuccess(J9VMThread *vmThrea
                 || (compiler->getOption(TR_CountOptTransformations)
                     && compiler->getVerboseOptTransformationCount() >= 1)) {
                 const uint32_t bytecodeSize = TR::CompilationInfo::getMethodBytecodeSize(method);
+                const uint32_t totalBytecodeSize = TR::CompilationInfoPerThreadBase::computeTotalBytecodeSize(compiler);
                 const bool isJniNative = compilee->isJNINative();
                 TR_VerboseLog::CriticalSection vlogLock;
                 TR_VerboseLog::write(TR_Vlog_COMP, "(%s%s) %s @ " POINTER_PRINTF_FORMAT "-" POINTER_PRINTF_FORMAT,
@@ -10236,7 +10465,7 @@ void TR::CompilationInfoPerThreadBase::logCompilationSuccess(J9VMThread *vmThrea
                 TR_VerboseLog::write(" Q_SZ=%d Q_SZI=%d QW=%d", _compInfo.getMethodQueueSize(),
                     _compInfo.getNumQueuedFirstTimeCompilations(), _compInfo.getQueueWeight());
 
-                TR_VerboseLog::write(" j9m=%p bcsz=%u", method, bytecodeSize);
+                TR_VerboseLog::write(" j9m=%p bcsz=%u bcszWithInling=%u", method, bytecodeSize, totalBytecodeSize);
 
                 if (!_methodBeingCompiled->_async)
                     TR_VerboseLog::write(" sync"); // flag the synchronous compilations
@@ -10688,7 +10917,7 @@ void TR::CompilationInfoPerThreadBase::processExceptionCommonTasks(J9VMThread *v
                 {
                     OMR::Optimizations jitPhaseOMROpt = static_cast<OMR::Optimizations>(jitPhase);
                     TR_VerboseLog::write(" OptIdx=%d", compiler->getOptIndex());
-                    TR_VerboseLog::write(" OptName=%s", OMR::Optimizer::getOptimizationName(jitPhaseOMROpt));
+                    TR_VerboseLog::write(" OptName=%s", TR::Optimizer::getOptimizationName(jitPhaseOMROpt));
                 }
                 TR_VerboseLog::write(" memLimit=%zu KB", scratchSegmentProvider.allocationLimit() >> 10);
 
@@ -10720,6 +10949,21 @@ void TR::CompilationInfoPerThreadBase::processExceptionCommonTasks(J9VMThread *v
     } else {
         Trc_JIT_compilationFailed(vmThread, compiler->signature(), -1);
     }
+}
+
+uint32_t TR::CompilationInfoPerThreadBase::computeTotalBytecodeSize(TR::Compilation *compiler)
+{
+    TR_ResolvedMethod *method = compiler->getMethodBeingCompiled();
+    uint32_t result = method->maxBytecodeIndex();
+
+    for (uint32_t i = 0; i < compiler->getNumInlinedCallSites(); i++) {
+        TR_ResolvedMethod *m = compiler->getInlinedResolvedMethod(i);
+        if (m) {
+            result += m->maxBytecodeIndex();
+        }
+    }
+
+    return result;
 }
 
 void TR::CompilationInfo::printCompQueue()
@@ -11189,10 +11433,12 @@ void TR::CompilationInfo::storeAOTInSharedCache(J9VMThread *vmThread, J9ROMMetho
 
 //===========================================================
 TR_LowPriorityCompQueue::TR_LowPriorityCompQueue()
-    : _firstLPQentry(NULL)
+    : _compInfo(NULL)
+    , _firstLPQentry(NULL)
     , _lastLPQentry(NULL)
     , _sizeLPQ(0)
     , _LPQWeight(0)
+    , _threshold(0)
     , _trackingEnabled(false)
     , _spine(NULL)
     , _STAT_compReqQueuedByIProfiler(0)
@@ -11230,8 +11476,8 @@ void TR_LowPriorityCompQueue::startTrackingIProfiledCalls(int32_t threshold)
             memset(_spine, 0, HT_SIZE * sizeof(Entry));
             _threshold = threshold;
             if (TR::Options::getCmdLineOptions()->getVerboseOption(TR_VerbosePerformance)) {
-                TR_VerboseLog::writeLineLocked(TR_Vlog_INFO, "t=%6u Allocated the LPQ tracking hashtable",
-                    (uint32_t)_compInfo->getPersistentInfo()->getElapsedTime());
+                TR_VerboseLog::writeLineLocked(TR_Vlog_INFO, "t=%6llu Allocated the LPQ tracking hashtable",
+                    (unsigned long long)_compInfo->getPersistentInfo()->getElapsedTime());
             }
             FLUSH_MEMORY(TR::Compiler->target.isSMP());
             _trackingEnabled = true;
@@ -11317,8 +11563,8 @@ void TR_LowPriorityCompQueue::tryToScheduleCompilation(J9VMThread *vmThread, J9M
                                 _compInfo->getCompilationMonitor()->notifyAll();
                                 if (TR::Options::getCmdLineOptions()->getVerboseOption(TR_VerboseCompilationThreads)) {
                                     TR_VerboseLog::writeLineLocked(TR_Vlog_INFO,
-                                        "t=%6u LPQ logic waking up a sleeping comp thread. Jobless=%d",
-                                        (uint32_t)_compInfo->getPersistentInfo()->getElapsedTime(),
+                                        "t=%6llu LPQ logic waking up a sleeping comp thread. Jobless=%d",
+                                        (unsigned long long)_compInfo->getPersistentInfo()->getElapsedTime(),
                                         _compInfo->getNumCompThreadsJobless());
                                 }
                             } else // At least one thread is active.
@@ -11343,9 +11589,9 @@ void TR_LowPriorityCompQueue::tryToScheduleCompilation(J9VMThread *vmThread, J9M
                                         if (TR::Options::getCmdLineOptions()->getVerboseOption(
                                                 TR_VerboseCompilationThreads)) {
                                             TR_VerboseLog::writeLineLocked(TR_Vlog_INFO,
-                                                "t=%6u Activate compThread %d to handle LPQ request. Qweight=%d "
+                                                "t=%6llu Activate compThread %d to handle LPQ request. Qweight=%d "
                                                 "active=%d",
-                                                (uint32_t)_compInfo->getPersistentInfo()->getElapsedTime(),
+                                                (unsigned long long)_compInfo->getPersistentInfo()->getElapsedTime(),
                                                 compInfoPT->getCompThreadId(), _compInfo->getQueueWeight(),
                                                 _compInfo->getNumCompThreadsActive());
                                         }
@@ -11358,10 +11604,10 @@ void TR_LowPriorityCompQueue::tryToScheduleCompilation(J9VMThread *vmThread, J9M
                         if (enqueued) {
                             if (TR::Options::getCmdLineOptions()->getVerboseOption(TR_VerboseCompileRequest)) {
                                 TR_VerboseLog::writeLineLocked(TR_Vlog_CR,
-                                    "t=%u Compile request to LPQ for j9m=%p loopy=%d smpl=%u cnt=%d Q_SZ=%d Q_SZI=%d "
+                                    "t=%llu Compile request to LPQ for j9m=%p loopy=%d smpl=%u cnt=%d Q_SZ=%d Q_SZI=%d "
                                     "LPQ_SZ=%d CPU=%d%% JVM_CPU=%d%%",
-                                    (uint32_t)_compInfo->getPersistentInfo()->getElapsedTime(), j9method, isLoopy,
-                                    entry->_count, (int32_t)TR::CompilationInfo::getInvocationCount(j9method),
+                                    (unsigned long long)_compInfo->getPersistentInfo()->getElapsedTime(), j9method,
+                                    isLoopy, entry->_count, (int32_t)TR::CompilationInfo::getInvocationCount(j9method),
                                     _compInfo->getMethodQueueSize(), _compInfo->getNumQueuedFirstTimeCompilations(),
                                     getLowPriorityQueueSize(), _compInfo->getCpuUtil()->getCpuUsage(),
                                     _compInfo->getCpuUtil()->getVmCpuUsage());
@@ -11726,9 +11972,9 @@ void TR_JitSampleInfo::update(uint64_t crtTime, uint32_t crtGlobalSampleCounter)
         }
         if (TR::Options::getCmdLineOptions()->getVerboseOption(TR_VerboseSampleDensity))
             TR_VerboseLog::writeLineLocked(TR_Vlog_INFO,
-                "t=%6u globalSamplesDensity: %u/%u=%u samples/sec  max=%u samples/sec increaseFactor=%u", crtTime,
-                diffSamples, _sizeOfLastInterval, _samplesPerSecondDuringLastInterval, _maxSamplesPerSecond,
-                _increaseFactor);
+                "t=%6llu globalSamplesDensity: %u/%u=%u samples/sec  max=%u samples/sec increaseFactor=%u",
+                (unsigned long long)crtTime, diffSamples, _sizeOfLastInterval, _samplesPerSecondDuringLastInterval,
+                _maxSamplesPerSecond, _increaseFactor);
     }
 }
 
@@ -11875,8 +12121,8 @@ bool J9Method_HT::addNewEntry(J9Method *j9method, uint64_t timestamp)
     }
     if (TR::Options::getVerboseOption(TR_VerboseSampling))
         TR_VerboseLog::writeLineLocked(TR_Vlog_SAMPLING,
-            "t=%6u J9MethodTracking: j9m=%p Adding new entry. compiled:%d success=%d totalEntries=%u",
-            (unsigned)getPersistentInfo()->getElapsedTime(), j9method, alreadyCompiled, added, _numEntries);
+            "t=%6llu J9MethodTracking: j9m=%p Adding new entry. compiled:%d success=%d totalEntries=%u",
+            (unsigned long long)getPersistentInfo()->getElapsedTime(), j9method, alreadyCompiled, added, _numEntries);
     return added;
 }
 
@@ -11887,8 +12133,8 @@ bool DLTTracking::shouldIssueDLTCompilation(J9Method *j9method, int32_t numHitsI
     if (methodCount <= 0 || numHitsInDLTBuffer >= TR::Options::_numDLTBufferMatchesToEagerlyIssueCompReq) {
         if (TR::Options::getVerboseOption(TR_VerboseSampling))
             TR_VerboseLog::writeLineLocked(TR_Vlog_SAMPLING,
-                "t=%6u DLTTracking: j9m=%p Issue DLT because methodCount=%d numHitsInDLTBuffer=%d",
-                (unsigned)getPersistentInfo()->getElapsedTime(), j9method, methodCount, numHitsInDLTBuffer);
+                "t=%6llu DLTTracking: j9m=%p Issue DLT because methodCount=%d numHitsInDLTBuffer=%d",
+                (unsigned long long)getPersistentInfo()->getElapsedTime(), j9method, methodCount, numHitsInDLTBuffer);
         return true;
     }
     // Search DLT_HT for this method
@@ -11929,8 +12175,8 @@ bool DLTTracking::shouldIssueDLTCompilation(J9Method *j9method, int32_t numHitsI
         }
         if (TR::Options::getVerboseOption(TR_VerboseSampling))
             TR_VerboseLog::writeLineLocked(TR_Vlog_SAMPLING,
-                "t=%6u DLTTracking: j9m=%p issueDLT=%d entry=%p entryCount=%d methodCount=%d seqID=%d",
-                (unsigned)getPersistentInfo()->getElapsedTime(), j9method, shouldIssueDLT, entry, entryCount,
+                "t=%6llu DLTTracking: j9m=%p issueDLT=%d entry=%p entryCount=%d methodCount=%d seqID=%d",
+                (unsigned long long)getPersistentInfo()->getElapsedTime(), j9method, shouldIssueDLT, entry, entryCount,
                 methodCount, entry->_seqID);
     } else // method does not exist in DLT_HT
     {
@@ -11938,8 +12184,8 @@ bool DLTTracking::shouldIssueDLTCompilation(J9Method *j9method, int32_t numHitsI
         // If adding is successful, do not issue DLT request
         shouldIssueDLT = !addNewEntry(j9method, getPersistentInfo()->getElapsedTime());
         if (TR::Options::getVerboseOption(TR_VerboseSampling))
-            TR_VerboseLog::writeLineLocked(TR_Vlog_SAMPLING, "t=%6u DLTTracking: j9m=%p issueDLT=%d entry=%p",
-                (unsigned)getPersistentInfo()->getElapsedTime(), j9method, shouldIssueDLT, entry);
+            TR_VerboseLog::writeLineLocked(TR_Vlog_SAMPLING, "t=%6llu DLTTracking: j9m=%p issueDLT=%d entry=%p",
+                (unsigned long long)getPersistentInfo()->getElapsedTime(), j9method, shouldIssueDLT, entry);
     }
 
     return shouldIssueDLT;
@@ -11962,8 +12208,8 @@ void DLTTracking::adjustStoredCounterForMethod(J9Method *j9method, int32_t count
         } while (oldValue != VM_AtomicSupport::lockCompareExchangeU32((uint32_t *)&entry->_count, oldValue, newValue));
         if (TR::Options::getVerboseOption(TR_VerboseSampling))
             TR_VerboseLog::writeLineLocked(TR_Vlog_SAMPLING,
-                "t=%6u DLTTracking: j9m=%p entry=%p adjusting entry count to %d",
-                (unsigned)getPersistentInfo()->getElapsedTime(), j9method, entry, newValue);
+                "t=%6llu DLTTracking: j9m=%p entry=%p adjusting entry count to %d",
+                (unsigned long long)getPersistentInfo()->getElapsedTime(), j9method, entry, newValue);
     }
 }
 
@@ -12020,8 +12266,8 @@ bool TR_JProfilingQueue::createCompReqAndQueueIt(TR::IlGeneratorMethodDetails &d
     // add at the end of queue
     enqueueCompReq(compReq);
     if (TR::Options::getJITCmdLineOptions()->getVerboseOption(TR_VerboseCompileRequest))
-        TR_VerboseLog::writeLineLocked(TR_Vlog_CR, "t=%u j9m=%p enqueued in JPQ. JPQ_SZ=%d",
-            (uint32_t)_compInfo->getPersistentInfo()->getElapsedTime(), j9method, getQSize());
+        TR_VerboseLog::writeLineLocked(TR_Vlog_CR, "t=%llu j9m=%p enqueued in JPQ. JPQ_SZ=%d",
+            (unsigned long long)_compInfo->getPersistentInfo()->getElapsedTime(), j9method, getQSize());
 
     // incStatsReqQueuedToLPQ(reason);
     return true;
@@ -12115,8 +12361,8 @@ bool TR::CompilationInfo::canProcessJProfilingRequest()
         }
         getJProfilingCompQueue().setAllowProcessing();
         if (TR::Options::getCmdLineOptions()->getVerboseOption(TR_VerbosePerformance)) {
-            TR_VerboseLog::writeLineLocked(TR_Vlog_INFO, "t=%6u Allowing generation of JProfiling bodies",
-                (uint32_t)getPersistentInfo()->getElapsedTime());
+            TR_VerboseLog::writeLineLocked(TR_Vlog_INFO, "t=%6llu Allowing generation of JProfiling bodies",
+                (unsigned long long)getPersistentInfo()->getElapsedTime());
         }
         return true;
     }
@@ -12186,8 +12432,8 @@ TR_MethodToBeCompiled *TR::CompilationInfo::addOutOfProcessMethodToBeCompiled(JI
             if (compInfoPT) {
                 compInfoPT->resumeCompilationThread();
                 if (TR::Options::getCmdLineOptions()->getVerboseOption(TR_VerboseCompilationThreads)) {
-                    TR_VerboseLog::writeLineLocked(TR_Vlog_INFO, "t=%6u Activate compThread %d Qweight=%d active=%d",
-                        (uint32_t)getPersistentInfo()->getElapsedTime(), compInfoPT->getCompThreadId(),
+                    TR_VerboseLog::writeLineLocked(TR_Vlog_INFO, "t=%6llu Activate compThread %d Qweight=%d active=%d",
+                        (unsigned long long)getPersistentInfo()->getElapsedTime(), compInfoPT->getCompThreadId(),
                         getQueueWeight(), getNumCompThreadsActive());
                 }
             }

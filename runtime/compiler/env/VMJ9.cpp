@@ -18,6 +18,7 @@
  * [2] https://openjdk.org/legal/assembly-exception.html
  *
  * SPDX-License-Identifier: EPL-2.0 OR Apache-2.0 OR GPL-2.0-only WITH Classpath-exception-2.0 OR GPL-2.0-only WITH OpenJDK-assembly-exception-1.0
+ * Assisted-by: IBM Bob
  *******************************************************************************/
 
 #define J9_EXTERNAL_TO_VM
@@ -63,7 +64,7 @@
 #include "compile/Compilation.hpp"
 #include "compile/CompilationTypes.hpp"
 #include "compile/Method.hpp"
-#include "compile/ResolvedMethod.hpp"
+#include "compile/TRResolvedMethod.hpp"
 #include "compile/VirtualGuard.hpp"
 #include "control/OptionsUtil.hpp"
 #include "control/CompilationController.hpp"
@@ -212,38 +213,51 @@ int32_t TR_J9VMBase::getCompThreadIDForVMThread(void *vmThread)
     return id;
 }
 
-bool TR_J9VM::stackWalkerMaySkipFrames(TR_OpaqueMethodBlock *method, TR_OpaqueClassBlock *methodClass)
+TR_YesNoMaybe TR_J9VM::stackWalkerMaySkipFrames(TR_OpaqueMethodBlock *method, TR_OpaqueClassBlock *methodClass)
 {
     if (!method)
-        return false;
+        return TR_no;
 
     TR::VMAccessCriticalSection stackWalkerMaySkipFrames(this);
 
     // Maybe I should be using isSameMethod ?
     if (vmThread()->javaVM->jlrMethodInvoke == NULL || ((J9Method *)method) == vmThread()->javaVM->jlrMethodInvoke) {
-        return true;
+        return TR_yes;
     }
 
     if (!methodClass) {
-        return false;
+        return TR_no;
     }
 
 #if defined(J9VM_OPT_SIDECAR)
-    if ((vmThread()->javaVM->srMethodAccessor != NULL)
-        && TR_J9VM::isInstanceOf(methodClass,
-            (TR_OpaqueClassBlock *)J9VM_J9CLASS_FROM_JCLASS(vmThread(), vmThread()->javaVM->srMethodAccessor), false)) {
-        return true;
+    /*
+     * We assume here that no methods:
+     *  - defined in interfaces (default or static methods)
+     *  - where the interface is not implemented by 'srMethodAccessor'
+     *  - appear as frames in a reflective call path
+     */
+    bool callerTypeIsFixed = isInterfaceClass(methodClass);
+
+    if (vmThread()->javaVM->srMethodAccessor != NULL) {
+        TR_YesNoMaybe isMethodAccessor = TR_J9VM::isInstanceOf(methodClass,
+            (TR_OpaqueClassBlock *)J9VM_J9CLASS_FROM_JCLASS(vmThread(), vmThread()->javaVM->srMethodAccessor),
+            callerTypeIsFixed);
+        if (isMethodAccessor != TR_no) {
+            return isMethodAccessor;
+        }
     }
 
-    if ((vmThread()->javaVM->srConstructorAccessor != NULL)
-        && TR_J9VM::isInstanceOf(methodClass,
+    if (vmThread()->javaVM->srConstructorAccessor != NULL) {
+        TR_YesNoMaybe isConstructorAccessor = TR_J9VM::isInstanceOf(methodClass,
             (TR_OpaqueClassBlock *)J9VM_J9CLASS_FROM_JCLASS(vmThread(), vmThread()->javaVM->srConstructorAccessor),
-            false)) {
-        return true;
+            callerTypeIsFixed);
+        if (isConstructorAccessor != TR_no) {
+            return isConstructorAccessor;
+        }
     }
 #endif // J9VM_OPT_SIDECAR
 
-    return false;
+    return TR_no;
 }
 
 bool TR_J9VMBase::isMethodBreakpointed(TR_OpaqueMethodBlock *method)
@@ -719,7 +733,7 @@ TR_J9VMBase *TR_J9VMBase::get(J9JITConfig *jitConfig, J9VMThread *vmThread, VM_T
 }
 
 TR_J9VMBase::TR_J9VMBase(J9JITConfig *jitConfig, TR::CompilationInfo *compInfo, J9VMThread *vmThread)
-    : TR_FrontEnd()
+    : TR::FrontEnd()
     , _vmThread(vmThread)
     , _portLibrary(jitConfig->javaVM->portLibrary)
     , _jitConfig(jitConfig)
@@ -1470,11 +1484,11 @@ void TR_J9VMBase::printPID()
 
     pascb = ppsa->psaaold; // PSAAOLD -> ASCB
     TR_ASSERT(pascb->eye == 0xc1e2c3c2, "eye catcher not found");
-    TR_VerboseLog::write("ASID=%d, ", (int)pascb->ascbasid);
+    TR_VerboseLog::write("ASID=%x, ", (int)pascb->ascbasid);
 
 #endif /* z/OS specific ASID printing */
 
-    TR_VerboseLog::write("PID=%d, %4d/%02d/%02d", j9sysinfo_get_pid(), (p->tm_year) + 1900, (p->tm_mon) + 1,
+    TR_VerboseLog::write("PID=%d, %4d/%02d/%02d\n", j9sysinfo_get_pid(), (p->tm_year) + 1900, (p->tm_mon) + 1,
         p->tm_mday);
 #endif
 }
@@ -2101,15 +2115,7 @@ TR_Debug *TR_J9VMBase::createDebug(TR::Compilation *comp)
 
 TR_ResolvedMethod *TR_J9VMBase::getDefaultConstructor(TR_Memory *trMemory, TR_OpaqueClassBlock *classPointer)
 {
-    TR::VMAccessCriticalSection getDefaultConstructor(this);
-    List<TR_ResolvedMethod> list(trMemory);
-    getResolvedMethods(trMemory, classPointer, &list);
-    ListIterator<TR_ResolvedMethod> methods(&list);
-    TR_ResolvedMethod *m = methods.getFirst();
-    for (; m; m = methods.getNext())
-        if (m->isConstructor() && m->signatureLength() == 3 && !strncmp(m->signatureChars(), "()V", 3))
-            break;
-    return m;
+    return getResolvedMethodForConstructorWithSig(trMemory, classPointer, "()V");
 }
 
 extern "C" J9NameAndSignature newInstancePrototypeNameAndSig;
@@ -4779,6 +4785,68 @@ TR::KnownObjectTable::Index TR_J9VMBase::getLayoutVarHandle(TR::Compilation *com
     return result;
 }
 
+// Returns the layout object pointer when layoutIndex is a known
+// ValueLayouts$AbstractValueLayout instance, or 0 otherwise. The caller must hold VM access.
+static uintptr_t knownAbstractValueLayout(TR_J9VMBase *fej9, TR::Compilation *comp,
+    TR::KnownObjectTable::Index layoutIndex)
+{
+    TR::KnownObjectTable *knot = comp->getKnownObjectTable();
+    if (!knot || layoutIndex == TR::KnownObjectTable::UNKNOWN || knot->isNull(layoutIndex))
+        return 0;
+
+    const char * const layoutClassName = "jdk/internal/foreign/layout/ValueLayouts$AbstractValueLayout";
+    TR_OpaqueClassBlock *layoutClass = fej9->getSystemClassFromClassName(layoutClassName, (int)strlen(layoutClassName));
+    TR_OpaqueClassBlock *layoutObjClass = fej9->getObjectClassFromKnownObjectIndex(comp, layoutIndex);
+    if (layoutClass == NULL || fej9->isInstanceOf(layoutObjClass, layoutClass, true, true) != TR_yes)
+        return 0;
+
+    return knot->getPointer(layoutIndex);
+}
+
+TR_J9VMBase::LayoutByteOrder TR_J9VMBase::getLayoutByteOrder(TR::Compilation *comp,
+    TR::KnownObjectTable::Index layoutIndex)
+{
+    TR::VMAccessCriticalSection getLayoutByteOrder(this);
+    uintptr_t layoutObj = knownAbstractValueLayout(this, comp, layoutIndex);
+    if (!layoutObj)
+        return LayoutByteOrder::UNKNOWN;
+
+    uintptr_t orderObj = getReferenceField(layoutObj, "order", "Ljava/nio/ByteOrder;");
+    if (!orderObj)
+        return LayoutByteOrder::UNKNOWN;
+
+    const char * const byteOrderClassName = "java/nio/ByteOrder";
+    const int byteOrderClassNameLen = (int)strlen(byteOrderClassName);
+    TR_OpaqueClassBlock *byteOrderClass = getSystemClassFromClassName(byteOrderClassName, byteOrderClassNameLen);
+    if (byteOrderClass == NULL)
+        return LayoutByteOrder::UNKNOWN;
+
+    void *leStaticAddr = getStaticFieldAddress(byteOrderClass, (unsigned char *)"LITTLE_ENDIAN", 13,
+        (unsigned char *)"Ljava/nio/ByteOrder;", 20);
+    if (leStaticAddr == NULL)
+        return LayoutByteOrder::UNKNOWN;
+
+    uintptr_t leObj = getStaticReferenceFieldAtAddress((uintptr_t)leStaticAddr);
+    bool layoutIsLE = (orderObj == leObj);
+    bool hostIsLE = TR::Compiler->target.cpu.isLittleEndian();
+    return (layoutIsLE == hostIsLE) ? LayoutByteOrder::NATIVE : LayoutByteOrder::REVERSED;
+}
+
+int64_t TR_J9VMBase::getLayoutByteAlignment(TR::Compilation *comp, TR::KnownObjectTable::Index layoutIndex)
+{
+    TR::VMAccessCriticalSection getLayoutByteAlignment(this);
+    uintptr_t layoutObj = knownAbstractValueLayout(this, comp, layoutIndex);
+    if (!layoutObj)
+        return 0;
+
+    // byteAlignment is declared on the AbstractLayout superclass and constrained to a
+    // power of two, and is >= 1 at construction time, so any other value means the read failed.
+    int64_t byteAlignment = getInt64Field(layoutObj, "byteAlignment");
+    if (byteAlignment < 1 || (byteAlignment & (byteAlignment - 1)) != 0)
+        return 0;
+    return byteAlignment;
+}
+
 TR::KnownObjectTable::Index TR_J9VMBase::getMethodAccessorIndex(TR::Compilation *comp,
     TR::KnownObjectTable::Index methodIndex)
 {
@@ -4808,6 +4876,39 @@ TR::KnownObjectTable::Index TR_J9VMBase::getMethodAccessorIndex(TR::Compilation 
 
     J9::ConstProvenanceGraph *cpg = comp->constProvenanceGraph();
     cpg->addEdge(cpg->knownObject(methodIndex), cpg->knownObject(result));
+    return result;
+}
+
+TR::KnownObjectTable::Index TR_J9VMBase::getFieldAccessorIndex(TR::Compilation *comp,
+    TR::KnownObjectTable::Index fieldIndex)
+{
+    TR::KnownObjectTable::Index result = TR::KnownObjectTable::UNKNOWN;
+    TR::KnownObjectTable *knot = comp->getKnownObjectTable();
+    if (!knot)
+        return result;
+
+    TR::VMAccessCriticalSection getFAIndex(this);
+
+    const char * const fieldClassName = "java/lang/reflect/Field";
+    const int32_t fieldClassNameLen = (int32_t)strlen(fieldClassName);
+    TR_OpaqueClassBlock *fieldClass = getSystemClassFromClassName(fieldClassName, fieldClassNameLen);
+
+    TR_OpaqueClassBlock *fieldObjClass = getObjectClassFromKnownObjectIndex(comp, fieldIndex);
+
+    if (fieldClass == NULL || isInstanceOf(fieldObjClass, fieldClass, true, true) != TR_yes) {
+        logprintf(comp->getOption(TR_TraceOptDetails), comp->log(),
+            "getFieldAccessorIndex: failed java/lang/reflect/Field type check.\n");
+        return result;
+    }
+
+    uintptr_t fieldObj = knot->getPointer(fieldIndex);
+    uintptr_t faObject = getReferenceField(fieldObj, "fieldAccessor", "Ljdk/internal/reflect/FieldAccessor;");
+    if (!faObject)
+        return result;
+    result = knot->getOrCreateIndex(faObject);
+
+    J9::ConstProvenanceGraph *cpg = comp->constProvenanceGraph();
+    cpg->addEdge(cpg->knownObject(fieldIndex), cpg->knownObject(result));
     return result;
 }
 
@@ -4898,8 +4999,26 @@ TR::KnownObjectTable::Index TR_J9VMBase::getMethodHandleTableEntryIndex(TR::Comp
     uintptr_t methodTypeObj = getReferenceField(methodHandleObj, "type", "Ljava/lang/invoke/MethodType;");
     uintptr_t symbolicMTInvokerObj
         = getReferenceField(accessDescriptorObj, "symbolicMethodTypeInvoker", "Ljava/lang/invoke/MethodType;");
-    if (methodTypeObj != symbolicMTInvokerObj)
+
+    // the cached methodhandle will not be in the table; MethodHandleTransformer's processing of
+    // checkVarHandleGenericType may not work properly if TR_ALLOW_NON_CONST_KNOWN_OBJECTS is defined.
+#ifdef TR_ALLOW_NON_CONST_KNOWN_OBJECTS
+    if (methodTypeObj != symbolicMTInvokerObj) {
         return result;
+    }
+#else // TR_ALLOW_NON_CONST_KNOWN_OBJECTS
+    if (methodTypeObj != symbolicMTInvokerObj) {
+        uintptr_t cachedMT = 0;
+        uintptr_t cachedMH = getReferenceField(methodHandleObj, "asTypeCache", "Ljava/lang/invoke/MethodHandle;");
+        if (cachedMH != 0)
+            cachedMT = getReferenceField(cachedMH, "type", "Ljava/lang/invoke/MethodType;");
+
+        if (cachedMT != 0 && symbolicMTInvokerObj == cachedMT)
+            methodHandleObj = cachedMH;
+        else
+            return result;
+    }
+#endif // TR_ALLOW_NON_CONST_KNOWN_OBJECTS
 
     result = knot->getOrCreateIndex(methodHandleObj);
 
@@ -4921,6 +5040,40 @@ bool TR_J9VMBase::isMethodHandleExpectedType(TR::Compilation *comp, TR::KnownObj
     uintptr_t mtObject = getReferenceField(mhObject, "type", "Ljava/lang/invoke/MethodType;");
     uintptr_t etObject = knot->getPointer(expectedTypeIndex);
     return mtObject == etObject;
+}
+
+OMR::KnownObjectTable::Index TR_J9VMBase::getConvertedMethodHandle(TR::Compilation *comp,
+    TR::KnownObjectTable::Index mhIndex, TR::KnownObjectTable::Index desiredTypeIndex)
+{
+    /* Individual type compatibility checks on each type in the MT are not needed. Since we only fold
+     * when we have a populated cache, and a call to asType would make <desiredType> and the asType result's
+     * MT match, we only need to check for MT pointer equality.
+     */
+    TR::KnownObjectTable *knot = comp->getKnownObjectTable();
+    if (!knot)
+        return TR::KnownObjectTable::UNKNOWN;
+
+    TR::VMAccessCriticalSection vmAccess(this);
+
+    /* We shouldn't need to check for anonymous classes or for same class loaders for the Hard Cache case.
+     * The java.lang.invoke infrastructure only sets this cache when it is safe to do so.
+     *
+     * If we find that the normal asTypeCache doesn't get many hits, we should look into adding SoftCache checks.
+     */
+    uintptr_t mhObject = knot->getPointer(mhIndex);
+    uintptr_t cachedMT = 0;
+    uintptr_t cachedMH = getReferenceField(mhObject, "asTypeCache", "Ljava/lang/invoke/MethodHandle;");
+    if (cachedMH != 0) {
+        cachedMT = getReferenceField(cachedMH, "type", "Ljava/lang/invoke/MethodType;");
+    }
+
+    uintptr_t desiredMTObject = knot->getPointer(desiredTypeIndex);
+    // there is only one MT instance per unique signature, so this check is valid
+    if (desiredMTObject == cachedMT) {
+        logprintf(comp->getOption(TR_TraceOptDetails), comp->log(), "(Hard) cache match\n");
+        return knot->getOrCreateIndex(cachedMH);
+    }
+    return TR::KnownObjectTable::UNKNOWN;
 }
 
 /**
@@ -5224,8 +5377,8 @@ void TR_J9VMBase::setHasFailedCodeCacheAllocation()
     if (!_compInfo->getRampDownMCT()) {
         _compInfo->setRampDownMCT();
         if (TR::Options::getCmdLineOptions()->getVerboseOption(TR_VerboseCompilationThreads)) {
-            TR_VerboseLog::writeLineLocked(TR_Vlog_INFO, "t=%u setRampDownMCT",
-                (uint32_t)_compInfo->getPersistentInfo()->getElapsedTime());
+            TR_VerboseLog::writeLineLocked(TR_Vlog_INFO, "t=%llu setRampDownMCT",
+                (unsigned long long)_compInfo->getPersistentInfo()->getElapsedTime());
         }
     }
 }
@@ -5468,7 +5621,7 @@ uint32_t TR_J9VMBase::getMethodSize(TR_OpaqueMethodBlock *method)
 {
     J9ROMMethod *romMethod = J9_ROM_METHOD_FROM_RAM_METHOD((J9Method *)method);
 
-    return (uint32_t)(J9_BYTECODE_END_FROM_ROM_METHOD(romMethod) - J9_BYTECODE_START_FROM_ROM_METHOD(romMethod));
+    return (uint32_t)J9_BYTECODE_SIZE_FROM_ROM_METHOD(romMethod);
 }
 
 int32_t TR_J9VMBase::getLineNumberForMethodAndByteCodeIndex(TR_OpaqueMethodBlock *method, int32_t bcIndex)
@@ -5948,6 +6101,34 @@ uintptr_t TR_J9VMBase::getBytecodePC(TR_OpaqueMethodBlock *method, TR_ByteCodeIn
     return methodStart + (uintptr_t)(bcInfo.getByteCodeIndex());
 }
 
+/**
+ * @brief Helper to create a symbol reference for a resolved method.
+ *        Handles static and virtual methods only.
+ *        `method` must be one of the methods in class `c`.
+ *
+ * @param comp The current compilation object
+ * @param owningMethodSym The owning method symbol, or NULL
+ * @param method The resolved method to create a symbol reference for
+ * @param c The class that contains `method`
+ * @return A symbol reference for the given method
+ */
+TR::SymbolReference *TR_J9VMBase::createMethodSymRefForResolvedMethod(TR::Compilation *comp,
+    TR::ResolvedMethodSymbol *owningMethodSym, TR_ResolvedMethod *method, TR_OpaqueClassBlock *c)
+{
+    TR::SymbolReference *symRef = NULL;
+    if (method->isStatic()) {
+        symRef = comp->getSymRefTab()->findOrCreateMethodSymbol(
+            owningMethodSym ? owningMethodSym->getResolvedMethodIndex() : JITTED_METHOD_INDEX, -1, method,
+            TR::MethodSymbol::Static);
+    } else {
+        symRef = comp->getSymRefTab()->findOrCreateMethodSymbol(
+            owningMethodSym ? owningMethodSym->getResolvedMethodIndex() : JITTED_METHOD_INDEX, -1, method,
+            TR::MethodSymbol::Virtual);
+        symRef->setOffset(getVTableSlot(method->getPersistentIdentifier(), c));
+    }
+    return symRef;
+}
+
 // Given a class signature classSig, find the symbol references of all classSig's methods
 // whose signatures are given in methodSig. methodCount is the number of methods.
 // Returns the number of methods found in the class
@@ -5958,6 +6139,27 @@ int TR_J9VMBase::findOrCreateMethodSymRef(TR::Compilation *comp, TR::ResolvedMet
     TR_OpaqueClassBlock *c = getClassFromSignature(classSig, strlen(classSig), comp->getCurrentMethod());
     if (!c) {
         logprintf(comp->getOption(TR_TraceILGen), comp->log(), "class %s not found\n", classSig);
+        return 0;
+    }
+
+    // Common case optimization: if only one symRef is needed, use getResolvedMethodForNameAndSignature directly to
+    // avoid creating TR_ResolvedMethod objects for every method in the class.
+    if (methodCount == 1 && !symRefs[0]) {
+        const char *dotPos = strchr(methodSig[0], '.');
+        TR_ASSERT(dotPos, ". not found in method signature");
+        const char *parenPos = strchr(dotPos, '(');
+        TR_ASSERT(parenPos, "( not found in method signature");
+
+        int nameLen = parenPos - dotPos - 1;
+        char *methodName = (char *)comp->trMemory()->allocateStackMemory(nameLen + 1);
+        strncpy(methodName, dotPos + 1, nameLen);
+        methodName[nameLen] = '\0';
+
+        TR_ResolvedMethod *method = getResolvedMethodForNameAndSignature(comp->trMemory(), c, methodName, parenPos);
+        if (method) {
+            symRefs[0] = createMethodSymRefForResolvedMethod(comp, owningMethodSym, method, c);
+            return 1;
+        }
         return 0;
     }
 
@@ -5983,16 +6185,7 @@ int TR_J9VMBase::findOrCreateMethodSymRef(TR::Compilation *comp, TR::ResolvedMet
         int32_t len = strlen(sig);
         for (int i = 0; i < methodCount; i++) {
             if (!symRefs[i] && !strncmp(sig, methodSig[i], methodSigLen[i])) {
-                if (method->isStatic()) {
-                    symRefs[i] = comp->getSymRefTab()->findOrCreateMethodSymbol(
-                        owningMethodSym ? owningMethodSym->getResolvedMethodIndex() : JITTED_METHOD_INDEX, -1, method,
-                        TR::MethodSymbol::Static);
-                } else {
-                    symRefs[i] = comp->getSymRefTab()->findOrCreateMethodSymbol(
-                        owningMethodSym ? owningMethodSym->getResolvedMethodIndex() : JITTED_METHOD_INDEX, -1, method,
-                        TR::MethodSymbol::Virtual);
-                    symRefs[i]->setOffset(getVTableSlot(method->getPersistentIdentifier(), c));
-                }
+                symRefs[i] = createMethodSymRefForResolvedMethod(comp, owningMethodSym, method, c);
                 numMethodsFound++;
             }
         }
@@ -6064,22 +6257,76 @@ bool TR_J9VMBase::isContinuationClass(TR_OpaqueClassBlock *clazz)
 const char *TR_J9VMBase::getByteCodeName(uint8_t opcode) { return JavaBCNames[opcode]; }
 
 void TR_J9VMBase::getResolvedMethods(TR_Memory *trMemory, TR_OpaqueClassBlock *classPointer,
-    List<TR_ResolvedMethod> *resolvedMethodsInClass)
+    List<TR_ResolvedMethod> *resolvedMethodsInClass, const char *methodName)
 {
+    size_t nameLength = methodName ? strlen(methodName) : 0;
+
     TR::VMAccessCriticalSection getResolvedMethods(this); // Prevent HCR
-    J9Method *resolvedMethods = (J9Method *)getMethods(classPointer);
-    uint32_t i;
+
+    J9ROMClass *romClass = TR::Compiler->cls.romClassOf(classPointer);
+    J9ROMMethod *romMethod = J9ROMCLASS_ROMMETHODS(romClass);
+
+    J9Method *j9methods = (J9Method *)getMethods(classPointer);
     uint32_t numMethods = getNumMethods(classPointer);
-    for (i = 0; i < numMethods; i++) {
-        resolvedMethodsInClass->add(createResolvedMethod(trMemory, (TR_OpaqueMethodBlock *)&(resolvedMethods[i]), 0));
+    for (uint32_t i = 0; i < numMethods; i++) {
+        TR_OpaqueMethodBlock *method = (TR_OpaqueMethodBlock *)(j9methods + i);
+        bool addTolist = true;
+
+        if (methodName) {
+            const bool ignoreSig = true;
+            addTolist = matchedMethod(method, romMethod, classPointer, i, methodName, nameLength, NULL, 0, ignoreSig);
+            romMethod = nextROMMethod(romMethod);
+        }
+
+        if (addTolist) {
+            resolvedMethodsInClass->add(createResolvedMethod(trMemory, method, 0));
+        }
     }
 }
 
 /*
- * Should be called with VMAccess
+ * Should be called with VMAccess.
+ *
+ * Helper to determine if the given RAM method has a name/signature matching
+ * the provided methodName/signature parameters. If ignoreSig is true, only
+ * the name is compared. If a match is found and the Symbol Validation Manager
+ * is active, a validation record is added for the method.
+ */
+bool TR_J9VMBase::matchedMethod(TR_OpaqueMethodBlock *method, J9ROMMethod *romMethod, TR_OpaqueClassBlock *classPointer,
+    uint32_t methodIndex, const char *methodName, size_t nameLength, const char *signature, size_t sigLength,
+    bool ignoreSig)
+{
+    bool matched = false;
+
+    J9UTF8 *mName = J9ROMMETHOD_NAME(romMethod);
+    if ((J9UTF8_LENGTH(mName) == nameLength) && (memcmp(utf8Data(mName), methodName, nameLength) == 0)) {
+        if (!ignoreSig) {
+            J9UTF8 *mSig = J9ROMMETHOD_SIGNATURE(romMethod);
+            matched = (J9UTF8_LENGTH(mSig) == sigLength) && (memcmp(utf8Data(mSig), signature, sigLength) == 0);
+        } else {
+            matched = true;
+        }
+
+        if (matched) {
+            TR::Compilation *comp = _compInfoPT ? _compInfoPT->getCompilation() : NULL;
+            if (comp && comp->getOption(TR_UseSymbolValidationManager)) {
+                comp->getSymbolValidationManager()->addMethodFromClassRecord(method, classPointer, methodIndex);
+            }
+        }
+    }
+
+    return matched;
+}
+
+/*
+ * Should be called with VMAccess.
+ *
+ * Iterates over all ROM methods in the given class and returns the
+ * TR_OpaqueMethodBlock for the first method matching methodName and
+ * signature, or NULL if not found.
  */
 TR_OpaqueMethodBlock *TR_J9VMBase::getMatchingMethodFromNameAndSignature(TR_OpaqueClassBlock *classPointer,
-    const char *methodName, const char *signature, bool validate)
+    const char *methodName, const char *signature)
 {
     size_t nameLength = strlen(methodName);
     size_t sigLength = strlen(signature);
@@ -6094,20 +6341,13 @@ TR_OpaqueMethodBlock *TR_J9VMBase::getMatchingMethodFromNameAndSignature(TR_Opaq
 
     // Iterate over all romMethods until the desired one is found
     for (uint32_t i = 0; i < numMethods; i++) {
-        J9UTF8 *mName = J9ROMMETHOD_NAME(romMethod);
-        J9UTF8 *mSig = J9ROMMETHOD_SIGNATURE(romMethod);
-        if (J9UTF8_LENGTH(mName) == nameLength && J9UTF8_LENGTH(mSig) == sigLength
-            && memcmp(utf8Data(mName), methodName, nameLength) == 0
-            && memcmp(utf8Data(mSig), signature, sigLength) == 0) {
-            method = (TR_OpaqueMethodBlock *)(j9Methods + i);
-            if (validate) {
-                TR::Compilation *comp = TR::comp();
-                if (comp && comp->getOption(TR_UseSymbolValidationManager)) {
-                    comp->getSymbolValidationManager()->addMethodFromClassRecord(method, classPointer, i);
-                }
-            }
+        TR_OpaqueMethodBlock *methodToCheck = (TR_OpaqueMethodBlock *)(j9Methods + i);
+
+        if (matchedMethod(methodToCheck, romMethod, classPointer, i, methodName, nameLength, signature, sigLength)) {
+            method = methodToCheck;
             break;
         }
+
         romMethod = nextROMMethod(romMethod);
     }
 
@@ -6125,6 +6365,45 @@ TR_ResolvedMethod *TR_J9VMBase::getResolvedMethodForNameAndSignature(TR_Memory *
         rm = createResolvedMethod(trMemory, method, 0);
 
     return rm;
+}
+
+TR_ResolvedMethod *TR_J9VMBase::getResolvedMethodForConstructorWithSig(TR_Memory *trMemory,
+    TR_OpaqueClassBlock *classPointer, const char *signature)
+{
+    return getResolvedMethodForNameAndSignature(trMemory, classPointer, "<init>", signature);
+}
+
+bool TR_J9VMBase::classHasNativeMethods(TR_OpaqueClassBlock *classPointer)
+{
+    // If this assert fails in the future, classHasNativeMethods() must also
+    // check J9_STARTPC_JNI_NATIVE on the RAM method.
+#if !defined(J9ZOS390)
+    static_assert(supportsFastJNI(), "supportsFastJNI() must return true");
+#endif
+    TR::VMAccessCriticalSection vmCS(this);
+    J9ROMClass *romClass = TR::Compiler->cls.romClassOf(classPointer);
+    J9ROMMethod *romMethod = J9ROMCLASS_ROMMETHODS(romClass);
+    uint32_t numMethods = getNumMethods(classPointer);
+    for (uint32_t i = 0; i < numMethods; i++) {
+        if (romMethod->modifiers & J9AccNative)
+            return true;
+        romMethod = nextROMMethod(romMethod);
+    }
+    return false;
+}
+
+bool TR_J9VMBase::classHasSynchronizedMethods(TR_OpaqueClassBlock *classPointer)
+{
+    TR::VMAccessCriticalSection vmCS(this);
+    J9ROMClass *romClass = TR::Compiler->cls.romClassOf(classPointer);
+    J9ROMMethod *romMethod = J9ROMCLASS_ROMMETHODS(romClass);
+    uint32_t numMethods = getNumMethods(classPointer);
+    for (uint32_t i = 0; i < numMethods; i++) {
+        if (romMethod->modifiers & J9AccSynchronized)
+            return true;
+        romMethod = nextROMMethod(romMethod);
+    }
+    return false;
 }
 
 void *TR_J9VMBase::getMethods(TR_OpaqueClassBlock *classPointer)
@@ -6263,6 +6542,8 @@ bool TR_J9VMBase::isGetImplAndRefersToInliningSupported()
  */
 bool TR_J9VMBase::javaLangClassGetModifiersImpl(TR_OpaqueClassBlock *clazzPointer, int32_t &result)
 {
+    // This mimics the code in inlClassGetModifiersImpl() and Fast_java_lang_Class_getModifiersImpl().
+    // Keep them consistent with each other.
     J9ROMClass *romClass = NULL;
 
     bool isArray = isClassArray(clazzPointer);
@@ -6283,14 +6564,18 @@ bool TR_J9VMBase::javaLangClassGetModifiersImpl(TR_OpaqueClassBlock *clazzPointe
     if (isArray) {
         // OR in the required Sun bits
         result |= (J9AccAbstract | J9AccFinal);
-#if defined(J9VM_OPT_VALHALLA_VALUE_TYPES)
-        if (J9_IS_CLASSFILE_OR_ROMCLASS_VALUETYPE_VERSION(romClass)) {
-            if (J9_ARE_ANY_BITS_SET(vmThread()->javaVM->extendedRuntimeFlags2, J9_EXTENDED_RUNTIME2_ENABLE_PREVIEW)) {
-                result |= J9AccClassHasIdentity;
-            }
-        }
-#endif /* defined(J9VM_OPT_VALHALLA_VALUE_TYPES) */
     }
+#if defined(J9VM_OPT_VALHALLA_VALUE_TYPES)
+    if (TR::Compiler->om.areValueTypesEnabled()) {
+        if (isArray
+            || (!TR::Compiler->cls.isValueTypeClass(clazzPointer) && !J9ROMCLASS_IS_INTERFACE(romClass)
+                && !J9ROMCLASS_IS_PRIMITIVE_TYPE(romClass))) {
+            result |= J9AccClassHasIdentity;
+        }
+    } else {
+        result &= ~J9AccClassHasIdentity;
+    }
+#endif /* defined(J9VM_OPT_VALHALLA_VALUE_TYPES) */
     return true;
 }
 
@@ -7196,10 +7481,13 @@ TR::Node *TR_J9VM::inlineNativeCall(TR::Compilation *comp, TR::TreeTop *callNode
                     if (targetInlineDepth == 0) {
                         // Logic for whether we should skip an inlined frame should match up with what the VM is doing.
                         // See the VM implementation of `getCallerClassIterator` for details.
-                        skipFrameAtDepth0 = transformJlrMethodInvoke(callerMethod, callerClass);
-                        if (skipFrameAtDepth0) {
+                        TR_YesNoMaybe skipFrame = transformJlrMethodInvoke(callerMethod, callerClass);
+                        if (skipFrame == TR_yes) {
+                            skipFrameAtDepth0 = true;
                             callerIndex = comp->getInlinedCallSite(callerIndex)._byteCodeInfo.getCallerIndex();
                             continue;
+                        } else if (skipFrame == TR_maybe) {
+                            return 0;
                         }
 
                         break;
@@ -7380,20 +7668,13 @@ TR::Node *TR_J9VM::inlineNativeCall(TR::Compilation *comp, TR::TreeTop *callNode
         }
         case TR::java_lang_J9VMInternals_defaultClone: {
             TR_OpaqueClassBlock *bdClass = getClassFromSignature("java/lang/Object", 16, comp->getCurrentMethod());
-            TR_ScratchList<TR_ResolvedMethod> bdMethods(comp->trMemory());
-            getResolvedMethods(comp->trMemory(), bdClass, &bdMethods);
-            ListIterator<TR_ResolvedMethod> bdit(&bdMethods);
-
-            TR_ResolvedMethod *method = NULL;
-            for (method = bdit.getCurrent(); method; method = bdit.getNext()) {
-                const char *sig = method->signature(comp->trMemory());
-                int32_t len = strlen(sig);
-                if (!strncmp(sig, "java/lang/Object.clone()Ljava/lang/Object;", len)) {
-                    callNode->setSymbolReference(comp->getSymRefTab()->findOrCreateMethodSymbol(
-                        callNode->getSymbolReference()->getOwningMethodIndex(), -1, method, TR::MethodSymbol::Special));
-                    break;
-                }
+            TR_ResolvedMethod *method
+                = getResolvedMethodForNameAndSignature(comp->trMemory(), bdClass, "clone", "()Ljava/lang/Object;");
+            if (method) {
+                callNode->setSymbolReference(comp->getSymRefTab()->findOrCreateMethodSymbol(
+                    callNode->getSymbolReference()->getOwningMethodIndex(), -1, method, TR::MethodSymbol::Special));
             }
+
             return callNode;
         }
         case TR::java_lang_J9VMInternals_isClassModifierPublic: {
@@ -7522,21 +7803,42 @@ TR::Node *TR_J9VM::inlineNativeCall(TR::Compilation *comp, TR::TreeTop *callNode
             return callNode;
         }
         case TR::java_lang_J9VMInternals_getSuperclass: {
+            // Recreating the call as JITHelpers.getSuperclass marks its bytecode info as "doNotProfile". If the
+            // resulting Java calls are not subsequently inlined, they become OSR yield points that cannot induce
+            // an OSR transition, which is invalid when fear point placement is unrestricted. When that's the case,
+            // keep the original native call, so it remains an inducible OSR yield point.
+            if (comp->isFearPointPlacementUnrestricted())
+                return callNode;
+
             TR_OpaqueClassBlock *jitHelpersClass = comp->getJITHelpersClassPointer();
             if (jitHelpersClass && isClassInitialized(jitHelpersClass)) {
                 // fish for the getSuperclass method in JITHelpers
                 //
-                const char *callerSig = comp->signature();
                 const char *getHelpersSig = "jitHelpers";
-                int32_t getHelpersSigLength = 10;
+                int32_t getHelpersSigLength = strlen(getHelpersSig);
+                const char *getSuperclassSig = "getSuperclass";
+                int32_t getSuperclassSigLength = strlen(getSuperclassSig);
+
                 TR::SymbolReference *getSuperclassSymRef = NULL;
                 TR::SymbolReference *getHelpersSymRef = NULL;
+
                 TR_ScratchList<TR_ResolvedMethod> helperMethods(comp->trMemory());
-                getResolvedMethods(comp->trMemory(), jitHelpersClass, &helperMethods);
+                getResolvedMethods(comp->trMemory(), jitHelpersClass, &helperMethods, getHelpersSig);
+
+                // Because the helperMethods scratch list is reused here, in an
+                // AOT compilation, the compiler will try and redundantly add
+                // validations for the methods acquired from the previous
+                // query; however, this isn't really an issue since the relo
+                // infrastructure does not add duplicate validation records.
+                // Doing this this way makes the code much more readable. This
+                // comes at the expense of making AOT compiles slightly
+                // inefficient.
+                getResolvedMethods(comp->trMemory(), jitHelpersClass, &helperMethods, getSuperclassSig);
+
                 ListIterator<TR_ResolvedMethod> it(&helperMethods);
                 for (TR_ResolvedMethod *m = it.getCurrent(); m; m = it.getNext()) {
                     char *sig = m->nameChars();
-                    if (!strncmp(sig, "getSuperclass", 13)) {
+                    if (!strncmp(sig, getSuperclassSig, getSuperclassSigLength)) {
                         getSuperclassSymRef = comp->getSymRefTab()->findOrCreateMethodSymbol(
                             callNode->getSymbolReference()->getOwningMethodIndex(), -1, m, TR::MethodSymbol::Virtual);
                         getSuperclassSymRef->setOffset(getVTableSlot(m->getPersistentIdentifier(), jitHelpersClass));
@@ -7754,13 +8056,13 @@ TR::Node *TR_J9VM::inlineNativeCall(TR::Compilation *comp, TR::TreeTop *callNode
     return 0;
 }
 
-bool TR_J9VM::transformJlrMethodInvoke(J9Method *callerMethod, J9Class *callerClass)
+TR_YesNoMaybe TR_J9VM::transformJlrMethodInvoke(J9Method *callerMethod, J9Class *callerClass)
 {
     {
         TR::VMAccessCriticalSection jlrMethodInvoke(this);
 
         if (vmThread()->javaVM->jlrMethodInvoke == NULL)
-            return false;
+            return TR_no;
     }
 
     return stackWalkerMaySkipFrames((TR_OpaqueMethodBlock *)callerMethod, (TR_OpaqueClassBlock *)callerClass);
@@ -7982,9 +8284,10 @@ bool TR_J9SharedCacheVM::isClassVisible(TR_OpaqueClassBlock *sourceClass, TR_Opa
     return (validated ? isVisible : false);
 }
 
-bool TR_J9SharedCacheVM::stackWalkerMaySkipFrames(TR_OpaqueMethodBlock *method, TR_OpaqueClassBlock *methodClass)
+TR_YesNoMaybe TR_J9SharedCacheVM::stackWalkerMaySkipFrames(TR_OpaqueMethodBlock *method,
+    TR_OpaqueClassBlock *methodClass)
 {
-    bool skipFrames = TR_J9VM::stackWalkerMaySkipFrames(method, methodClass);
+    TR_YesNoMaybe skipFrames = TR_J9VM::stackWalkerMaySkipFrames(method, methodClass);
     TR::Compilation *comp = TR::comp();
     if (comp && comp->getOption(TR_UseSymbolValidationManager)) {
         bool recordCreated
@@ -8103,7 +8406,7 @@ TR_OpaqueClassBlock *TR_J9SharedCacheVM::getSuperClass(TR_OpaqueClassBlock *clas
 }
 
 void TR_J9SharedCacheVM::getResolvedMethods(TR_Memory *trMemory, TR_OpaqueClassBlock *classPointer,
-    List<TR_ResolvedMethod> *resolvedMethodsInClass)
+    List<TR_ResolvedMethod> *resolvedMethodsInClass, const char *methodName)
 {
     TR::Compilation *comp = _compInfoPT->getCompilation();
     TR_ASSERT(comp, "Should be called only within a compilation");
@@ -8122,10 +8425,16 @@ void TR_J9SharedCacheVM::getResolvedMethods(TR_Memory *trMemory, TR_OpaqueClassB
         TR::VMAccessCriticalSection getResolvedMethods(this); // Prevent HCR
 
         if (comp->getOption(TR_UseSymbolValidationManager)) {
-            comp->getSymbolValidationManager()->addMethodsFromClassRecord(classPointer);
+            // TR_J9VM::getResolvedMethods, more specifically
+            // TR_J9VM::matchedMethod, will add a validation record for each
+            // method that matches the methodName. However, if methodName is
+            // NULL, then ensure that the MethodsFromClass record is added.
+            if (methodName == NULL) {
+                comp->getSymbolValidationManager()->addMethodsFromClassRecord(classPointer);
+            }
         }
 
-        TR_J9VM::getResolvedMethods(trMemory, classPointer, resolvedMethodsInClass);
+        TR_J9VM::getResolvedMethods(trMemory, classPointer, resolvedMethodsInClass, methodName);
     }
 }
 
@@ -8895,8 +9204,33 @@ jint JNICALL Java_java_lang_invoke_InterfaceHandle_convertITableIndexToVTableInd
     UDATA *itableArray = (UDATA *)(itableEntry + 1);
     UDATA vTableOffset = itableArray[itableIndex];
     J9Method *method = *(J9Method **)((UDATA)receiverClass + vTableOffset);
-    if ((J9_ROM_METHOD_FROM_RAM_METHOD(method)->modifiers & J9AccPublic) == 0)
+    J9ROMMethod *romMethod = J9_ROM_METHOD_FROM_RAM_METHOD(method);
+    if ((romMethod->modifiers & J9AccPublic) == 0)
         return -1;
+
+    /* IllegalAccessError takes priority over AbstractMethodError when the selected
+     * method is abstract but the method that invokeinterface selection would resolve
+     * to is not accessible (not public on Java 8, neither public nor private on 11+).
+     * This mirrors the interpreter check in VM_MHInterpreter::dispatchLoop (the
+     * J9_METHOD_HANDLE_KIND_INTERFACE case) so the JIT-compiled InterfaceHandle thunk
+     * throws the same exception as the interpreter. A negative return tells
+     * InterfaceHandle.vtableOffset() to throw IllegalAccessError. Non-negative returns
+     * keep the existing behaviour: dispatch through the vtable slot, where an abstract
+     * target lands on the AbstractMethodError-throwing stub.
+     */
+    if (J9_ARE_ANY_BITS_SET(romMethod->modifiers, J9AccAbstract)) {
+        J9VMThread *vmThread = (J9VMThread *)env;
+        J9JavaVM *javaVM = vmThread->javaVM;
+        bool hadVMAccess = J9_ARE_ANY_BITS_SET(vmThread->publicFlags, J9_PUBLIC_FLAGS_VM_ACCESS);
+        if (!hadVMAccess)
+            javaVM->internalVMFunctions->internalEnterVMFromJNI(vmThread);
+        BOOLEAN throwIllegalAccess = javaVM->internalVMFunctions->shouldThrowIllegalAccessForAbstractInvokeInterface(
+            vmThread, romMethod, receiverClass, &method);
+        if (!hadVMAccess)
+            javaVM->internalVMFunctions->internalExitVMToJNI(vmThread);
+        if (throwIllegalAccess)
+            return -1;
+    }
 
     return (vTableOffset - sizeof(J9Class)) / sizeof(intptr_t);
 #if 0 // TODO:JSR292: We probably want to do something more like this instead, so it will properly handle exceptional

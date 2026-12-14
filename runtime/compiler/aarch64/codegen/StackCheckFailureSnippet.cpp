@@ -82,8 +82,7 @@ uint8_t *TR::ARM64StackCheckFailureSnippet::emitSnippetBody()
     intptr_t destination = (intptr_t)getReStartLabel()->getCodeLocation();
     if (!cg()->directCallRequiresTrampoline(destination, (intptr_t)cursor)) {
         intptr_t distance = destination - (intptr_t)cursor;
-        *(int32_t *)cursor
-            = TR::InstOpCode::getOpCodeBinaryEncoding(TR::InstOpCode::b) | ((distance >> 2) & 0x3ffffff); // imm26
+        *(int32_t *)cursor = OP::getOpCodeBinaryEncoding(OP::b) | ((distance >> 2) & 0x3ffffff); // imm26
     } else {
         TR_ASSERT(false, "Target too far away.  Not supported yet");
     }
@@ -123,7 +122,7 @@ void TR_Debug::print(OMR::Logger *log, TR::ARM64StackCheckFailureSnippet *snippe
     TR::SymbolReference *sofRef = _comp->getSymRefTab()->findOrCreateStackOverflowSymbolRef(bodySymbol);
     uint8_t *bufferPos = snippet->getSnippetLabel()->getCodeLocation();
 
-    printSnippetLabel(log, snippet->getSnippetLabel(), bufferPos, getName(snippet));
+    printSnippetLabel(log, snippet, bufferPos);
 
     TR::Machine *machine = _cg->machine();
     TR::RealRegister *x9 = machine->getRealRegister(TR::RealRegister::x9);

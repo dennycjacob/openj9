@@ -48,9 +48,6 @@
 #endif
 
 static void trcModulesFreeJ9ModuleEntry(J9JavaVM *javaVM, J9Module *j9module);
-#if defined(J9VM_OPT_JFR)
-static UDATA freeClassLoaderTypeIDs(void *entry, void *userData);
-#endif /* defined(J9VM_OPT_JFR) */
 
 void
 freeClassLoaderEntries(J9VMThread * vmThread, J9ClassPathEntry **entries, UDATA count, UDATA initCount)
@@ -161,6 +158,9 @@ freeSharedCacheCLEntries(J9VMThread * vmThread, J9ClassLoader * classloader)
 static void
 recycleVMThread(J9VMThread * vmThread)
 {
+#if defined(J9VM_OPT_JFR)
+	PORT_ACCESS_FROM_VMC(vmThread);
+#endif /* defined(J9VM_OPT_JFR) */
 	J9JavaVM * vm = vmThread->javaVM;
 
 	/* Preserve J9VMThread->startOfMemoryBlock and J9VMThread->J9RIParameters */
@@ -203,6 +203,17 @@ recycleVMThread(J9VMThread * vmThread)
 	omrthread_monitor_exit(vmThread->publicFlagsMutex);
 
 	J9_LINKED_LIST_ADD_LAST(vm->deadThreadList, vmThread);
+
+#if defined(J9VM_OPT_JFR)
+	/* Reset JFR buffers. */
+	vmThread->jfrBuffer.bufferRemaining = vmThread->jfrBuffer.bufferSize;
+	vmThread->jfrBuffer.bufferCurrent = vmThread->jfrBuffer.bufferStart;
+
+	/* Free Java JFR buffer. */
+	j9mem_free_memory((void *)vmThread->jfrJavaEventBuffer.bufferStart);
+	memset(&vmThread->jfrJavaEventBuffer, 0, sizeof(vmThread->jfrJavaEventBuffer));
+#endif /* defined(J9VM_OPT_JFR) */
+
 }
 
 
@@ -274,6 +285,16 @@ deallocateVMThread(J9VMThread * vmThread, UDATA decrementZombieCount, UDATA send
 		j9mem_free_memory(vmThread->continuationT1Cache);
 	}
 #endif /* JAVA_SPEC_VERSION >= 19 */
+
+#if defined(J9VM_OPT_JFR)
+	/* Free JFR buffers. */
+	j9mem_free_memory((void *)vmThread->jfrBuffer.bufferStart);
+	memset(&vmThread->jfrBuffer, 0, sizeof(vmThread->jfrBuffer));
+
+	/* Free Java JFR buffer. */
+	j9mem_free_memory((void *)vmThread->jfrJavaEventBuffer.bufferStart);
+	memset(&vmThread->jfrJavaEventBuffer, 0, sizeof(vmThread->jfrJavaEventBuffer));
+#endif /* defined(J9VM_OPT_JFR) */
 
 	/* freeing the per thread buffers in the portlibrary */
 	j9port_tls_free();
@@ -415,20 +436,6 @@ freeJ9Module(J9JavaVM *javaVM, J9Module *j9module) {
 	Trc_MODULE_freeJ9Module_exit(j9module);
 }
 
-#if defined(J9VM_OPT_JFR)
-static UDATA
-freeClassLoaderTypeIDs(void *entry, void *userData)
-{
-	J9JFRTypeID *tableEntry = (J9JFRTypeID *) entry;
-
-	if (tableEntry->free) {
-		PORT_ACCESS_FROM_VMC((J9VMThread *)userData);
-		j9mem_free_memory(tableEntry->className);
-	}
-	return FALSE;
-}
-#endif /* defined(J9VM_OPT_JFR) */
-
 #if (defined(J9VM_GC_DYNAMIC_CLASS_UNLOADING))
 /**
  * Perform classloader-specific cleanup.  The current thread has exclusive access.
@@ -455,14 +462,6 @@ cleanUpClassLoader(J9VMThread *vmThread, J9ClassLoader* classLoader)
 	if (NULL != classLoader->classHashTable) {
 		hashClassTableFree(classLoader);
 	}
-
-#if defined(J9VM_OPT_JFR)
-	if (NULL != classLoader->typeIDs) {
-		hashTableForEachDo(classLoader->typeIDs, freeClassLoaderTypeIDs, vmThread);
-		hashTableFree(classLoader->typeIDs);
-		classLoader->typeIDs = NULL;
-	}
-#endif /* defined(J9VM_OPT_JFR) */
 
 	/* Free the rom class orphans class table */
 	if (NULL != classLoader->romClassOrphansHashTable) {

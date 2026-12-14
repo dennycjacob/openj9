@@ -44,9 +44,13 @@ openjdk:
     default:
       repoUrl: 'https://github.com/ibmruntimes/openj9-openjdk-jdk25.git'
       branch: 'openj9'
-  26:
+  27:
     default:
-      repoUrl: 'https://github.com/ibmruntimes/openj9-openjdk-jdk26.git'
+      repoUrl: 'https://github.com/ibmruntimes/openj9-openjdk-jdk27.git'
+      branch: 'openj9'
+  28:
+    default:
+      repoUrl: 'https://github.com/ibmruntimes/openj9-openjdk-jdk28.git'
       branch: 'openj9'
   next:
     default:
@@ -115,7 +119,8 @@ build_discarder:
     OpenJDK17: 3
     OpenJDK21: 3
     OpenJDK25: 3
-    OpenJDK26: 3
+    OpenJDK27: 3
+    OpenJDK28: 3
     OpenJDK: 3
     Personal: 30
     Pipeline: 100
@@ -138,7 +143,7 @@ jitserver:
 # OpenSSL
 #========================================#
 openssl:
-  extra_getsource_options: '-openssl-branch=openssl-3.5.6'
+  extra_getsource_options: '-openssl-branch=openssl-3.5.10'
   extra_configure_options: '--with-openssl=fetched'
 #========================================#
 # OpenSSL Bundling
@@ -163,8 +168,9 @@ boot_jdk_default:
       17: '17'
       21: '21'
       25: '25'
-      26: '25'
-      next: '26'
+      27: '26'
+      28: '27'
+      next: '27'
     dir_strip:
       default: '1'
     url:
@@ -189,7 +195,8 @@ disable_javac_server:
     17: '--disable-javac-server'
     21: '--disable-javac-server'
     25: '--disable-javac-server'
-    26: '--disable-javac-server'
+    27: '--disable-javac-server'
+    28: '--disable-javac-server'
     next: '--disable-javac-server'
 #========================================#
 # Valhalla
@@ -228,8 +235,7 @@ ppc64le_linux:
     build: 'ci.role.build && hw.arch.ppc64le && sw.tool.docker'
     docker_image: 'ghcr.io/adoptium/adoptium_build_image:centos7'
   build_env:
-    vars:
-      default: 'CC=/usr/local/gcc14/bin/gcc-14.2 CXX=/usr/local/gcc14/bin/g++-14.2'
+    vars: 'CC=/usr/local/gcc14/bin/gcc-14.2 CXX=/usr/local/gcc14/bin/g++-14.2'
 #========================================#
 # Linux PPCLE 64bits /w JITSERVER
 #========================================#
@@ -252,6 +258,7 @@ s390x_linux:
   build_env:
     cmd:
       default: 'source /home/jenkins/set_gcc_14.2.0_env'
+  fail_pattern: 'IOException caught during compilation:'
 #========================================#
 # Linux S390 64bits /w JITSERVER
 #========================================#
@@ -274,7 +281,8 @@ ppc64_aix:
     build:
       default: 'ci.role.build && hw.arch.ppc64 && sw.os.aix.7_2 && sw.tool.c++runtime.16_1'
       25: 'ci.role.build && hw.arch.ppc64 && sw.os.aix.7_2 && sw.tool.c++runtime.17_1'
-      26: 'ci.role.build && hw.arch.ppc64 && sw.os.aix.7_2 && sw.tool.c++runtime.17_1'
+      27: 'ci.role.build && hw.arch.ppc64 && sw.os.aix.7_2 && sw.tool.c++runtime.17_1'
+      28: 'ci.role.build && hw.arch.ppc64 && sw.os.aix.7_2 && sw.tool.c++runtime.17_1'
       next: 'ci.role.build && hw.arch.ppc64 && sw.os.aix.7_2 && sw.tool.c++runtime.17_1'
   extra_configure_options:
     all: '--with-cups-include=/opt/freeware/include --with-fontconfig-include=/opt/freeware/include'
@@ -283,7 +291,8 @@ ppc64_aix:
     17: '--disable-warnings-as-errors'
     21: '--disable-warnings-as-errors'
     25: '--disable-warnings-as-errors'
-    26: '--disable-warnings-as-errors'
+    27: '--disable-warnings-as-errors'
+    28: '--disable-warnings-as-errors'
     next: '--disable-warnings-as-errors'
   build_env:
     cmd:
@@ -294,11 +303,13 @@ ppc64_aix:
       17: 'PATH+XLC=/opt/IBM/xlC/16.1.0/bin:/opt/IBM/xlc/16.1.0/bin CC=xlclang CXX=xlclang++'
       21: 'PATH+XLC=/opt/IBM/xlC/16.1.0/bin:/opt/IBM/xlc/16.1.0/bin CC=xlclang CXX=xlclang++'
       25: 'PATH+OPENXL=/opt/IBM/openxlC/17.1.3/bin:/opt/IBM/openxlC/17.1.3/tools:/opt/IBM/openxlC/17.1.3/compat/llvm CC=ibm-clang_r CXX=ibm-clang++_r'
-      26: 'PATH+OPENXL=/opt/IBM/openxlC/17.1.3/bin:/opt/IBM/openxlC/17.1.3/tools:/opt/IBM/openxlC/17.1.3/compat/llvm CC=ibm-clang_r CXX=ibm-clang++_r'
+      27: 'PATH+OPENXL=/opt/IBM/openxlC/17.1.3/bin:/opt/IBM/openxlC/17.1.3/tools:/opt/IBM/openxlC/17.1.3/compat/llvm CC=ibm-clang_r CXX=ibm-clang++_r'
+      28: 'PATH+OPENXL=/opt/IBM/openxlC/17.1.3/bin:/opt/IBM/openxlC/17.1.3/tools:/opt/IBM/openxlC/17.1.3/compat/llvm CC=ibm-clang_r CXX=ibm-clang++_r'
       next: 'PATH+OPENXL=/opt/IBM/openxlC/17.1.3/bin:/opt/IBM/openxlC/17.1.3/tools:/opt/IBM/openxlC/17.1.3/compat/llvm CC=ibm-clang_r CXX=ibm-clang++_r'
   extra_test_labels:
     25: 'sw.tool.c++runtime.17_1'
-    26: 'sw.tool.c++runtime.17_1'
+    27: 'sw.tool.c++runtime.17_1'
+    28: 'sw.tool.c++runtime.17_1'
     next: 'sw.tool.c++runtime.17_1'
 #========================================#
 # Linux x86 64bits
@@ -317,8 +328,7 @@ x86-64_linux:
       default: 'ci.role.build && hw.arch.x86 && sw.tool.docker'
     docker_image: 'ghcr.io/adoptium/adoptium_build_image:centos7'
   build_env:
-    vars:
-      default: 'CC=/usr/local/gcc14/bin/gcc-14.2 CXX=/usr/local/gcc14/bin/g++-14.2'
+    vars: 'CC=/usr/local/gcc14/bin/gcc-14.2 CXX=/usr/local/gcc14/bin/g++-14.2'
   extra_test_labels:
     default: '!sw.os.cent.6'
 #========================================#
@@ -340,11 +350,10 @@ aarch64_linux:
     11: 'linux-aarch64-normal-server-release'
   node_labels:
     build: 'ci.role.build && hw.arch.aarch64 && sw.tool.docker'
-    docker_image: 'adoptopenjdk/centos7_build_image'
+    docker_image: 'ghcr.io/adoptium/adoptium_build_image:centos7'
   build_env:
-    vars:
-      default: 'CC=/usr/local/gcc10/bin/gcc-10.3 CXX=/usr/local/gcc10/bin/g++-10.3'
-  fail_pattern: 'IOException caught during compilation:.*Resource deadlock avoided'
+    vars: 'CC=/usr/local/gcc14/bin/gcc-14.2 CXX=/usr/local/gcc14/bin/g++-14.2'
+  fail_pattern: 'IOException caught during compilation:'
 #========================================#
 # Linux Aarch 64bits /w JITSERVER
 #========================================#
@@ -354,7 +363,7 @@ aarch64_linux_jit:
 # Windows x86 64bits
 #========================================#
 x86-64_windows:
-  extends: ['boot_jdk_default', 'cuda', 'debuginfo', 'openjdk_reference_repo', 'openssl', 'openssl_bundle']
+  extends: ['boot_jdk_default', 'cuda', 'debuginfo', 'openssl', 'openssl_bundle']
   boot_jdk:
     arch: 'x64'
     os: 'windows'
@@ -363,7 +372,8 @@ x86-64_windows:
     8: 'windows-x86_64-normal-server-release'
     11: 'windows-x86_64-normal-server-release'
   extra_configure_options:
-    all: '--with-toolchain-version=2022 --disable-ccache --with-cuda="C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v9.0"'
+    all: '--with-toolchain-version=2022 --disable-ccache --with-cuda="C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v9.1"'
+  openjdk_reference_repo: '${HOME}/openjdk_cache'
   node_labels:
     build: 'ci.role.build && hw.arch.x86 && sw.os.windows'
   build_env:
@@ -373,7 +383,7 @@ x86-64_windows:
 # Windows x86 32bits
 #========================================#
 x86-32_windows:
-  extends: ['boot_jdk_default', 'debuginfo', 'openjdk_reference_repo', 'openssl', 'openssl_bundle']
+  extends: ['boot_jdk_default', 'debuginfo', 'openssl', 'openssl_bundle']
   boot_jdk:
     arch: 'x64'
     os: 'windows'
@@ -381,6 +391,7 @@ x86-32_windows:
     8: 'windows-x86-normal-server-release'
   extra_configure_options:
     8: '--with-toolchain-version=2022 --with-target-bits=32 --disable-ccache'
+  openjdk_reference_repo: '${HOME}/openjdk_cache'
   node_labels:
     build:
       8: 'ci.role.build && hw.arch.x86 && sw.os.windows'
@@ -404,12 +415,13 @@ x86-64_mac:
     11: 'macosx-x86_64-normal-server-release'
   extra_configure_options:
     8: '--with-toolchain-type=clang'
+    next: '--enable-deprecated-ports'
   openjdk_reference_repo: '/Users/jenkins/openjdk_cache'
   node_labels:
-    build: 'ci.role.build && hw.arch.x86 && sw.os.mac && sw.tool.xcode.15_2'
+    build: 'ci.role.build && hw.arch.x86 && sw.os.mac && sw.tool.xcode.15_4'
   build_env:
     vars: 'OPENJ9_JAVA_OPTIONS=-Xdump:system+java:events=systhrow,filter=java/lang/ClassCastException,request=exclusive+prepwalk+preempt'
-  fail_pattern: 'IOException caught during compilation:.*Resource deadlock avoided'
+  fail_pattern: 'IOException caught during compilation:'
 #========================================#
 # Mac Aarch64
 #========================================#
@@ -428,8 +440,8 @@ aarch64_mac:
     all: '--with-noncompressedrefs'
   openjdk_reference_repo: '/Users/jenkins/openjdk_cache'
   node_labels:
-    build: 'ci.role.build && hw.arch.aarch64 && sw.os.mac && sw.tool.xcode.15_2'
-  fail_pattern: 'IOException caught during compilation:.*Resource deadlock avoided'
+    build: 'ci.role.build && hw.arch.aarch64 && sw.os.mac && sw.tool.xcode.15_4'
+  fail_pattern: 'IOException caught during compilation:'
 #========================================#
 # Linux PPCLE 64bits with OpenJDK JSR292
 #========================================#
@@ -547,10 +559,3 @@ s390x_linux_valhalla:
   extends: ['s390x_linux', 'valhalla']
 s390x_linux_vt_standard:
   extends: ['s390x_linux', 'valhalla_standard']
-#========================================#
-# Linux Aarch64 64bits compiled with GCC 11
-#========================================#
-aarch64_linux_gcc11:
-  extends: ['aarch64_linux']
-  build_env:
-    vars: 'CC=/usr/local/gcc11/bin/gcc-11.2 CXX=/usr/local/gcc11/bin/g++-11.2 LD_LIBRARY_PATH=/usr/local/gcc11/lib64:/usr/local/gcc11/lib'

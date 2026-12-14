@@ -132,6 +132,10 @@ public:
 
     bool profilingDisabled() { return _flags.testAny(ProfilingDisabled); }
 
+    void setHasRecompiledDueToPhaseChange() { _flags.set(HasRecompiledDueToPhaseChange); }
+
+    bool getHasRecompiledDueToPhaseChange() { return _flags.testAny(HasRecompiledDueToPhaseChange); }
+
     void setDisableMiscSamplingCounterDecrementation() { _flags.set(DisableMiscSamplingCounterDecrementation); }
 
     bool disableMiscSamplingCounterDecrementation() { return _flags.testAny(DisableMiscSamplingCounterDecrementation); }
@@ -246,6 +250,10 @@ public:
         }
     }
 
+    bool inhibitRecompilation() { return _flags.testAny(IsInhibitRecompilation); }
+
+    void setIsInhibitRecompilation(bool b) { _flags.set(IsInhibitRecompilation, b); }
+
     enum InfoBits {
         // Normally set by the previous compilation to indicate that the next
         // compilation should use profiling.  Sometimes we can start out without
@@ -301,6 +309,7 @@ public:
         RecompDueToJProfiling = 0x000B0000,
         RecompDueToInlinedMethodRedefinition = 0x000C0000,
         RecompDueToCRIU = 0x000D0000,
+        RecompDueToPhaseChange = 0x000E0000,
 
         // NOTE: recompilations due to EDO decrementation cannot be tracked precisely
         // because they are triggered from a snippet (must change the code for snippet)
@@ -316,6 +325,12 @@ public:
                                           // Attention: this is not always accurate
         WasScannedForInlining = 0x00400000, // New scanning for warm method inlining
         IsInDataCache = 0x00800000, // This TR_PersistentMethodInfo is stored in the datacache for AOT
+
+        IsInhibitRecompilation = 0x01000000,
+
+        HasRecompiledDueToPhaseChange
+            = 0x02000000, // Flag is set on persistent method info to prevent further compilations of this method with
+                          // recompilation trigger due to phase change.
 
         lastFlag = 0x80000000
     };
@@ -474,6 +489,10 @@ public:
 
     void setUsesJProfiling() { _flags.set(UsesJProfiling, true); }
 
+    bool getCanRecompileDueToPhaseChange() { return _flags.testAny(CanRecompileDueToPhaseChange); }
+
+    void setCanRecompileDueToPhaseChange() { _flags.set(CanRecompileDueToPhaseChange, true); }
+
     // used in dump recompilations
     void *getStartPCAfterPreviousCompile() { return _startPCAfterPreviousCompile; }
 
@@ -558,7 +577,8 @@ public:
         UsesGCR = 0x0800,
         ReducedWarm = 0x1000, // Warm body was optimized to a lesser extent (NoServer) to reduce compilation time
         UsesSamplingJProfiling = 0x2000, // Body has samplingJProfiling code
-        UsesJProfiling = 0x4000 // Body has jProfiling code
+        UsesJProfiling = 0x4000, // Body has jProfiling code
+        CanRecompileDueToPhaseChange = 0x8000 // Body has code to identify phase change and recompile
     };
 
     // ### IMPORTANT ###
@@ -570,6 +590,7 @@ private:
     void *_mapTable; // must be at offset 12 (24 for 64bit)
 
     // ### IMPORTANT ###
+    int32_t _coldPathRecompTriggerCount;
 
     static TR_PersistentJittedBodyInfo *allocate(TR_PersistentMethodInfo *methodInfo, TR_Hotness hotness,
         bool profiling, TR::Compilation *comp = 0);
@@ -579,6 +600,8 @@ private:
     int32_t *getCounterAddress() { return &_counter; }
 
     int32_t decCounter() { return --_counter; } // FIXME verify implementation
+
+    int32_t *getColdPathRecompTriggerCountAddress() { return &_coldPathRecompTriggerCount; }
 
     uint8_t getSampleIntervalCount() { return _sampleIntervalCount; }
 

@@ -144,6 +144,24 @@ private:
      */
     void process_java_lang_StringCoding_encodeASCII(TR::TreeTop *treetop, TR::Node *node);
     /** \brief
+     *     Transforms java/lang/StringLatin1.compareTo([B[BII)I using arraycmplen
+     *
+     *  \param treetop
+     *     The treetop which anchors the call node.
+     *
+     *  \param node
+     *     The call node representing a call to java/lang/StringLatin1.compareTo([B[BII)I which has the following shape:
+     *
+     *     \code
+     *     icall <java/lang/StringLatin1.compareTo([B[BII)I>
+     *       <src byte array>
+     *       <dst byte array>
+     *       <src length>
+     *       <dst length>
+     *     \endcode
+     */
+    void process_java_lang_StringLatin1_compareTo_BBII(TR::TreeTop *treetop, TR::Node *node);
+    /** \brief
      *     Transforms java/lang/StringLatin1.inflate([BI[BII)V using arraytranslate
      *
      *  \param treetop
@@ -162,6 +180,69 @@ private:
      *     \endcode
      */
     void process_java_lang_StringLatin1_inflate_BIBII(TR::TreeTop *treetop, TR::Node *node);
+    /** \brief
+     *     Transforms java/lang/StringUTF16.indexOf([BI[BII)I
+     *
+     *  \param treetop
+     *     The treetop which anchors the call node.
+     *
+     *  \param node
+     *     The call node representing a call to java/lang/StringUTF16.indexOf([BI[BII)I which has the following shape:
+     *
+     *     \code
+     *     icall <java/lang/StringUTF16.indexOf([BI[BII)I>
+     *       <byte array containing StringUTF16 characters to search in>
+     *       <num of StringUTF16 characters in the array being searched in (2 bytes each)>
+     *       <byte array containing StringUTF16 characters to search for>
+     *       <num of StringUTF16 characters in the array containing characters being searched for (2 bytes each)>
+     *       <offset>
+     *     \endcode
+     */
+    void process_java_lang_StringUTF16_indexOf_BIBII(TR::TreeTop *treetop, TR::Node *node);
+    /** \brief
+     *     Transforms java/lang/StringLatin1.indexOf([BI[BII)I
+     *
+     *  \param treetop
+     *     The treetop which anchors the call node.
+     *
+     *  \param node
+     *     The call node representing a call to java/lang/StringLatin1.indexOf([BI[BII)I which has the following shape:
+     *
+     *     \code
+     *     icall <java/lang/StringLatin1.indexOf([BI[BII)I>
+     *       <byte array containing StringLatin1 characters to search in>
+     *       <num of StringLatin1 characters in the array being searched in (1 byte each)>
+     *       <byte array containing StringLatin1 characters to search for>
+     *       <num of StringLatin1 characters in the array containing characters being searched for (1 byte each)>
+     *       <offset>
+     *
+     *  \param isLatin1
+     *     Boolean is set to true for the StringLatin1 case and false for the StringUTF16 case.
+     *     \endcode
+     */
+    void process_java_lang_StringLatin1_indexOf_BIBII(TR::TreeTop *treetop, TR::Node *node, bool isLatin1);
+    /** \brief
+     *     Transforms java/lang/StringLatin1.inflate([BI[CII)V
+     *
+     *  \param treetop
+     *     The treetop which anchors the call node.
+     *
+     *  \param node
+     *     The call node representing a call to java/lang/StringLatin1.inflate([BI[CII)V which has the following shape:
+     *
+     *     \code
+     *     call <java/lang/StringLatin1.inflate([BI[CII)V>
+     *       <src byte array>
+     *       <src offset>
+     *       <dst char array>
+     *       <dst offset>
+     *       <length>
+     *
+     *  \param isByteToChar
+     *     Boolean is set to true for the byte array to char array case and false for byte array to byte array case.
+     *     \endcode
+     */
+    void process_java_lang_StringLatin1_inflate_BICII(TR::TreeTop *treetop, TR::Node *node, bool isByteToChar);
     /** \brief
      *     Transforms java/lang/StringUTF16.toBytes([CII)[B into a fast allocate and arraycopy sequence with equivalent
      *     semantics.
@@ -203,7 +284,8 @@ private:
      *     \endcode
      *
      *  \details
-     *     The call node is transformed to the following shape:
+     *     The call node is transformed to the following shape (where \c <lengthToCompare> and \c <noMatchResult>
+     *     differ between JDK versions):
      *
      *     \code
      *     iselect ()
@@ -215,19 +297,37 @@ private:
      *           aladd
      *             <b>
      *             <bOffset>
-     *           land
+     *           <lengthToCompare>
+     *         ==>arraycmplen
+     *       <noMatchResult>
+     *       l2i
+     *         lshr
+     *           ==>arraycmplen
+     *           <log2ArrayIndexScale>
+     *     \endcode
+     *
+     *     On JDK < 28, \c <lengthToCompare> expands to  the following:
+     *
+     *     \code
+     *     <lengthToCompare> :=
+     *       land
+     *         lshl
+     *           iu2l
+     *             <length>
+     *           <log2ArrayIndexScale>
+     *         lxor
+     *           lor
      *             lshl
-     *               i2l
-     *                 <length>
-     *               <log2ArrayIndexScale>
-     *             lxor
-     *               lor
-     *                 lshl
-     *                   ==>i2l
-     *                   iconst 1
-     *                 lconst 3
-     *               lconst -1
-     *         ==>land
+     *               ==>iu2l
+     *               iconst 1
+     *             lconst 3
+     *           lconst -1
+     *     \endcode
+     *
+     *     And \c <noMatchResult> expands to:
+     *
+     *     \code
+     *     <noMatchResult> :=
      *       ixor
      *         l2i
      *           lshr
@@ -236,10 +336,6 @@ private:
      *               ==>lor
      *             <log2ArrayIndexScale>
      *         iconst -1
-     *       l2i
-     *         lshr
-     *           ==>arraycmplen
-     *           <log2ArrayIndexScale>
      *     \endcode
      *
      *     This transformation is valid because vectorizedMismatch is functionally equivalent to the following
@@ -262,6 +358,24 @@ private:
      * converted from byte-wise index to element-wise index else // mismatch found return mismatchIndex >>
      * log2ArrayIndexScale                    // convert byte-wise index to element-wise index
      *     }
+     *     \endcode
+     *
+     *     On JDK >= 28, we always use the full length, so all we need is the number of elements
+     *     shifted by the element size scale to get the number of bytes
+     *
+     *     \code
+     *     <lengthToCompare> :=
+     *       lshl
+     *         iu2l
+     *           <length>
+     *         <log2ArrayIndexScale>
+     *     \endcode
+     *
+     *     On JDK >= 28 all elements are checked, so when no mismatch is found the result is simply \c -1:
+     *
+     *     \code
+     *     <noMatchResult> :=
+     *       iconst -1
      *     \endcode
      */
     void process_jdk_internal_util_ArraysSupport_vectorizedMismatch(TR::TreeTop *treetop, TR::Node *node);
@@ -385,6 +499,28 @@ private:
      *     the MemberName (last argument)
      */
     void makeIntoDispatchVirtualCall(TR::Node *node, TR::Node *vftOffset, TR::Node *vftNode, TR::Node *memberNameNode);
+#endif
+
+#if JAVA_SPEC_VERSION >= 21
+    /** \brief
+     *     Transforms java/lang/foreign/MemorySegment.get(layout, offset)/set(layout, offset, value) primitive
+     *     accessors into a guarded fast path that bypasses the VarHandle / MethodHandle / LambdaForm chain.
+     *     The fast path is a direct unsafe load or store against a guarded concrete segment receiver class
+     *     NativeMemorySegmentImpl/MappedMemorySegmentImpl, with class, bounds, alignment, scope-state,
+     *     thread-confinement and (for stores) read-only checks folded into a single branch. When any guard
+     *     fails, control falls back to the original interface call, which reproduces the exact slow-path
+     *     semantics including all exceptions.
+     *
+     *  \param treetop
+     *     The treetop which anchors the call node.
+     *
+     *  \param node
+     *     The call node representing the MemorySegment.get/set invocation.
+     *
+     *  \param rm
+     *     The fine-grained recognized method id
+     */
+    void process_java_lang_foreign_MemorySegment_getset(TR::TreeTop *treetop, TR::Node *node, TR::RecognizedMethod rm);
 #endif
 
 private:

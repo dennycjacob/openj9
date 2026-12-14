@@ -410,7 +410,7 @@ MM_AllocationContextBalanced::lockedAllocateArrayletLeaf(MM_EnvironmentBase *env
 	}
 #endif /* defined(J9VM_GC_SPARSE_HEAP_ALLOCATION) */
 
-	freeRegionForArrayletLeaf->resetAge(env, (U_64)_subspace->getBytesRemainingBeforeTaxation());
+	freeRegionForArrayletLeaf->setAge(0);
 	/* store the base address of the leaf for the memset and the return */
 	return freeRegionForArrayletLeaf->getLowAddress();
 }
@@ -780,7 +780,7 @@ MM_AllocationContextBalanced::acquireMPRegionFromContext(MM_EnvironmentBase *env
 		if (MM_HeapRegionDescriptor::FREE == region->getRegionType()) {
 			if (region->_allocateData.taskAsMemoryPool(env, requestingContext)) {
 				/* this is a new region. Initialize it for the given pool */
-				region->resetAge(env, (U_64)_subspace->getBytesRemainingBeforeTaxation());
+				region->setAge(0);
 				MM_MemoryPool *mpaol = region->getMemoryPool();
 				mpaol->setSubSpace(subSpace);
 				mpaol->expandWithRange(env, region->getSize(), region->getLowAddress(), region->getHighAddress(), false);
@@ -795,7 +795,7 @@ MM_AllocationContextBalanced::acquireMPRegionFromContext(MM_EnvironmentBase *env
 			/* we can't fail to convert an IDLE region to an active one */
 			Assert_MM_true(success);
 			/* also add this region into our owned region list */
-			region->resetAge(env, (U_64)_subspace->getBytesRemainingBeforeTaxation());
+			region->setAge(0);
 			region->_allocateData._owningContext = requestingContext;
 			MM_MemoryPool *pool = region->getMemoryPool();
 			Assert_MM_true(subSpace == pool->getSubSpace());
@@ -1184,13 +1184,10 @@ MM_AllocationContextBalanced::allocateFromSharedReservedRegionForNode(MM_Environ
 	*reservedAddressLow = NULL;
 
 	lockCommon();
-	if (0 == _sharedArrayReservedRegionsBytesUsed) {
-		shouldAllocateNewSharedRegion = true;
-	}
-	uintptr_t wholeRegionsBefore = _sharedArrayReservedRegionsBytesUsed / regionSize;
-	uintptr_t wholeRegionsAfter = (_sharedArrayReservedRegionsBytesUsed + fraction) / regionSize;
+	uintptr_t regionsBefore = MM_Math::roundToCeiling(regionSize, _sharedArrayReservedRegionsBytesUsed) / regionSize;
+	uintptr_t regionsAfter = MM_Math::roundToCeiling(regionSize, _sharedArrayReservedRegionsBytesUsed + fraction) / regionSize;
 
-	if (!shouldAllocateNewSharedRegion && (wholeRegionsBefore < wholeRegionsAfter)) {
+	if (regionsBefore < regionsAfter) {
 		shouldAllocateNewSharedRegion = true;
 	}
 
@@ -1243,7 +1240,6 @@ MM_AllocationContextBalanced::recycleToSharedArrayReservedRegion(MM_EnvironmentB
 {
 	const uintptr_t regionSize = _heapRegionManager->getRegionSize();
 	Assert_MM_true((regionSize > fraction) && (0 != fraction));
-	Assert_MM_true(_sharedArrayReservedRegionsBytesUsed >= fraction);
 
 	bool shouldReleaseCurrentSharedRegion = false;
 
@@ -1251,11 +1247,12 @@ MM_AllocationContextBalanced::recycleToSharedArrayReservedRegion(MM_EnvironmentB
 		lockCommon();
 	}
 
-	uintptr_t wholeRegionsBefore = _sharedArrayReservedRegionsBytesUsed / regionSize;
+	Assert_MM_true(_sharedArrayReservedRegionsBytesUsed >= fraction);
+	uintptr_t regionsBefore = MM_Math::roundToCeiling(regionSize, _sharedArrayReservedRegionsBytesUsed) / regionSize;
 	_sharedArrayReservedRegionsBytesUsed -= fraction;
-	uintptr_t wholeRegionsAfter = _sharedArrayReservedRegionsBytesUsed / regionSize;
+	uintptr_t regionsAfter = MM_Math::roundToCeiling(regionSize, _sharedArrayReservedRegionsBytesUsed) / regionSize;
 
-	if ((0 == _sharedArrayReservedRegionsBytesUsed) || (wholeRegionsBefore > wholeRegionsAfter)) {
+	if (regionsBefore > regionsAfter) {
 		shouldReleaseCurrentSharedRegion = true;
 	}
 

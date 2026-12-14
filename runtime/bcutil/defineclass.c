@@ -54,6 +54,7 @@ static void freeAnonROMClass(J9JavaVM *vm, J9ROMClass *romClass);
 
 
 #if defined(J9VM_OPT_JFR)
+J9_DECLARE_CONSTANT_UTF8(jfrEventClassUTF8, "jdk/jfr/Event");
 /*
  * This function is used to preload the superclass of a class that is being defined. It requires th CTM to be held
  * by the caller. This function releases the CTM if there is a failure (OOM, exception, etc) or if the superClass is
@@ -78,7 +79,7 @@ preloadSuperClass(J9VMThread* vmThread, U_8* classData, UDATA classDataLength, J
 			superClassName = J9UTF8_DATA(superClassNameUTF8);
 		}
 	} else {
-		I_32 readResult = j9bcutil_readSuperClassFromClassFileBytes(privatePortLibrary, classData, classDataLength, &superClassNameLength, &buffer, sizeof(buf));
+		I_32 readResult = j9bcutil_readSuperClassFromClassFileBytes(privatePortLibrary, classData, classDataLength, &superClassNameLength, &buffer, sizeof(buf), vmThread->currentOSStackFree);
 		superClassName = buffer;
 
 		if (readResult != 0) {
@@ -140,6 +141,12 @@ internalDefineClass(
 	BOOLEAN isHiddenFlagSet = J9_ARE_ALL_BITS_SET(options, J9_FINDCLASS_FLAG_HIDDEN);
 	J9Class *superClass = NULL;
 	J9InternalVMFunctions *vmFuncs = vm->internalVMFunctions;
+#if defined(J9VM_OPT_JFR)
+	/* Non-NULL if classData was replaced with a heap-allocated buffer owned by this function
+	 * (the JFR eager-instrumentation output); used below to wire up loadData's free function.
+	 */
+	U_8 *jfrAllocatedClassData = NULL;
+#endif /* defined(J9VM_OPT_JFR) */
 
 	/* This trace point is obsolete. It is retained only because j9vm test depends on it.
 	 * Once j9vm tests are fixed, it would be marked as Obsolete in j9bcu.tdf
@@ -152,18 +159,66 @@ internalDefineClass(
 	classLoader = GET_CLASS_LOADER_FROM_ID(vm, classLoader);
 
 #if defined(J9VM_OPT_JFR)
-	if (J9_ARE_ANY_BITS_SET(vm->extendedRuntimeFlags3, J9_EXTENDED_RUNTIME3_ENABLE_JFR_CLASSLOAD_TRANSFORM)) {
+	if (vmFuncs->isJFRV2SupportEnabled(vm)
+		&& J9UTF8_DATA_EQUALS(J9UTF8_DATA(&jfrEventClassUTF8), J9UTF8_LENGTH(&jfrEventClassUTF8), className, classNameLength)
+		&& (vm->systemClassLoader == classLoader)
+	) {
+		U_8 *jfrModifiedBytes = NULL;
+		UDATA jfrModifiedBytesLength = 0;
+		U_8 *upcallClassBytes = classData;
+		U_32 upcallClassBytesLength = classDataLength;
+
+		PUSH_OBJECT_IN_SPECIAL_FRAME(vmThread, protectionDomain);
+		omrthread_monitor_exit(vm->classTableMutex);
+		vmFuncs->jvmUpcallsTransformJFREventClass(vmThread, upcallClassBytes, upcallClassBytesLength, &jfrModifiedBytes, &jfrModifiedBytesLength);
+		omrthread_monitor_enter(vm->classTableMutex);
+		protectionDomain = POP_OBJECT_IN_SPECIAL_FRAME(vmThread);
+
+		if ((NULL == jfrModifiedBytes) || (0 == jfrModifiedBytesLength)) {
+			omrthread_monitor_exit(vm->classTableMutex);
+			vmFuncs->setCurrentExceptionUTF(vmThread, J9VMCONSTANTPOOL_JAVALANGINTERNALERROR, NULL);
+			return NULL;
+		}
+		classData = jfrModifiedBytes;
+		classDataLength = jfrModifiedBytesLength;
+		jfrAllocatedClassData = jfrModifiedBytes;
+	} else if (J9_ARE_ANY_BITS_SET(vm->extendedRuntimeFlags3, J9_EXTENDED_RUNTIME3_ENABLE_JFR_CLASSLOAD_TRANSFORM)) {
 		J9Class *superClass = preloadSuperClass(vmThread, classData, classDataLength, classLoader, options);
 		if (J9_ARE_ALL_BITS_SET(vmThread->privateFlags2, J9_PRIVATE_FLAGS2_SUPERCLASS_REQUIRED_FIRST) || (NULL != vmThread->currentException)) {
 			/* CTM is already released in this case. */
 			return NULL;
 		} else if (NULL != superClass) {
-			if (isSameOrSuperClassOf(J9VMJAVALANGCLASS_VMREF(vmThread, J9_JNI_UNWRAP_REFERENCE(vm->jfrState.jfrInternalEventClassRef)), superClass)) {
-				U_8* jfrModifiedBytes = NULL;
+			J9Class *internalEventClass = J9VMJAVALANGCLASS_VMREF(vmThread, J9_JNI_UNWRAP_REFERENCE(vm->jfrState.jfrInternalEventClassRef));
+			if (isSameOrSuperClassOf(internalEventClass, superClass)) {
+				U_8 *jfrModifiedBytes = NULL;
 				UDATA jfrModifiedBytesLength = 0;
+				U_8 *upcallClassBytes = classData;
+				U_32 upcallClassBytesLength = classDataLength;
+
+				if (J9_ARE_ALL_BITS_SET(options, J9_FINDCLASS_FLAG_SHRC_ROMCLASS_EXISTS)) {
+					PORT_ACCESS_FROM_JAVAVM(vm);
+					UDATA rc = BCT_ERR_NO_ERROR;
+					rc = j9bcutil_transformROMClass(vm, PORTLIB, (J9ROMClass *)classData, &upcallClassBytes, &upcallClassBytesLength);
+					if (BCT_ERR_NO_ERROR != result) {
+						Trc_BCU_internalLoadROMClass_ErrorInRecreatingClassfile(vmThread, classData, rc);
+						vmFuncs->setCurrentExceptionUTF(vmThread, J9VMCONSTANTPOOL_JAVALANGINTERNALERROR, NULL);
+						return NULL;
+					}
+				}
+
+				PUSH_OBJECT_IN_SPECIAL_FRAME(vmThread, protectionDomain);
 				omrthread_monitor_exit(vm->classTableMutex);
-				vmFuncs->jvmUpcallsEagerByteInstrumentation(vmThread, superClass, className, (U_16)classNameLength, classLoader, classData, classDataLength, &jfrModifiedBytes, &jfrModifiedBytesLength);
+				vmFuncs->jvmUpcallsEagerByteInstrumentation(vmThread, superClass, className, (U_16)classNameLength, classLoader, upcallClassBytes, upcallClassBytesLength, &jfrModifiedBytes, &jfrModifiedBytesLength);
+				if (upcallClassBytes != classData) {
+					/* upcallClassBytes was reconstructed from the ROM class above; it was only
+					 * needed as input to the instrumentation upcall, which has already copied it.
+					 */
+					PORT_ACCESS_FROM_JAVAVM(vm);
+					j9mem_free_memory(upcallClassBytes);
+				}
 				omrthread_monitor_enter(vm->classTableMutex);
+				protectionDomain = POP_OBJECT_IN_SPECIAL_FRAME(vmThread);
+
 				if ((NULL == jfrModifiedBytes) || (0 == jfrModifiedBytesLength)) {
 					omrthread_monitor_exit(vm->classTableMutex);
 					vmFuncs->setCurrentExceptionUTF(vmThread, J9VMCONSTANTPOOL_JAVALANGINTERNALERROR, NULL);
@@ -171,6 +226,7 @@ internalDefineClass(
 				}
 				classData = jfrModifiedBytes;
 				classDataLength = jfrModifiedBytesLength;
+				jfrAllocatedClassData = jfrModifiedBytes;
 			}
 		}
 	}
@@ -192,8 +248,20 @@ internalDefineClass(
 	}
 	loadData.protectionDomain = protectionDomain;
 	loadData.options = options;
-	loadData.freeUserData = NULL;
-	loadData.freeFunction = NULL;
+#if defined(J9VM_OPT_JFR)
+	if (NULL != jfrAllocatedClassData) {
+		/* classData points at memory this function allocated (the JFR-instrumented bytes);
+		 * hand ownership to loadData so internalLoadROMClass frees it once it's done.
+		 */
+		PORT_ACCESS_FROM_JAVAVM(vm);
+		loadData.freeUserData = PORTLIB;
+		loadData.freeFunction = (classDataFreeFunction) OMRPORT_FROM_J9PORT(PORTLIB)->mem_free_memory;
+	} else
+#endif /* defined(J9VM_OPT_JFR) */
+	{
+		loadData.freeUserData = NULL;
+		loadData.freeFunction = NULL;
+	}
 	loadData.romClass = existingROMClass;
 
 	loadData.hostPackageName = NULL;
@@ -827,7 +895,8 @@ callDynamicLoader(J9VMThread *vmThread, J9LoadROMClassData *loadData, U_8 * inte
 				translationFlags,
 				FALSE,
 				TRUE /* isIntermediateROMClass */,
-				localBuffer);
+				localBuffer,
+				vmThread->currentOSStackFree);
 
 			if (BCT_ERR_NO_ERROR == rc) {
 				intermediateData = (U_8 *)intermediateLoadData.romClass;
@@ -853,7 +922,8 @@ callDynamicLoader(J9VMThread *vmThread, J9LoadROMClassData *loadData, U_8 * inte
 			translationFlags,
 			classFileBytesReplacedByRIA | classFileBytesReplacedByRCA,
 			FALSE, /* isIntermediateROMClass */
-			localBuffer);
+			localBuffer,
+			vmThread->currentOSStackFree);
 
 	if (BCT_ERR_NO_ERROR == result) {
 		/* The module of a class transformed by a JVMTI agent needs access to unnamed modules */
@@ -895,7 +965,8 @@ callDynamicLoader(J9VMThread *vmThread, J9LoadROMClassData *loadData, U_8 * inte
 						translationFlags,
 						classFileBytesReplacedByRIA | classFileBytesReplacedByRCA,
 						FALSE, /* isIntermediateROMClass */
-						localBuffer);
+						localBuffer,
+						vmThread->currentOSStackFree);
 
 				j9mem_free_memory(classFileBytes);
 			}
@@ -987,8 +1058,12 @@ createROMClassFromClassFile(J9VMThread *currentThread, J9LoadROMClassData *loadD
 
 		case BCT_ERR_DUPLICATE_NAME:
 			/* This case is handled below */
+			errorUTF = vm->dynamicLoadBuffers->classFileError;
 			break;
 
+		case BCT_ERR_STACK_OVERFLOW:
+			exceptionNumber = J9VMCONSTANTPOOL_JAVALANGSTACKOVERFLOWERROR;
+			break;
 		/*
 		 * Error messages are contents of vm->dynamicLoadBuffers->classFileError if anything is assigned
 		 * otherwise just the classname.
@@ -1037,7 +1112,7 @@ createROMClassFromClassFile(J9VMThread *currentThread, J9LoadROMClassData *loadD
 				if (NULL != errorUTF ){
 					nameLength = strlen((const char*)errorUTF);
 				}
-				J9_VM_FUNCTION(currentThread, setCurrentExceptionNLSWithArgs)(currentThread, J9NLS_JCL_DUPLICATE_CLASS_DEFINITION, J9VMCONSTANTPOOL_JAVALANGLINKAGEERROR, (const char*)errorUTF, nameLength);
+				J9_VM_FUNCTION(currentThread, setCurrentExceptionNLSWithArgs)(currentThread, J9NLS_JCL_DUPLICATE_CLASS_DEFINITION, J9VMCONSTANTPOOL_JAVALANGLINKAGEERROR, nameLength, (const char *)errorUTF);
 			} else {
 				J9_VM_FUNCTION(currentThread, setCurrentExceptionUTF)(currentThread, exceptionNumber, (const char*)errorUTF);
 			}

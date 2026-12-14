@@ -75,8 +75,8 @@ static constexpr const char * const gcCauses[] = {
 };
 
 static constexpr const char * const gcWhens[] = {
-	"before gc",
-	"after gc"
+	"Before GC",
+	"After GC"
 };
 
 enum StringEnconding {
@@ -88,57 +88,6 @@ enum StringEnconding {
 	Latin1,
 };
 
-enum MetadataTypeID {
-	ThreadStartID = 2,
-	ThreadEndID = 3,
-	ThreadSleepID = 4,
-	ThreadParkID = 5,
-	MonitorEnterID = 6,
-	MonitorWaitID = 7,
-	GCHeapSummaryID = 27,
-	GarbageCollectionID = 35,
-	SystemGCID = 36,
-	YoungGarbageCollectionID = 38,
-	OldGarbageCollectionID = 39,
-	JVMInformationID = 87,
-	OSInformationID = 88,
-	VirtualizationInformationID = 89,
-	InitialSystemPropertyID = 90,
-	InitialEnvironmentVariableID = 91,
-	SystemProcessID = 92,
-	CPUInformationID = 93,
-	CPULoadID = 95,
-	ThreadCPULoadID = 96,
-	ThreadContextSwitchRateID = 97,
-	ThreadStatisticsID = 99,
-	ClassLoadingStatisticsID = 100,
-	ClassLoaderStatisticsID = 101,
-	PhysicalMemoryID = 108,
-	ExecutionSampleID = 109,
-	ThreadDumpID = 111,
-	NativeLibraryID = 112,
-	ModuleRequireID = 113,
-	ModuleExportID = 114,
-	GCHeapConfigID = 133,
-	YoungGenerationConfigID = 134,
-	VirtualSpaceID = 149,
-	ThreadID = 164,
-	ThreadGroupID = 165,
-	ClassID = 166,
-	ClassLoaderID = 167,
-	MethodID = 168,
-	SymbolID = 169,
-	ThreadStateID = 170,
-	GCNamesID = 171,
-	GCCausesID = 172,
-	NarrowOopModesID = 180,
-	ModuleID = 186,
-	PackageID = 187,
-	StackTraceID = 188,
-	FrameTypeID = 189,
-	StackFrameID = 197,
-};
-
 enum ReservedEvent {
 	EventMetadata = 0,
 	EventCheckpoint,
@@ -148,6 +97,7 @@ enum CheckpointTypeMask {
 	Generic = 0,
 	Flush = 1,
 	ChunkHeader = 2,
+	FlushHeader = 3,
 	Statics = 4,
 	Thread = 8,
 };
@@ -157,11 +107,71 @@ class VM_JFRChunkWriter {
 	 * Data members
 	 */
 private:
+	struct EventIds {
+		int ThreadStartID;
+		int ThreadEndID;
+		int ThreadSleepID;
+		int ThreadParkID;
+		int MonitorEnterID;
+		int MonitorWaitID;
+		int GCHeapSummaryID;
+		int GarbageCollectionID;
+		int SystemGCID;
+		int YoungGarbageCollectionID;
+		int OldGarbageCollectionID;
+		int ObjectAllocationSampleID;
+		int JVMInformationID;
+		int OSInformationID;
+		int VirtualizationInformationID;
+		int InitialSystemPropertyID;
+		int InitialEnvironmentVariableID;
+		int SystemProcessID;
+		int CPUInformationID;
+		int CPULoadID;
+		int ThreadCPULoadID;
+		int ThreadContextSwitchRateID;
+		int NetworkUtilizationID;
+		int ThreadStatisticsID;
+		int DataLossID;
+		int ClassLoadingStatisticsID;
+		int ClassLoaderStatisticsID;
+		int ThreadAllocationStatisticsID;
+		int PhysicalMemoryID;
+		int ExecutionSampleID;
+		int ThreadDumpID;
+		int NativeLibraryID;
+		int ModuleRequireID;
+		int ModuleExportID;
+		int GCConfigurationID;
+		int GCSurvivorConfigurationID;
+		int GCTLABConfigurationID;
+		int GCHeapConfigID;
+		int YoungGenerationConfigID;
+		int NetworkInterfaceNameID;
+		int ThreadID;
+		int ThreadGroupID;
+		int ClassID;
+		int ClassLoaderID;
+		int MethodID;
+		int SymbolID;
+		int ThreadStateID;
+		int GCNamesID;
+		int GCCausesID;
+		int GCWhensID;
+		int NarrowOopModesID;
+		int ModuleID;
+		int PackageID;
+		int StackTraceID;
+		int FrameTypeID;
+		int ChunkHeaderID;
+	};
+
 	J9VMThread *_currentThread;
 	J9JavaVM *_vm;
 	JfrBuildResult _buildResult;
 	bool _debug;
 	J9PortLibrary *privatePortLibrary; //PORT_ACCESS_FROM...
+	bool _newChunk;
 	bool _finalWrite;
 
 	/* Constantpool types */
@@ -173,12 +183,14 @@ private:
 	StackTraceEntry *_firstStackTraceEntry;
 	U_32 _currentFrameCount;
 	void **_globalStringTable;
-	U_8 *_jfrHeaderCursor;
 	VM_BufferWriter *_bufferWriter;
 	U_8 *_metadataOffset;
 	U_8 *_checkPointEventOffset;
-	U_8 *_previousCheckpointDelta;
-	U_8 *_lastDataStart;
+	/* Absolute file offset of the last checkpoint event written, or 0 if there is none. */
+	I_64 _lastDataStart;
+	U_8 *_checkpointHeaderStart;
+	I_64 _chunkDuration;
+	bool _isJFRv2;
 
 	static constexpr int STRING_BUFFER_LENGTH = 128;
 	/* JFR CHUNK Header size */
@@ -194,6 +206,7 @@ private:
 	static constexpr int OOP_MODES_ENTRY_SIZE = CHECKPOINT_EVENT_HEADER_AND_FOOTER + sizeof(oopModeTypeNames) + (OOPModeTypeCount * STRING_HEADER_LENGTH);
 	static constexpr int GC_NAMES_ENTRY_SIZE = CHECKPOINT_EVENT_HEADER_AND_FOOTER + sizeof(gcNames) + (GCNameTypeCount * STRING_HEADER_LENGTH);
 	static constexpr int GC_CAUSES_ENTRY_SIZE = CHECKPOINT_EVENT_HEADER_AND_FOOTER + sizeof(gcCauses) + (GCCauseTypeCount * STRING_HEADER_LENGTH);
+	static constexpr int GC_WHENS_ENTRY_SIZE = CHECKPOINT_EVENT_HEADER_AND_FOOTER + sizeof(gcWhens) + (GCWhenTypeCount * STRING_HEADER_LENGTH);
 	static constexpr int CLASS_ENTRY_ENTRY_SIZE = (5 * sizeof(U_64)) + sizeof(U_8);
 	static constexpr int CLASSLOADER_ENTRY_SIZE = 3 * sizeof(U_64);
 	static constexpr int PACKAGE_ENTRY_SIZE = (3 * sizeof(U_64)) + sizeof(U_8);
@@ -212,7 +225,7 @@ private:
 	static constexpr int MONITOR_ENTER_EVENT_SIZE = sizeof(U_32) + (3 * LEB128_64_SIZE) + (5 * LEB128_32_SIZE);
 	static constexpr int THREAD_PARK_EVENT_SIZE = (9 * sizeof(U_64)) + sizeof(U_32);
 	static constexpr int JVM_INFORMATION_EVENT_SIZE = 3000;
-	static constexpr int PHYSICAL_MEMORY_EVENT_SIZE = (4 * sizeof(U_64)) + sizeof(U_32);
+	static constexpr int PHYSICAL_MEMORY_EVENT_SIZE = LEB128_32_SIZE + (4 * LEB128_64_SIZE);
 	static constexpr int VIRTUALIZATION_INFORMATION_EVENT_SIZE = 50;
 	static constexpr int CPU_INFORMATION_EVENT_SIZE = 600;
 	static constexpr int OS_INFORMATION_EVENT_SIZE = 100;
@@ -224,7 +237,6 @@ private:
 	static constexpr int CLASS_LOADER_STATISTICS_EVENT_SIZE = (3 * LEB128_32_SIZE) + (9 * LEB128_64_SIZE);
 	static constexpr int THREAD_CONTEXT_SWITCH_RATE_SIZE = sizeof(float) + (3 * sizeof(I_64));
 	static constexpr int THREAD_STATISTICS_EVENT_SIZE = (6 * sizeof(U_64)) + sizeof(U_32);
-	static constexpr int THREAD_DUMP_EVENT_SIZE_PER_THREAD = 1000;
 	static constexpr int SYSTEM_PROCESS_EVENT_SIZE = (4 * sizeof(U_64)) + 32 /* pid string */;
 	static constexpr int NATIVE_LIBRARY_ADDRESS_SIZE = (4 * sizeof(U_64)) + (2 * sizeof(UDATA)) + sizeof(U_8);
 	static constexpr int SYSTEM_GC_EVENT_SIZE = (2 * LEB128_64_SIZE) + (3 * LEB128_32_SIZE) + sizeof(U_8);
@@ -233,9 +245,23 @@ private:
 	static constexpr int OLD_GARBAGE_COLLECTION_EVENT_SIZE = sizeof(U_8) + (2 * LEB128_64_SIZE) + (2 * LEB128_32_SIZE);
 	static constexpr int YOUNG_GARBAGE_COLLECTION_EVENT_SIZE = sizeof(U_8) + (2 * LEB128_64_SIZE) + (3 * LEB128_32_SIZE);
 	static constexpr int GARBAGE_COLLECTION_EVENT_SIZE = sizeof(U_8) + (6 * LEB128_64_SIZE) + (2 * LEB128_32_SIZE);
-	static constexpr int GC_HEAP_SUMMARY_EVENT_SIZE = sizeof(U_8) + (7 * LEB128_64_SIZE) + (2 * LEB128_32_SIZE) + STRING_BUFFER_LENGTH;
+	static constexpr int GC_HEAP_SUMMARY_EVENT_SIZE = sizeof(U_8) + (7 * LEB128_64_SIZE) + (3 * LEB128_32_SIZE);
+	static constexpr int NETWORK_UTILIZATION_EVENT_SIZE = (4 * sizeof(U_64)) + sizeof(U_32);
+	static constexpr int DATA_LOSS_EVENT_SIZE = sizeof(U_8) + LEB128_32_SIZE + (3 * LEB128_64_SIZE);
+	static constexpr int THREAD_ALLOCATION_STATISTICS_EVENT_SIZE = sizeof(U_8) + LEB128_32_SIZE + (3 * LEB128_64_SIZE);
+	static constexpr int OBJECT_ALLOCATION_SAMPLE_EVENT_SIZE = (4 * LEB128_64_SIZE) + (3 * LEB128_32_SIZE);
+	static constexpr int GC_CONFIGURATION_EVENT_SIZE = (3 * LEB128_64_SIZE) + (6 * LEB128_32_SIZE) + (3 * sizeof(U_8));
+	static constexpr int GC_SURVIVOR_CONFIGURATION_EVENT_SIZE = (2 * LEB128_64_SIZE) + (3 * LEB128_32_SIZE);
+	static constexpr int GC_TLAB_CONFIGURATION_EVENT_SIZE = sizeof(U_8) + (4 * LEB128_64_SIZE) + LEB128_32_SIZE;
 
 	static constexpr int METADATA_ID = 1;
+
+	const EventIds * const events;
+
+	static const EventIds v1Events;
+#if JAVA_SPEC_VERSION >= 17
+	static const EventIds v2Events;
+#endif /* JAVA_SPEC_VERSION >= 17 */
 
 protected:
 
@@ -278,34 +304,224 @@ private:
 				bufferWriter->getCursor() - eventStart);
 	}
 
+	void writeStaticCheckpointEvents()
+	{
+		writeThreadStateCheckpointEvent();
+
+		writeFrameTypeCheckpointEvent();
+
+		writeNarrowOOPModeTypesEvent();
+
+		writeGCNameTypesEvent();
+
+		writeGCCauseTypesEvent();
+
+		writeGCWhenTypesEvent();
+	}
+
+	void writeDynamicCheckpointEvents()
+	{
+		writeThreadCheckpointEvent();
+
+		writeThreadGroupCheckpointEvent();
+
+		writeSymbolTableCheckpointEvent();
+
+		writeModuleCheckpointEvent();
+
+		writeClassloaderCheckpointEvent();
+
+		writeClassCheckpointEvent();
+
+		writePackageCheckpointEvent();
+
+		writeMethodCheckpointEvent();
+
+		writeStacktraceCheckpointEvent();
+
+		writeNetworkInterfaceNameCheckpointEvent();
+	}
+
+	void writeCheckpointEvents()
+	{
+		writeStaticCheckpointEvents();
+
+		writeDynamicCheckpointEvents();
+
+		/* The chunk header points to the last checkpoint event written, which is the head of the reverse linked list. */
+		_checkPointEventOffset = _bufferWriter->getBufferStart() + (_lastDataStart - (I_64)_vm->jfrState.lastGenerationFileCursor);
+	}
+
+	void writeEvents()
+	{
+		pool_do(_constantPoolTypes.getExecutionSampleTable(), &writeExecutionSampleEvent, this);
+
+		pool_do(_constantPoolTypes.getThreadStartTable(), &writeThreadStartEvent, this);
+
+		pool_do(_constantPoolTypes.getThreadEndTable(), &writeThreadEndEvent, this);
+
+		pool_do(_constantPoolTypes.getThreadSleepTable(), &writeThreadSleepEvent, this);
+
+		pool_do(_constantPoolTypes.getMonitorWaitTable(), &writeMonitorWaitEvent, this);
+
+		pool_do(_constantPoolTypes.getMonitorEnterTable(), &writeMonitorEnterEvent, this);
+
+		pool_do(_constantPoolTypes.getThreadParkTable(), &writeThreadParkEvent, this);
+
+		pool_do(_constantPoolTypes.getCPULoadTable(), &writeCPULoadEvent, this);
+
+		pool_do(_constantPoolTypes.getThreadCPULoadTable(), &writeThreadCPULoadEvent, this);
+
+		pool_do(_constantPoolTypes.getClassLoadingStatisticsTable(), &writeClassLoadingStatisticsEvent, this);
+
+		pool_do(_constantPoolTypes.getClassLoaderStatisticsTable(), &writeClassLoaderStatisticsEvent, this);
+
+		pool_do(_constantPoolTypes.getThreadAllocationStatisticsTable(), &writeThreadAllocationStatisticsEvent, this);
+
+		pool_do(_constantPoolTypes.getThreadContextSwitchRateTable(), &writeThreadContextSwitchRateEvent, this);
+
+		pool_do(_constantPoolTypes.getThreadStatisticsTable(), &writeThreadStatisticsEvent, this);
+
+		pool_do(_constantPoolTypes.getSystemGCTable(), &writeSystemGCEvent, this);
+
+		pool_do(_constantPoolTypes.getModuleRequireTable(), &writeModuleRequire, this);
+
+		pool_do(_constantPoolTypes.getModuleExportTable(), &writeModuleExport, this);
+
+		pool_do(_constantPoolTypes.getOldGarbageCollectionTable(), &writeOldGarbageCollectionEvent, this);
+
+		pool_do(_constantPoolTypes.getYoungGarbageCollectionTable(), &writeYoungGarbageCollectionEvent, this);
+
+		pool_do(_constantPoolTypes.getGarbageCollectionTable(), &writeGarbageCollectionEvent, this);
+
+		pool_do(_constantPoolTypes.getPhysicalMemoryTable(), &writePhysicalMemoryEventFromTable, this);
+
+		pool_do(_constantPoolTypes.getGCHeapSummaryTable(), &writeGCHeapSummaryEvent, this);
+
+		pool_do(_constantPoolTypes.getNetworkUtilizationTable(), &writeNetworkUtilizationEvent, this);
+
+		pool_do(_constantPoolTypes.getDataLossTable(), &writeDataLossEvent, this);
+
+		pool_do(_constantPoolTypes.getSystemProcessTable(), &writeSystemProcessEvent, this);
+
+		pool_do(_constantPoolTypes.getNativeLibraryTable(), &writeNativeLibraryEvent, this);
+
+		pool_do(_constantPoolTypes.getThreadDumpTable(), &writeThreadDumpEvent, this);
+
+		pool_do(_constantPoolTypes.getJavaEventDataTable(), &writeJavaEventData, this);
+
+		pool_do(_constantPoolTypes.getObjectAllocationSampleTable(), &writeObjectAllocationSampleEvent, this);
+
+		if (J9_ARE_NO_BITS_SET(_vm->extendedRuntimeFlags3, J9_EXTENDED_RUNTIME3_JFR_V2_SUPPORT)) {
+			/* Only write constant events in first chunk. */
+			if (0 == _vm->jfrState.jfrChunkCount) {
+				writeJVMInformationEvent();
+
+				writeCPUInformationEvent();
+
+				writeVirtualizationInformationEvent();
+
+				writeOSInformationEvent();
+
+				writeInitialSystemPropertyEvents(_vm);
+
+				writeInitialEnvironmentVariableEvents();
+
+				writeGCHeapConfigurationEvent();
+
+				writeYoungGenerationConfigurationEvent();
+
+				writeGCConfigurationEvent();
+
+				writeGCSurvivorConfigurationEvent();
+
+				writeGCTLABConfigurationEvent();
+			}
+
+			writePhysicalMemoryEvent();
+		} else {
+			if (_constantPoolTypes.shouldWriteJVMInformation()) {
+				writeJVMInformationEvent();
+			}
+
+			if (_constantPoolTypes.shouldWriteCPUInformationEvent()) {
+				writeCPUInformationEvent();
+			}
+
+			if (_constantPoolTypes.shouldWriteVirtualizationInformationEvent()) {
+				writeVirtualizationInformationEvent();
+			}
+
+			if (_constantPoolTypes.shouldWriteOSInformationEvent()) {
+				writeOSInformationEvent();
+			}
+
+			if (_constantPoolTypes.shouldWriteInitialSystemPropertyEvents()) {
+				writeInitialSystemPropertyEvents(_vm);
+			}
+
+			if (_constantPoolTypes.shouldWriteInitialEnvironmentVariableEvents()) {
+				writeInitialEnvironmentVariableEvents();
+			}
+
+			if (_constantPoolTypes.shouldWriteGCHeapConfigurationEvent()) {
+				writeGCHeapConfigurationEvent();
+			}
+
+			if (_constantPoolTypes.shouldWriteYoungGenerationConfigurationEvent()) {
+				writeYoungGenerationConfigurationEvent();
+			}
+
+			if (_constantPoolTypes.shouldWriteGCConfigurationEvent()) {
+				writeGCConfigurationEvent();
+			}
+
+			if (_constantPoolTypes.shouldWriteGCSurvivorConfigurationEvent()) {
+				writeGCSurvivorConfigurationEvent();
+			}
+
+			if (_constantPoolTypes.shouldWriteGCTLABConfigurationEvent()) {
+				writeGCTLABConfigurationEvent();
+			}
+		}
+	}
+
 protected:
 
 public:
-	VM_JFRChunkWriter(J9VMThread *currentThread, bool finalWrite)
+	VM_JFRChunkWriter(J9VMThread *currentThread, bool newChunk, bool finalWrite)
 		: _currentThread(currentThread)
 		, _vm(currentThread->javaVM)
 		, _buildResult(OK)
 		, _debug(false)
 		, privatePortLibrary(_vm->portLibrary)
+		, _newChunk(newChunk)
 		, _finalWrite(finalWrite)
-		, _constantPoolTypes(currentThread)
+		, _constantPoolTypes(currentThread, newChunk)
 		, _currentStackFrameBuffer(NULL)
 		, _previousStackTraceEntry(NULL)
 		, _firstStackTraceEntry(NULL)
 		, _currentFrameCount(0)
 		, _globalStringTable(NULL)
-		, _jfrHeaderCursor(NULL)
 		, _bufferWriter(NULL)
 		, _metadataOffset(NULL)
-		, _previousCheckpointDelta(NULL)
-		, _lastDataStart(NULL)
+		, _checkPointEventOffset(NULL)
+		, _lastDataStart(_vm->jfrState.lastCheckpointEvent)
+		, _checkpointHeaderStart(NULL)
+		, _chunkDuration(0)
+		, _isJFRv2(isJFRV2SupportEnabled(_vm))
+#if JAVA_SPEC_VERSION >= 17
+		, events(_isJFRv2 ? &v2Events : &v1Events)
+#else /* JAVA_SPEC_VERSION >= 17 */
+		, events(&v1Events)
+#endif /* JAVA_SPEC_VERSION >= 17 */
 	{
 	}
 
 	void
-	loadEvents(bool dumpCalled)
+	loadEvents()
 	{
-		_constantPoolTypes.loadEvents(dumpCalled);
+		_constantPoolTypes.loadEvents();
 		_buildResult = _constantPoolTypes.getBuildResult();
 	}
 
@@ -348,7 +564,7 @@ done:
 
 	}
 
-	void writeJFRChunk(bool dumpCalled)
+	void writeJFRChunk()
 	{
 		U_8 *buffer = NULL;
 		UDATA requiredBufferSize = 0;
@@ -360,21 +576,6 @@ done:
 
 		if (_debug) {
 			_constantPoolTypes.printTables();
-		}
-
-		if (FALSE == _vm->jfrState.isConstantEventsInitialized) {
-			omrthread_monitor_enter(_vm->jfrState.isConstantEventsInitializedMutex);
-			if (FALSE == _vm->jfrState.isConstantEventsInitialized) {
-				VM_JFRConstantPoolTypes::initializeJFRConstantEvents(_vm, _currentThread, &_buildResult);
-				if (isResultNotOKay()) {
-					VM_JFRConstantPoolTypes::freeJFRConstantEvents(_vm);
-					goto done;
-				}
-				/* Ensure that initialization is complete when the initialized variable is set to true */
-				VM_AtomicSupport::writeBarrier();
-				_vm->jfrState.isConstantEventsInitialized = TRUE;
-			}
-			omrthread_monitor_exit(_vm->jfrState.isConstantEventsInitializedMutex);
 		}
 
 		requiredBufferSize = calculateRequiredBufferSize();
@@ -389,111 +590,65 @@ done:
 			VM_BufferWriter writer(privatePortLibrary, buffer, requiredBufferSize);
 
 			_bufferWriter = &writer;
-
-			/* write the header last */
-			_jfrHeaderCursor = _bufferWriter->getAndIncCursor(JFR_CHUNK_HEADER_SIZE);
-
-			/* Metadata is always written first, checkpoint events can be in any order */
-			_metadataOffset = writeJFRMetadata();
-
-			_checkPointEventOffset = writeThreadStateCheckpointEvent();
-
-			writeFrameTypeCheckpointEvent();
-
-			if (0 == _vm->jfrState.jfrChunkCount) {
-				writeNarrowOOPModeTypesEvent();
+			if (_debug) {
+				j9tty_printf(PORTLIB, "writeJFRChunk _isJFRv2=%d newchunk=%d generation=%u\n", (int)_isJFRv2, (int)_newChunk, (U_32)_vm->jfrState.chunkGeneration);
 			}
+			U_64 newChunkStartTime = VM_JFRUtils::getCurrentTimeNanos(privatePortLibrary, _buildResult);
+			_chunkDuration = newChunkStartTime - _vm->jfrState.chunkStartTime;
 
-			writeGCNameTypesEvent();
+			if (_isJFRv2) {
+				if (0 == _vm->jfrState.chunkGeneration) {
+					Assert_VM_true(0 == _vm->jfrState.lastGenerationFileCursor);
 
-			writeGCCauseTypesEvent();
+					/* write the header last */
+					_bufferWriter->getAndIncCursor(JFR_CHUNK_HEADER_SIZE);
+				}
+				/* Metadata is always written first, checkpoint events can be in any order */
+				_metadataOffset = writeJFRMetadata();
 
-			writeThreadCheckpointEvent();
+				writeEvents();
 
-			writeThreadGroupCheckpointEvent();
+				if (0 == _vm->jfrState.chunkGeneration) {
+					writeCheckpointEvents();
+				} else {
+					writeDynamicCheckpointEvents();
+				}
 
-			writeSymbolTableCheckpointEvent();
+				/* Chunk generation increments from 1 -> 255 and rolls over back to 1 skipping the
+				 * zero, as zero means the chunk is complete.
+				 */
+				if (U_8_MAX == _vm->jfrState.chunkGeneration) {
+					_vm->jfrState.chunkGeneration = 1;
+				} else {
+					_vm->jfrState.chunkGeneration++;
+				}
 
-			writeModuleCheckpointEvent();
+				writeCheckpointHeader();
 
-			writeClassloaderCheckpointEvent();
+				if (_newChunk) {
+					/* The chunk is complete, the next chunk starts from scratch. */
+					_vm->jfrState.lastGenerationFileCursor = 0;
+					_vm->jfrState.lastCheckpointEvent = 0;
+				} else {
+					_vm->jfrState.lastGenerationFileCursor += _bufferWriter->getSize();
+					_vm->jfrState.lastCheckpointEvent = _lastDataStart;
+				}
+				if (_debug) {
+					j9tty_printf(PORTLIB, "writeJFRChunk end metadataOffset=%p checkpointHeader=%p lastDataOffset=%lld lastGenerationFileCursor=%llu\n", _metadataOffset, _checkpointHeaderStart, (long long)_lastDataStart, (unsigned long long)_vm->jfrState.lastGenerationFileCursor);
+				}
+			} else {
+				/* write the header last */
+				_bufferWriter->getAndIncCursor(JFR_CHUNK_HEADER_SIZE);
 
-			writeClassCheckpointEvent();
+				/* Metadata is always written first, checkpoint events can be in any order */
+				_metadataOffset = writeJFRMetadata();
 
-			writePackageCheckpointEvent();
+				writeEvents();
 
-			writeMethodCheckpointEvent();
+				writeCheckpointEvents();
 
-			writeStacktraceCheckpointEvent();
-
-			pool_do(_constantPoolTypes.getExecutionSampleTable(), &writeExecutionSampleEvent, _bufferWriter);
-
-			pool_do(_constantPoolTypes.getThreadStartTable(), &writeThreadStartEvent, _bufferWriter);
-
-			pool_do(_constantPoolTypes.getThreadEndTable(), &writeThreadEndEvent, _bufferWriter);
-
-			pool_do(_constantPoolTypes.getThreadSleepTable(), &writeThreadSleepEvent, _bufferWriter);
-
-			pool_do(_constantPoolTypes.getMonitorWaitTable(), &writeMonitorWaitEvent, _bufferWriter);
-
-			pool_do(_constantPoolTypes.getMonitorEnterTable(), &writeMonitorEnterEvent, _bufferWriter);
-
-			pool_do(_constantPoolTypes.getThreadParkTable(), &writeThreadParkEvent, _bufferWriter);
-
-			pool_do(_constantPoolTypes.getCPULoadTable(), &writeCPULoadEvent, _bufferWriter);
-
-			pool_do(_constantPoolTypes.getThreadCPULoadTable(), &writeThreadCPULoadEvent, _bufferWriter);
-
-			pool_do(_constantPoolTypes.getClassLoadingStatisticsTable(), &writeClassLoadingStatisticsEvent, _bufferWriter);
-
-			pool_do(_constantPoolTypes.getClassLoaderStatisticsTable(), &writeClassLoaderStatisticsEvent, _bufferWriter);
-
-			pool_do(_constantPoolTypes.getThreadContextSwitchRateTable(), &writeThreadContextSwitchRateEvent, _bufferWriter);
-
-			pool_do(_constantPoolTypes.getThreadStatisticsTable(), &writeThreadStatisticsEvent, _bufferWriter);
-
-			pool_do(_constantPoolTypes.getSystemGCTable(), &writeSystemGCEvent, _bufferWriter);
-
-			pool_do(_constantPoolTypes.getModuleRequireTable(), &writeModuleRequire, _bufferWriter);
-
-			pool_do(_constantPoolTypes.getModuleExportTable(), &writeModuleExport, _bufferWriter);
-
-			pool_do(_constantPoolTypes.getOldGarbageCollectionTable(), &writeOldGarbageCollectionEvent, _bufferWriter);
-
-			pool_do(_constantPoolTypes.getYoungGarbageCollectionTable(), &writeYoungGarbageCollectionEvent, _bufferWriter);
-
-			pool_do(_constantPoolTypes.getGarbageCollectionTable(), &writeGarbageCollectionEvent, _bufferWriter);
-
-			pool_do(_constantPoolTypes.getGCHeapSummaryTable(), &writeGCHeapSummaryEvent, _bufferWriter);
-
-			/* Only write constant events in first chunk */
-			if (0 == _vm->jfrState.jfrChunkCount) {
-				writeJVMInformationEvent();
-
-				writeCPUInformationEvent();
-
-				writeVirtualizationInformationEvent();
-
-				writeOSInformationEvent();
-
-				writeInitialSystemPropertyEvents(_vm);
-
-				writeInitialEnvironmentVariableEvents();
-
-				writeGCHeapConfigurationEvent();
-
-				writeYoungGenerationConfigurationEvent();
+				writeJFRHeader(_bufferWriter->getBufferStart());
 			}
-
-			writePhysicalMemoryEvent();
-
-			if (dumpCalled) {
-				writeThreadDumpEvent();
-				pool_do(_constantPoolTypes.getSystemProcessTable(), &writeSystemProcessEvent, this);
-				pool_do(_constantPoolTypes.getNativeLibraryTable(), &writeNativeLibraryEvent, this);
-			}
-
-			writeJFRHeader();
 
 			if (_bufferWriter->overflowOccurred()) {
 				_buildResult = OutOfMemory;
@@ -506,9 +661,11 @@ done:
 
 			writeJFRChunkToFile();
 
-			_vm->jfrState.jfrChunkCount += 1;
-			_vm->jfrState.chunkStartTime = VM_JFRUtils::getCurrentTimeNanos(privatePortLibrary, _buildResult);
-			_vm->jfrState.chunkStartTicks = j9time_nano_time();
+			if (_newChunk) {
+				_vm->jfrState.jfrChunkCount += 1;
+				_vm->jfrState.chunkStartTime = newChunkStartTime;
+				_vm->jfrState.chunkStartTicks = j9time_nano_time();
+			}
 
 freeBuffer:
 			_bufferWriter = NULL;
@@ -523,13 +680,14 @@ done:
 	writeExecutionSampleEvent(void *anElement, void *userData)
 	{
 		ExecutionSampleEntry *entry = (ExecutionSampleEntry *)anElement;
-		VM_BufferWriter *_bufferWriter = (VM_BufferWriter *)userData;
+		VM_JFRChunkWriter *writer = (VM_JFRChunkWriter *)userData;
+		VM_BufferWriter *_bufferWriter = writer->_bufferWriter;
 
 		/* reserve size field */
 		U_8 *dataStart = reserveEventSize(_bufferWriter);
 
 		/* write event type */
-		_bufferWriter->writeLEB128(ExecutionSampleID);
+		_bufferWriter->writeLEB128(writer->events->ExecutionSampleID);
 
 		/* write start time */
 		_bufferWriter->writeLEB128(entry->ticks);
@@ -551,13 +709,14 @@ done:
 	writeThreadStartEvent(void *anElement, void *userData)
 	{
 		ThreadStartEntry *entry = (ThreadStartEntry *)anElement;
-		VM_BufferWriter *_bufferWriter = (VM_BufferWriter *)userData;
+		VM_JFRChunkWriter *writer = (VM_JFRChunkWriter *)userData;
+		VM_BufferWriter *_bufferWriter = writer->_bufferWriter;
 
 		/* reserve size field */
 		U_8 *dataStart = reserveEventSize(_bufferWriter);
 
 		/* write event type */
-		_bufferWriter->writeLEB128(ThreadStartID);
+		_bufferWriter->writeLEB128(writer->events->ThreadStartID);
 
 		/* write start time */
 		_bufferWriter->writeLEB128(entry->ticks);
@@ -582,13 +741,14 @@ done:
 	writeThreadEndEvent(void *anElement, void *userData)
 	{
 		ThreadEndEntry *entry = (ThreadEndEntry *)anElement;
-		VM_BufferWriter *_bufferWriter = (VM_BufferWriter *)userData;
+		VM_JFRChunkWriter *writer = (VM_JFRChunkWriter *)userData;
+		VM_BufferWriter *_bufferWriter = writer->_bufferWriter;
 
 		/* reserve size field */
 		U_8 *dataStart = reserveEventSize(_bufferWriter);
 
 		/* write event type */
-		_bufferWriter->writeLEB128(ThreadEndID);
+		_bufferWriter->writeLEB128(writer->events->ThreadEndID);
 
 		/* write start time */
 		_bufferWriter->writeLEB128(entry->ticks);
@@ -607,13 +767,14 @@ done:
 	writeThreadSleepEvent(void *anElement, void *userData)
 	{
 		ThreadSleepEntry *entry = (ThreadSleepEntry *)anElement;
-		VM_BufferWriter *_bufferWriter = (VM_BufferWriter *) userData;
+		VM_JFRChunkWriter *writer = (VM_JFRChunkWriter *)userData;
+		VM_BufferWriter *_bufferWriter = writer->_bufferWriter;
 
 		/* reserve size field */
 		U_8 *dataStart = reserveEventSize(_bufferWriter);
 
 		/* write event type */
-		_bufferWriter->writeLEB128(ThreadSleepID);
+		_bufferWriter->writeLEB128(writer->events->ThreadSleepID);
 
 		/* write start time - this is when the sleep started not when it ended so we
 		 * need to subtract the duration since the event is emitted when the sleep ends.
@@ -640,13 +801,14 @@ done:
 	writeMonitorWaitEvent(void *anElement, void *userData)
 	{
 		MonitorWaitEntry *entry = (MonitorWaitEntry *)anElement;
-		VM_BufferWriter *_bufferWriter = (VM_BufferWriter *) userData;
+		VM_JFRChunkWriter *writer = (VM_JFRChunkWriter *)userData;
+		VM_BufferWriter *_bufferWriter = writer->_bufferWriter;
 
 		/* reserve size field */
 		U_8 *dataStart = reserveEventSize(_bufferWriter);
 
 		/* write event type */
-		_bufferWriter->writeLEB128(MonitorWaitID);
+		_bufferWriter->writeLEB128(writer->events->MonitorWaitID);
 
 		/* write start time - this is when the sleep started not when it ended so we
 		 * need to subtract the duration since the event is emitted when the sleep ends.
@@ -685,13 +847,14 @@ done:
 	writeMonitorEnterEvent(void *anElement, void *userData)
 	{
 		MonitorEnterEntry *entry = (MonitorEnterEntry *)anElement;
-		VM_BufferWriter *_bufferWriter = (VM_BufferWriter *)userData;
+		VM_JFRChunkWriter *writer = (VM_JFRChunkWriter *)userData;
+		VM_BufferWriter *_bufferWriter = writer->_bufferWriter;
 
 		/* reserve size field */
 		U_8 *dataStart = reserveEventSize(_bufferWriter);
 
 		/* write event type */
-		_bufferWriter->writeLEB128(MonitorEnterID);
+		_bufferWriter->writeLEB128(writer->events->MonitorEnterID);
 
 		/* write start time - this is when the monitor enter started not when it ended so we
 		 * need to subtract the duration since the event is emitted when the monitor enter ends.
@@ -724,13 +887,14 @@ done:
 	writeThreadParkEvent(void *anElement, void *userData)
 	{
 		ThreadParkEntry *entry = (ThreadParkEntry *)anElement;
-		VM_BufferWriter *_bufferWriter = (VM_BufferWriter *)userData;
+		VM_JFRChunkWriter *writer = (VM_JFRChunkWriter *)userData;
+		VM_BufferWriter *_bufferWriter = writer->_bufferWriter;
 
 		/* reserve size field */
 		U_8 *dataStart = reserveEventSize(_bufferWriter);
 
 		/* write event type */
-		_bufferWriter->writeLEB128(ThreadParkID);
+		_bufferWriter->writeLEB128(writer->events->ThreadParkID);
 
 		/* write start time - this is when the sleep started not when it ended so we
 		 * need to subtract the duration since the event is emitted when the sleep ends.
@@ -766,13 +930,14 @@ done:
 	writeCPULoadEvent(void *anElement, void *userData)
 	{
 		CPULoadEntry *entry = (CPULoadEntry *)anElement;
-		VM_BufferWriter *_bufferWriter = (VM_BufferWriter *)userData;
+		VM_JFRChunkWriter *writer = (VM_JFRChunkWriter *)userData;
+		VM_BufferWriter *_bufferWriter = writer->_bufferWriter;
 
 		/* reserve size field */
 		U_8 *dataStart = reserveEventSize(_bufferWriter);
 
 		/* write event type */
-		_bufferWriter->writeLEB128(CPULoadID);
+		_bufferWriter->writeLEB128(writer->events->CPULoadID);
 
 		/* write start time */
 		_bufferWriter->writeLEB128(entry->ticks);
@@ -794,13 +959,14 @@ done:
 	writeThreadCPULoadEvent(void *anElement, void *userData)
 	{
 		ThreadCPULoadEntry *entry = (ThreadCPULoadEntry *)anElement;
-		VM_BufferWriter *_bufferWriter = (VM_BufferWriter *)userData;
+		VM_JFRChunkWriter *writer = (VM_JFRChunkWriter *)userData;
+		VM_BufferWriter *_bufferWriter = writer->_bufferWriter;
 
 		/* reserve size field */
 		U_8 *dataStart = reserveEventSize(_bufferWriter);
 
 		/* write event type */
-		_bufferWriter->writeLEB128(ThreadCPULoadID);
+		_bufferWriter->writeLEB128(writer->events->ThreadCPULoadID);
 
 		/* write start time */
 		_bufferWriter->writeLEB128(entry->ticks);
@@ -818,6 +984,33 @@ done:
 		writeEventSize(_bufferWriter, dataStart);
 	}
 
+	static void
+	writePhysicalMemoryEventFromTable(void *anElement, void *userData)
+	{
+		PhysicalMemoryEntry *entry = (PhysicalMemoryEntry *)anElement;
+		VM_JFRChunkWriter *writer = (VM_JFRChunkWriter *)userData;
+		VM_BufferWriter *_bufferWriter = writer->_bufferWriter;
+
+		/* reserve size field */
+		U_8 *dataStart = reserveEventSize(_bufferWriter);
+
+		/* write event type */
+		_bufferWriter->writeLEB128(writer->events->PhysicalMemoryID);
+
+		/* write start time */
+		_bufferWriter->writeLEB128(entry->ticks);
+
+		/* write total size */
+		_bufferWriter->writeLEB128(entry->totalSize);
+
+		/* write used size */
+		_bufferWriter->writeLEB128(entry->usedSize);
+
+		/* write size */
+		writeEventSize(_bufferWriter, dataStart);
+	}
+
+
 	void
 	writeJFRChunkToFile()
 	{
@@ -829,6 +1022,10 @@ done:
 			_buildResult = FileIOError;
 		}
 
+		if (_isJFRv2 && isOkay()) {
+			updateFileHeader();
+		}
+
 		if (_debug) {
 			writeIntermediateJFRChunkToFile();
 		}
@@ -836,7 +1033,20 @@ done:
 		return;
 	}
 
-	void writeJFRHeader();
+	void
+	updateFileHeader()
+	{
+		U_8 headerBuf[JFR_CHUNK_HEADER_SIZE] = {0};
+		memcpy(headerBuf, _checkpointHeaderStart, JFR_CHUNK_HEADER_SIZE);
+
+		j9file_seek(_vm->jfrState.blobFileDescriptor, 0, EsSeekSet);
+		j9file_write(_vm->jfrState.blobFileDescriptor, headerBuf, JFR_CHUNK_HEADER_SIZE);
+		j9file_seek(_vm->jfrState.blobFileDescriptor, 0, EsSeekEnd);
+	}
+
+	void writeJFRHeader(U_8 *headerStart);
+
+	U_8 *writeCheckpointHeader();
 
 	U_8 *writeJFRMetadata();
 
@@ -849,8 +1059,6 @@ done:
 	void writeStringLiteral(const char *string);
 
 	void writeStringLiteral(const char *string, UDATA len);
-
-	void writeFormattedString(const char *format, ...);
 
 	U_8 *writeThreadStateCheckpointEvent();
 
@@ -874,6 +1082,8 @@ done:
 
 	U_8 *writeStacktraceCheckpointEvent();
 
+	U_8 *writeNetworkInterfaceNameCheckpointEvent();
+
 	U_8 *writeJVMInformationEvent();
 
 	U_8 *writePhysicalMemoryEvent();
@@ -884,17 +1094,23 @@ done:
 
 	U_8 *writeOSInformationEvent();
 
-	U_8 *writeThreadDumpEvent();
-
 	void writeNarrowOOPModeTypesEvent();
 
 	void writeGCNameTypesEvent();
 
 	void writeGCCauseTypesEvent();
 
+	void writeGCWhenTypesEvent();
+
 	void writeGCHeapConfigurationEvent();
 
 	void writeYoungGenerationConfigurationEvent();
+
+	void writeGCConfigurationEvent();
+
+	void writeGCSurvivorConfigurationEvent();
+
+	void writeGCTLABConfigurationEvent();
 
 	void writeInitialSystemPropertyEvents(J9JavaVM *vm);
 
@@ -903,6 +1119,8 @@ done:
 	static void writeClassLoadingStatisticsEvent(void *anElement, void *userData);
 
 	static void writeClassLoaderStatisticsEvent(void *anElement, void *userData);
+
+	static void writeThreadAllocationStatisticsEvent(void *anElement, void *userData);
 
 	static void writeThreadContextSwitchRateEvent(void *anElement, void *userData);
 
@@ -925,6 +1143,16 @@ done:
 	static void writeGarbageCollectionEvent(void *anElement, void *userData);
 
 	static void writeGCHeapSummaryEvent(void *anElement, void *userData);
+
+	static void writeNetworkUtilizationEvent(void *anElement, void *userData);
+
+	static void writeDataLossEvent(void *anElement, void *userData);
+
+	static void writeThreadDumpEvent(void *anElement, void *userData);
+
+	static void writeJavaEventData(void *anElement, void *userData);
+
+	static void writeObjectAllocationSampleEvent(void *anElement, void *userData);
 
 	UDATA
 	calculateRequiredBufferSize()
@@ -982,7 +1210,23 @@ done:
 
 		requiredBufferSize += OS_INFORMATION_EVENT_SIZE;
 
-		requiredBufferSize += PHYSICAL_MEMORY_EVENT_SIZE;
+		if (_isJFRv2) {
+			requiredBufferSize += (_constantPoolTypes.getPhysicalMemoryCount() * PHYSICAL_MEMORY_EVENT_SIZE);
+
+			requiredBufferSize += (_constantPoolTypes.shouldWriteGCConfigurationEvent() * GC_CONFIGURATION_EVENT_SIZE);
+
+			requiredBufferSize += (_constantPoolTypes.shouldWriteGCSurvivorConfigurationEvent() * GC_SURVIVOR_CONFIGURATION_EVENT_SIZE);
+
+			requiredBufferSize += (_constantPoolTypes.shouldWriteGCTLABConfigurationEvent() * GC_TLAB_CONFIGURATION_EVENT_SIZE);
+		} else {
+			requiredBufferSize += PHYSICAL_MEMORY_EVENT_SIZE;
+
+			requiredBufferSize += GC_CONFIGURATION_EVENT_SIZE;
+
+			requiredBufferSize += GC_SURVIVOR_CONFIGURATION_EVENT_SIZE;
+
+			requiredBufferSize += GC_TLAB_CONFIGURATION_EVENT_SIZE;
+		}
 
 		requiredBufferSize += VIRTUALIZATION_INFORMATION_EVENT_SIZE;
 
@@ -1000,11 +1244,13 @@ done:
 
 		requiredBufferSize += _constantPoolTypes.getClassLoaderStatisticsCount() * CLASS_LOADER_STATISTICS_EVENT_SIZE;
 
+		requiredBufferSize += _constantPoolTypes.getThreadAllocationStatisticsCount() * THREAD_ALLOCATION_STATISTICS_EVENT_SIZE;
+
 		requiredBufferSize += _constantPoolTypes.getThreadContextSwitchRateCount() * THREAD_CONTEXT_SWITCH_RATE_SIZE;
 
 		requiredBufferSize += _constantPoolTypes.getThreadStatisticsCount() * THREAD_STATISTICS_EVENT_SIZE;
 
-		requiredBufferSize += _vm->peakThreadCount * THREAD_DUMP_EVENT_SIZE_PER_THREAD;
+		requiredBufferSize += _constantPoolTypes.getThreadDumpCount() * _vm->peakThreadCount * VM_JFRUtils::THREAD_DUMP_EVENT_SIZE_PER_THREAD;
 
 		requiredBufferSize += (_constantPoolTypes.getSystemProcessCount() * SYSTEM_PROCESS_EVENT_SIZE)
 				+ _constantPoolTypes.getSystemProcessStringSizeTotal();
@@ -1025,6 +1271,16 @@ done:
 		requiredBufferSize += (_constantPoolTypes.getGarbageCollectionCount() * GARBAGE_COLLECTION_EVENT_SIZE);
 
 		requiredBufferSize += (_constantPoolTypes.getGCHeapSummaryCount() * GC_HEAP_SUMMARY_EVENT_SIZE);
+
+		requiredBufferSize += (_constantPoolTypes.getNetworkUtilizationCount() * NETWORK_UTILIZATION_EVENT_SIZE);
+
+		requiredBufferSize += (_constantPoolTypes.getDataLossCount() * DATA_LOSS_EVENT_SIZE);
+
+		requiredBufferSize += _constantPoolTypes.getJavaEventDataCount();
+
+		requiredBufferSize += (_constantPoolTypes.getObjectAllocationSampleCount() * OBJECT_ALLOCATION_SAMPLE_EVENT_SIZE);
+
+		requiredBufferSize *= 2;
 
 		return requiredBufferSize;
 	}

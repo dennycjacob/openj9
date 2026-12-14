@@ -41,7 +41,17 @@ Java_jdk_jfr_internal_JVM_isRecording(JNIEnv *env, jobject obj)
 void JNICALL
 Java_jdk_jfr_internal_JVM_setMethodSamplingPeriod(JNIEnv *env, jobject obj, jlong type, jlong periodMillis)
 {
-	// TODO: implementation
+	/* TODO: implementation is not complete. periodMillis should be stored
+	 * per type.
+	 */
+	J9VMThread *currentThread = (J9VMThread *)env;
+	J9JavaVM *vm = currentThread->javaVM;
+	if ((NULL != vm->jfrState.jfrEventEnabledFlags)
+		&& (0 <= type)
+		&& (type < vm->jfrState.jfrEventEnabledFlagsSize)
+	) {
+		vm->jfrState.jfrEventEnabledFlags[(UDATA)type] = (0 < periodMillis) ? 1 : 0;
+	}
 }
 
 jboolean JNICALL
@@ -54,13 +64,31 @@ Java_jdk_jfr_internal_JVM_setThrottle(JNIEnv *env, jobject obj, jlong eventTypeI
 void JNICALL
 Java_jdk_jfr_internal_JVM_exclude(JNIEnv *env, jobject obj, jobject thread)
 {
-	// TODO: implementation
+	J9VMThread *currentThread = (J9VMThread *)env;
+	J9JavaVM *vm = currentThread->javaVM;
+	J9InternalVMFunctions *vmFuncs = vm->internalVMFunctions;
+
+	vmFuncs->internalEnterVMFromJNI(currentThread);
+	j9object_t threadObject = J9_JNI_UNWRAP_REFERENCE(thread);
+	if (NULL != threadObject) {
+		vmFuncs->disableJFRRecordingOnThread(currentThread, threadObject);
+	}
+	vmFuncs->internalExitVMToJNI(currentThread);
 }
 
 void JNICALL
 Java_jdk_jfr_internal_JVM_include(JNIEnv *env, jobject obj, jobject thread)
 {
-	// TODO: implementation
+	J9VMThread *currentThread = (J9VMThread *)env;
+	J9JavaVM *vm = currentThread->javaVM;
+	J9InternalVMFunctions *vmFuncs = vm->internalVMFunctions;
+
+	vmFuncs->internalEnterVMFromJNI(currentThread);
+	j9object_t threadObject = J9_JNI_UNWRAP_REFERENCE(thread);
+	if (NULL != threadObject) {
+		vmFuncs->enableJFRRecordingOnThread(currentThread, threadObject);
+	}
+	vmFuncs->internalExitVMToJNI(currentThread);
 }
 
 jboolean JNICALL
@@ -70,15 +98,31 @@ Java_jdk_jfr_internal_JVM_isExcluded(JNIEnv *env, jobject obj, jobject thread)
 Java_jdk_jfr_internal_JVM_isExcluded__Ljava_lang_Thread_2(JNIEnv *env, jobject obj, jobject thread)
 #endif /* JAVA_SPEC_VERSION == 17 */
 {
-	// TODO: implementation
-	return JNI_FALSE;
+	jboolean result = JNI_FALSE;
+	J9VMThread *currentThread = (J9VMThread *)env;
+	J9JavaVM *vm = currentThread->javaVM;
+	J9InternalVMFunctions *vmFuncs = vm->internalVMFunctions;
+
+	vmFuncs->internalEnterVMFromJNI(currentThread);
+	j9object_t threadObject = J9_JNI_UNWRAP_REFERENCE(thread);
+	if (NULL != threadObject) {
+		result = vmFuncs->isJFRRecordingDisabledOnThread(currentThread, J9VMJAVALANGTHREAD_THREADREF(currentThread, threadObject)) ? JNI_TRUE : JNI_FALSE;
+	}
+	vmFuncs->internalExitVMToJNI(currentThread);
+
+	return result;
 }
 
 jlong JNICALL
 Java_jdk_jfr_internal_JVM_getChunkStartNanos(JNIEnv *env, jobject obj)
 {
-	// TODO: implementation
-	return 0;
+	J9VMThread *currentThread = (J9VMThread *) env;
+	J9JavaVM *vm = currentThread->javaVM;
+
+	if (!vm->internalVMFunctions->isJFRRecordingStarted(vm)) {
+		return -1;
+	}
+	return (jlong) vm->jfrState.chunkStartTime;
 }
 
 jlong JNICALL
@@ -112,13 +156,31 @@ Java_jdk_jfr_internal_JVM_getTypeId__Ljava_lang_String_2(JNIEnv *env, jobject ob
 void JNICALL
 Java_jdk_jfr_internal_JVM_flush__(JNIEnv *env, jclass clazz)
 {
-	// TODO: implementation
+	J9VMThread *currentThread = (J9VMThread *)env;
+	J9JavaVM *vm = currentThread->javaVM;
+	J9InternalVMFunctions *vmFuncs = vm->internalVMFunctions;
+
+	if (NULL != currentThread->javaVM->jfrState.jfrFileName) {
+		vmFuncs->internalEnterVMFromJNI(currentThread);
+		/* TODO Since this is frequent operation we need a way to do this
+		 * without exclusive VM access.
+		 */
+		vmFuncs->acquireExclusiveVMAccess(currentThread);
+		vmFuncs->jfrDump(currentThread, FALSE);
+		vmFuncs->releaseExclusiveVMAccess(currentThread);
+		vmFuncs->internalExitVMToJNI(currentThread);
+	}
 }
 
 void JNICALL
 Java_jdk_jfr_internal_JVM_emitDataLoss(JNIEnv *env, jclass clazz, jlong bytes)
 {
-	// TODO: implementation
+	J9VMThread *currentThread = (J9VMThread *)env;
+	J9JavaVM *vm = currentThread->javaVM;
+	J9InternalVMFunctions *vmFuncs = vm->internalVMFunctions;
+	vmFuncs->internalEnterVMFromJNI(currentThread);
+	vmFuncs->jfrEmitDataLoss(currentThread, (U_64)bytes);
+	vmFuncs->internalExitVMToJNI(currentThread);
 }
 
 } /* extern "C" */

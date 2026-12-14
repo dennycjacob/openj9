@@ -191,6 +191,8 @@ public:
     bool canTransformConverterMethod(TR::RecognizedMethod method);
     bool isConverterMethod(TR::RecognizedMethod method);
 
+    bool canTransformUnsafeSetMemory();
+
     bool useCompressedPointers();
     bool useAnchors();
 
@@ -333,6 +335,18 @@ public:
 
     void addMonitorAuto(TR::RegisterMappedSymbol *, int32_t callerIndex);
     void addAsMonitorAuto(TR::SymbolReference *symRef, bool dontAddIfDLT);
+
+    /**
+     * \brief Removes a monitor auto symbol from all callerIndex buckets in the
+     *        monitor autos table.
+     *
+     * Iterates over every per-call-site list stored in _monitorAutos and
+     * removes all occurrences of sym (duplicates included).  If a list
+     * becomes empty after removal its slot is set to NULL.
+     *
+     * \param sym The RegisterMappedSymbol to remove
+     */
+    void removeMonitorAuto(TR::RegisterMappedSymbol *sym);
 
     TR::list<TR::SymbolReference *> *getMonitorAutoSymRefsInCompiledMethod()
     {
@@ -526,7 +540,7 @@ public:
      *
      * \return true if fear points may be placed (almost) anywhere
      */
-    bool isFearPointPlacementUnrestricted() { return false; }
+    bool isFearPointPlacementUnrestricted() { return _isFearPointPlacementUnrestricted; }
 
     // Flag to record whether fear-point analysis has already been done.
     void setFearPointAnalysisDone() { _wasFearPointAnalysisDone = true; }
@@ -805,6 +819,7 @@ private:
     ConstProvenanceGraph *_constProvenanceGraph;
     bool _osrProhibitedOverRangeOfTrees;
     bool _wasFearPointAnalysisDone;
+    bool _isFearPointPlacementUnrestricted;
     bool _permanentLoadersInitialized;
     bool _crashedDueToOrphanedConstRefs;
 };

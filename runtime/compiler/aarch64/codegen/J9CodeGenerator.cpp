@@ -69,12 +69,12 @@ void J9::ARM64::CodeGenerator::initialize()
     cg->setSupportsPrimitiveArrayCopy();
     cg->setSupportsReferenceArrayCopy();
 
-    static char *disableMonitorCacheLookup = feGetEnv("TR_disableMonitorCacheLookup");
+    static const char *disableMonitorCacheLookup = feGetEnv("TR_disableMonitorCacheLookup");
     if (!disableMonitorCacheLookup) {
         comp->setOption(TR_EnableMonitorCacheLookup);
     }
 
-    static bool disableInlineVectorizedMismatch = feGetEnv("TR_disableInlineVectorizedMismatch") != NULL;
+    static const bool disableInlineVectorizedMismatch = feGetEnv("TR_disableInlineVectorizedMismatch") != NULL;
     if (cg->getSupportsArrayCmpLen() && !disableInlineVectorizedMismatch) {
         cg->setSupportsInlineVectorizedMismatch();
     }
@@ -84,39 +84,46 @@ void J9::ARM64::CodeGenerator::initialize()
     if ((!TR::Compiler->om.canGenerateArraylets()) && (!comp->getOption(TR_DisableFastStringIndexOf))) {
         cg->setSupportsInlineStringIndexOf();
     }
-    static bool disableInlineStrIdxOfStr = feGetEnv("TR_disableInlineStrIdxOfStr") != NULL;
+    static const bool disableInlineStrIdxOfStr = feGetEnv("TR_disableInlineStrIdxOfStr") != NULL;
     if ((!TR::Compiler->om.canGenerateArraylets()) && (!comp->getOption(TR_DisableFastStringIndexOf))
         && !disableInlineStrIdxOfStr) {
         cg->setSupportsInlineStringIndexOfString();
     }
-    static bool disableInlineStringLatin1Inflate = feGetEnv("TR_disableInlineStringLatin1Inflate") != NULL;
+    static const bool disableInlineStringLatin1Inflate = feGetEnv("TR_disableInlineStringLatin1Inflate") != NULL;
     if ((!TR::Compiler->om.canGenerateArraylets()) && (!disableInlineStringLatin1Inflate)) {
         cg->setSupportsInlineStringLatin1Inflate();
     }
     if (comp->fej9()->hasFixedFrameC_CallingConvention())
         cg->setHasFixedFrameC_CallingConvention();
 
-    static bool disableCASInlining = feGetEnv("TR_DisableCASInlining") != NULL;
+    static const bool disableCASInlining = feGetEnv("TR_DisableCASInlining") != NULL;
     if (!disableCASInlining) {
         cg->setSupportsInlineUnsafeCompareAndSet();
     }
 
-    static bool disableCAEInlining = feGetEnv("TR_DisableCAEInlining") != NULL;
+    static const bool disableCAEInlining = feGetEnv("TR_DisableCAEInlining") != NULL;
     if (!disableCAEInlining) {
         cg->setSupportsInlineUnsafeCompareAndExchange();
     }
 
-    static bool disableInlineStringCodingHasNegatives = feGetEnv("TR_DisableInlineStringCodingHasNegatives") != NULL;
+    static const bool disableInlineStringCodingHasNegatives
+        = feGetEnv("TR_DisableInlineStringCodingHasNegatives") != NULL;
     if (!TR::Compiler->om.canGenerateArraylets() && !disableInlineStringCodingHasNegatives) {
         cg->setSupportsInlineStringCodingHasNegatives();
     }
 #if JAVA_SPEC_VERSION >= 19
-    static bool disableInlineStringCodingCountPositives
+    static const bool disableInlineStringCodingCountPositives
         = feGetEnv("TR_DisableInlineStringCodingCountPositives") != NULL;
     if (!TR::Compiler->om.canGenerateArraylets() && !disableInlineStringCodingCountPositives) {
         cg->setSupportsInlineStringCodingCountPositives();
     }
 #endif /* JAVA_SPEC_VERSION >= 19 */
+
+    static const bool disableCompareUnsignedInlining = feGetEnv("TR_DisableCompareUnsignedInlining") != NULL;
+    if (!disableCompareUnsignedInlining) {
+        cg->setSupportsInlineIntegerCompareUnsigned();
+        cg->setSupportsInlineLongCompareUnsigned();
+    }
 }
 
 TR::Linkage *J9::ARM64::CodeGenerator::createLinkage(TR_LinkageConventions lc)
@@ -168,8 +175,7 @@ uint32_t J9::ARM64::CodeGenerator::encodeHelperBranchAndLink(TR::SymbolReference
         __LINE__, node);
 
     uintptr_t distance = target - (uintptr_t)cursor;
-    return TR::InstOpCode::getOpCodeBinaryEncoding(omitLink ? (TR::InstOpCode::b) : (TR::InstOpCode::bl))
-        | ((distance >> 2) & 0x3ffffff); /* imm26 */
+    return OP::getOpCodeBinaryEncoding(omitLink ? (OP::b) : (OP::bl)) | ((distance >> 2) & 0x3ffffff); /* imm26 */
 }
 
 void J9::ARM64::CodeGenerator::generateBinaryEncodingPrePrologue(TR_ARM64BinaryEncodingData &data)
@@ -195,9 +201,9 @@ void J9::ARM64::CodeGenerator::generateBinaryEncodingPrePrologue(TR_ARM64BinaryE
                     = reinterpret_cast<uintptr_t>(methodSymbol->getResolvedMethod()->startAddressForJNIMethod(comp));
                 uint32_t low = methodAddress & static_cast<uint32_t>(0xffffffff);
                 uint32_t high = (methodAddress >> 32) & static_cast<uint32_t>(0xffffffff);
-                TR::Instruction *cursor = new (self()->trHeapMemory())
-                    TR::ARM64ImmInstruction(TR::InstOpCode::dd, startNode, low, NULL, self());
-                generateImmInstruction(self(), TR::InstOpCode::dd, startNode, high, cursor);
+                TR::Instruction *cursor
+                    = new (self()->trHeapMemory()) TR::ARM64ImmInstruction(OP::dd, startNode, low, NULL, self());
+                Inst_Imm(self(), OP::dd, startNode, high, cursor);
             }
         }
     }
@@ -218,24 +224,20 @@ TR::Instruction *J9::ARM64::CodeGenerator::generateSwitchToInterpreterPrePrologu
     uintptr_t helperAddr = (uintptr_t)helperSymRef->getMethodAddress();
 
     // x8 must contain the saved LR; see Recompilation.s
-    // cannot use generateMovInstruction() here
-    cursor = new (self()->trHeapMemory())
-        TR::ARM64Trg1Src2Instruction(TR::InstOpCode::orrx, node, x8, xzr, lr, cursor, self());
+    // cannot use Inst_Mov() here
+    cursor = new (self()->trHeapMemory()) TR::ARM64Trg1Src2Instruction(OP::orrx, node, x8, xzr, lr, cursor, self());
     cursor = self()->getLinkage()->saveParametersToStack(cursor);
-    cursor = generateImmSymInstruction(self(), TR::InstOpCode::bl, node,
-        (uintptr_t)revertToInterpreterSymRef->getMethodAddress(),
-        new (self()->trHeapMemory()) TR::RegisterDependencyConditions(0, 0, self()->trMemory()),
-        revertToInterpreterSymRef, NULL, cursor);
-    cursor = generateRelocatableImmInstruction(self(), TR::InstOpCode::dd, node, (uintptr_t)ramMethod, TR_RamMethod,
-        cursor);
+    cursor = Inst_ImmSym(self(), OP::bl, node, (uintptr_t)revertToInterpreterSymRef->getMethodAddress(),
+        RegDeps(0, 0, self()), revertToInterpreterSymRef, NULL, cursor);
+    cursor = Inst_RelocatableImm(self(), OP::dd, node, (uintptr_t)ramMethod, TR_RamMethod, cursor);
 
     if (comp->getOption(TR_EnableHCR))
         comp->getStaticHCRPICSites()->push_front(cursor);
 
-    cursor = generateRelocatableImmInstruction(self(), TR::InstOpCode::dd, node, (uintptr_t)helperAddr,
-        TR_AbsoluteHelperAddress, helperSymRef, cursor);
+    cursor = Inst_RelocatableImm(self(), OP::dd, node, (uintptr_t)helperAddr, TR_AbsoluteHelperAddress, helperSymRef,
+        cursor);
     // Used in FSD to store an instruction
-    cursor = generateImmInstruction(self(), TR::InstOpCode::dd, node, 0, cursor);
+    cursor = Inst_Imm(self(), OP::dd, node, 0, cursor);
 
     return cursor;
 }

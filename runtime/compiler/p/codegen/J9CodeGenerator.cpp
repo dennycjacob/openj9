@@ -106,6 +106,13 @@ void J9::Power::CodeGenerator::initialize()
         && !TR::Compiler->om.canGenerateArraylets() && !disableStringInflateIntrinsic)
         cg->setSupportsInlineStringLatin1Inflate();
 
+    static const bool disableStringCompressIntrinsic = feGetEnv("TR_EnableStringCompressIntrinsic") == NULL;
+    if (comp->target().cpu.isAtLeast(OMR_PROCESSOR_PPC_P8)
+        && (comp->target().cpu.isBigEndian() || comp->target().cpu.isAtLeast(OMR_PROCESSOR_PPC_P9))
+        && comp->target().cpu.supportsFeature(OMR_FEATURE_PPC_HAS_VSX) && comp->target().is64Bit()
+        && !TR::Compiler->om.canGenerateArraylets() && !disableStringCompressIntrinsic)
+        cg->setSupportsInlineStringUTF16Compress();
+
     static bool disableCASInlining = feGetEnv("TR_DisableCASInlining") != NULL;
     if (!disableCASInlining) {
         cg->setSupportsInlineUnsafeCompareAndSet();
@@ -181,6 +188,14 @@ void J9::Power::CodeGenerator::initialize()
 
     if (comp->fej9()->hasFixedFrameC_CallingConvention())
         cg->setHasFixedFrameC_CallingConvention();
+
+    static bool disableCompareUnsignedInlining = feGetEnv("TR_DisableCompareUnsignedInlining") != NULL;
+    if (!disableCompareUnsignedInlining) {
+        cg->setSupportsInlineIntegerCompareUnsigned();
+        if (comp->target().is64Bit()) {
+            cg->setSupportsInlineLongCompareUnsigned();
+        }
+    }
 }
 
 bool J9::Power::CodeGenerator::canEmitDataForExternallyRelocatableInstructions()
@@ -196,6 +211,8 @@ bool J9::Power::CodeGenerator::canEmitDataForExternallyRelocatableInstructions()
 #endif
     return !self()->comp()->compileRelocatableCode();
 }
+
+bool J9::Power::CodeGenerator::canTransformUnsafeSetMemory() { return (comp()->target().is64Bit()); }
 
 // Get or create the TR::Linkage object that corresponds to the given linkage
 // convention.
@@ -717,4 +734,12 @@ void J9::Power::CodeGenerator::insertPrefetchIfNecessary(TR::Node *node, TR::Reg
             generateMemInstruction(self(), TR::InstOpCode::dcbt, node, targetMR);
         }
     }
+}
+
+bool J9::Power::CodeGenerator::supportsNonHelper(TR::SymbolReferenceTable::CommonNonhelperSymbol symbol)
+{
+    if (symbol == TR::SymbolReferenceTable::jitDispatchJ9MethodSymbol) {
+        return true;
+    }
+    return J9::CodeGenerator::supportsNonHelper(symbol);
 }

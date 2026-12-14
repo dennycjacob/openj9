@@ -695,12 +695,15 @@ endif()
 
 if(J9VM_OPT_JFR)
 	omr_add_exports(jclse
+		Java_com_ibm_oti_vm_VM_disableJFRV2Support
 		Java_com_ibm_oti_vm_VM_getjfrCMDLineOption
 		Java_com_ibm_oti_vm_VM_getJfrDelay
 		Java_com_ibm_oti_vm_VM_getJfrDuration
 		Java_com_ibm_oti_vm_VM_getJfrRecordingFileName
 		Java_com_ibm_oti_vm_VM_getUnnamedModuleForSystemLoader
+		Java_com_ibm_oti_vm_VM_initializeInternalJFRStructures
 		Java_com_ibm_oti_vm_VM_isJFREnabled
+		Java_com_ibm_oti_vm_VM_isJFRV2SupportEnabled
 		Java_com_ibm_oti_vm_VM_isJFRRecordingStarted
 		Java_com_ibm_oti_vm_VM_isStartFlightRecordingSpecified
 		Java_com_ibm_oti_vm_VM_jfrDump
@@ -878,10 +881,17 @@ if(NOT JAVA_SPEC_VERSION LESS 25)
 	)
 endif()
 
-# java 26+
+# Java 26+
 if(NOT JAVA_SPEC_VERSION LESS 26)
 	omr_add_exports(jclse
 		Java_com_ibm_java_lang_management_internal_MemoryMXBeanImpl_getTotalGcCpuTimeImpl
 		Java_java_lang_Class_getClassFileAccessFlags
+	)
+endif()
+
+# Java 28+
+if(NOT JAVA_SPEC_VERSION LESS 28)
+	omr_add_exports(jclse
+		Java_java_lang_Class_hasBeenRedefined
 	)
 endif()

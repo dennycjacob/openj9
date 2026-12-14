@@ -47,7 +47,7 @@
 #include "codegen/S390CHelperLinkage.hpp"
 #include "codegen/S390PrivateLinkage.hpp"
 #include "codegen/TreeEvaluator.hpp"
-#include "compile/ResolvedMethod.hpp"
+#include "compile/TRResolvedMethod.hpp"
 #include "compile/VirtualGuard.hpp"
 #include "env/CompilerEnv.hpp"
 #include "env/IO.hpp"
@@ -293,10 +293,6 @@ void J9::Z::TreeEvaluator::inlineEncodeASCII(TR::Node *node, TR::CodeGenerator *
 
 TR::Register *J9::Z::TreeEvaluator::inlineStringLatin1Inflate(TR::Node *node, TR::CodeGenerator *cg)
 {
-    static bool disableStringInflate = feGetEnv("TR_DisableStringInflate") != NULL;
-    if (disableStringInflate) {
-        return NULL;
-    }
     TR_ASSERT_FATAL(cg->getSupportsInlineStringLatin1Inflate(),
         "This evaluator should only be triggered when inlining StringLatin1.inflate([BI[CII)V is enabled on Java 11 "
         "onwards!\n");
@@ -312,6 +308,8 @@ TR::Register *J9::Z::TreeEvaluator::inlineStringLatin1Inflate(TR::Node *node, TR
     TR::Register *charArrayReferenceRegister = cg->gprClobberEvaluate(charArrayReferenceNode);
     TR::Register *dstOffRegister = cg->gprClobberEvaluate(dstOffNode);
 
+    cg->generateDebugCounter(
+        TR::DebugCounter::debugCounterName(cg->comp(), "inlineIntrinsicInflate/(%s)", cg->comp()->signature()));
     // Offset to be added to array object pointer to get to the data elements
     int32_t offsetToDataElements = TR::Compiler->om.contiguousArrayHeaderSizeInBytes();
 #ifdef J9VM_GC_SPARSE_HEAP_ALLOCATION
@@ -1131,6 +1129,9 @@ TR::Register *J9::Z::TreeEvaluator::inlineVectorizedStringIndexOf(TR::Node *node
     TR::Register *patternValueReg = NULL;
     TR::Register *patternLenReg = cg->gprClobberEvaluate(node->getChild(firstCallArgIdx + 3));
     TR::Register *stringIndexReg = cg->gprClobberEvaluate(node->getChild(firstCallArgIdx + 4));
+
+    cg->generateDebugCounter(
+        TR::DebugCounter::debugCounterName(cg->comp(), "inlineIntrinsicIndexOf/(%s)", cg->comp()->signature()));
 
     // Offset to be added to array object pointer to get to the data elements
     int32_t offsetToDataElements = static_cast<int32_t>(TR::Compiler->om.contiguousArrayHeaderSizeInBytes());
@@ -2306,24 +2307,26 @@ TR::Register *J9::Z::TreeEvaluator::inlineCRC32CUpdateBytes(TR::Node *node, TR::
     generateRREInstruction(cg, TR::InstOpCode::LLGFR, node, end, end);
 
     // Offset to be added to array object pointer to get to the data elements
+    TR::Register *buffer = cg->allocateRegister();
+    TR::Register *base = array;
     int32_t offsetToDataElements
         = isDirectBuffer ? 0 : static_cast<int32_t>(TR::Compiler->om.contiguousArrayHeaderSizeInBytes());
 #ifdef J9VM_GC_SPARSE_HEAP_ALLOCATION
     if (TR::Compiler->om.isOffHeapAllocationEnabled() && !isDirectBuffer) {
-        // Load first data element address
-        generateRXInstruction(cg, TR::InstOpCode::getLoadOpCode(), node, array,
+        // Load first data element address into buffer to not clobber `array`
+        generateRXInstruction(cg, TR::InstOpCode::getLoadOpCode(), node, buffer,
             generateS390MemoryReference(array, cg->comp()->fej9()->getOffsetOfContiguousDataAddrField(), cg));
 
-        // Since the first data element address is retrieved from the array header, the offset is set to 0
+        // Use loaded dataAddr as the base with no displacement
+        base = buffer;
         offsetToDataElements = 0;
     }
 #endif /* J9VM_GC_SPARSE_HEAP_ALLOCATION */
 
-    // Calculate buffer pointer = array + offset
+    // Calculate buffer pointer = base + offset
     // For updateBytes, in non off-heap mode, need to account for array header size
-    TR::Register *buffer = cg->allocateRegister();
     generateRXInstruction(cg, TR::InstOpCode::getLoadAddressOpCode(), node, buffer,
-        generateS390MemoryReference(array, offset, offsetToDataElements, cg));
+        generateS390MemoryReference(base, offset, offsetToDataElements, cg));
 
     // Adjust remaining count for offset index
     generateRRRInstruction(cg, TR::InstOpCode::getSubtractThreeRegOpCode(), node, remaining, end, offset);
@@ -4227,10 +4230,15 @@ static void genInstanceOfOrCheckcastArrayOfJavaLangObjectTest(TR::Node *node, TR
 TR::Register *J9::Z::TreeEvaluator::instanceofEvaluator(TR::Node *node, TR::CodeGenerator *cg)
 {
     TR::Compilation *comp = cg->comp();
-    static bool initialResult = feGetEnv("TR_instanceOfInitialValue") != NULL;
-    logprintf(comp->getOption(TR_TraceCG), comp->log(), "Initial result = %d\n", initialResult);
-    // Complementing Initial Result to True if the floag is not passed.
-    return VMgenCoreInstanceofEvaluator(node, cg, NULL, NULL, !initialResult, 1, NULL, false);
+    static bool falseInitialResult = feGetEnv("TR_InstanceOfInitialFalseResult") != NULL;
+    logprintf(comp->getOption(TR_TraceCG), comp->log(), "Initial result = %d\n", falseInitialResult ? 0 : 1);
+    // Core evaluator for instanceOf is also used to combine instructions
+    // generated for if compare and branch and instanceOf which is denoted as
+    // ifInstanceOf. As this is standalone instanceOf evaluator,
+    // ifInstanceOfSuccess would not be needed but is being passed here as
+    // the core evaluator expects it.
+    bool ifInstanceOfSuccess = false;
+    return VMgenCoreInstanceofEvaluator(node, cg, true, falseInitialResult ? 0 : 1, ifInstanceOfSuccess);
 }
 
 /** \brief
@@ -4811,36 +4819,9 @@ static TR::Register *generateMultianewArrayWithInlineAllocators(TR::Node *node, 
     dependencies->addPostCondition(classReg, TR::RealRegister::AssignAny);
 
     TR::Register *dim1SizeReg = cg->allocateRegister();
-    dependencies->addPostCondition(dim1SizeReg, TR::RealRegister::AssignAny);
-    cursor = generateRXInstruction(cg, TR::InstOpCode::LTGF, node, dim1SizeReg,
-        generateS390MemoryReference(dimsPtrReg, 4, cg));
-    iComment("Load 1st dim length.");
-
-    // Start of the internal control flow.
-    TR::LabelSymbol *controlFlowStartLabel = generateLabelSymbol(cg);
-    controlFlowStartLabel->setStartInternalControlFlow();
-    cursor = generateS390LabelInstruction(cg, TR::InstOpCode::label, node, controlFlowStartLabel, cursor);
-    // If first dimension length is zero, there is only one discontiguous array for dim 1.
-    // Zero size arrays are considered "discontiguous" and the "mustBeZero" field of discontiguous arrays must be
-    // located where the
-    //  "size" field of contiguous arrays is.
-    // To handle zero length arrays, discontiguous header size is loaded in size register so we can bypass the size
-    // calculation if
-    //  the length is zero. Otherwise, the size is calculated and overwrite the value in size register.
-    // Check runtime/oti/j9nonbuilder.h for layout details. Simplified layout would look like:
-    // Discontiguous array layout: |  class  | mustBeZero |  size   | ...
-    // Contiguous array layout:    |  class  |    size    | ...
-    TR::LabelSymbol *heapTopTestLabel = generateLabelSymbol(cg);
-    cursor = generateS390BranchInstruction(cg, TR::InstOpCode::BRC, TR::InstOpCode::COND_BZ, node, heapTopTestLabel,
-        cursor);
-    // Make sure first dim length is not negative.
-    TR::LabelSymbol *inlineAllocFailLabel = generateLabelSymbol(cg);
-    cursor = generateS390BranchInstruction(cg, TR::InstOpCode::BRC, TR::InstOpCode::COND_BL, node, inlineAllocFailLabel,
-        cursor);
-
     TR::Register *dim2SizeReg = cg->allocateRegister();
+    dependencies->addPostCondition(dim1SizeReg, TR::RealRegister::AssignAny);
     dependencies->addPostCondition(dim2SizeReg, TR::RealRegister::AssignAny);
-
     if (componentSize == 1) {
         // Load int32 second dim length to a 64 bit register and set condition mask.
         cursor = generateRXInstruction(cg, TR::InstOpCode::LTGF, node, dim2SizeReg,
@@ -4852,22 +4833,44 @@ static TR::Register *generateMultianewArrayWithInlineAllocators(TR::Node *node, 
             generateS390MemoryReference(dimsPtrReg, 0, cg), cursor);
         iComment("Load 2st dim length.");
         // By using SLA, we can make sure that the size of all elements (length * component size) in the leaf array is
-        // positive and
-        //  within INT32_MAX range. It limits the allocation size but simplifies the instruction selection and guarantee
-        //  no overflow in the following instructions. Assuming allocation of 2D arrays with leaf size > INT32_MAX and
-        //  having large enough TLH to allocate inline is not frequent.
+        // positive and within INT32_MAX range. It limits the allocation size but simplifies the instruction selection
+        // and guarantee no overflow in the following instructions. Assuming allocation of 2D arrays with
+        // leaf size > INT32_MAX and having large enough TLH to allocate inline is not frequent.
         cursor
             = generateRSInstruction(cg, TR::InstOpCode::SLA, node, dim2SizeReg, trailingZeroes(componentSize), cursor);
     }
+    TR::LabelSymbol *inlineAllocFailLabel = generateLabelSymbol(cg);
+    // Call helper if the second length is negative or length * componentSize is larger that INT32_MAX (overflow).
+    cursor = generateS390BranchInstruction(cg, TR::InstOpCode::BRC, TR::InstOpCode::COND_MASK5, node,
+        inlineAllocFailLabel, cursor);
+
+    cursor = generateRXInstruction(cg, TR::InstOpCode::LTGF, node, dim1SizeReg,
+        generateS390MemoryReference(dimsPtrReg, 4, cg));
+    iComment("Load 1st dim length.");
+
+    // Start of the internal control flow.
+    TR::LabelSymbol *controlFlowStartLabel = generateLabelSymbol(cg);
+    controlFlowStartLabel->setStartInternalControlFlow();
+    cursor = generateS390LabelInstruction(cg, TR::InstOpCode::label, node, controlFlowStartLabel, cursor);
+    // If first dimension length is zero, there is only one discontiguous array for dim 1.
+    // Zero size arrays are considered "discontiguous" and the "mustBeZero" field of discontiguous arrays must be
+    // located where the "size" field of contiguous arrays is.
+    // To handle zero length arrays, discontiguous header size is loaded in size register so we can bypass the size
+    // calculation if the length is zero. Otherwise, the size is calculated and overwrite the value in size register.
+    // Check runtime/oti/j9nonbuilder.h for layout details. Simplified layout would look like:
+    // Discontiguous array layout: |  class  | mustBeZero |  size   | ...
+    // Contiguous array layout:    |  class  |    size    | ...
+    TR::LabelSymbol *heapTopTestLabel = generateLabelSymbol(cg);
+    cursor = generateS390BranchInstruction(cg, TR::InstOpCode::BRC, TR::InstOpCode::COND_BZ, node, heapTopTestLabel,
+        cursor);
+    // Make sure first dim length is not negative.
+    cursor = generateS390BranchInstruction(cg, TR::InstOpCode::BRC, TR::InstOpCode::COND_BL, node, inlineAllocFailLabel,
+        cursor);
 
     TR::LabelSymbol *zeroSecondDimLabel = generateLabelSymbol(cg);
 
-    // Bypass dim2 size calculation if the size is zero.
-    cursor = generateS390BranchInstruction(cg, TR::InstOpCode::BRC, TR::InstOpCode::COND_BZ, node, zeroSecondDimLabel,
-        cursor);
-    // Call helper if the length is negative or length * componentSize is larger that INT32_MAX (overflow).
-    cursor = generateS390BranchInstruction(cg, TR::InstOpCode::BRC, TR::InstOpCode::COND_MASK5, node,
-        inlineAllocFailLabel, cursor);
+    cursor = generateS390CompareAndBranchInstruction(cg, TR::InstOpCode::CL, node, dim2SizeReg, 0,
+        TR::InstOpCode::COND_BE, zeroSecondDimLabel, false /* needsCC */, cursor);
 
     int32_t headerSize = TR::Compiler->om.contiguousArrayHeaderSizeInBytes();
     // size = (size + alignmentConstant - 1) & -alignmentConstant equation round up the size to a factor of
@@ -8371,10 +8374,10 @@ static bool graDepsConflictWithInstanceOfDeps(TR::Node *depNode, TR::Node *node,
  */
 static void genInstanceOfDynamicCacheAndHelperCall(TR::Node *node, TR::CodeGenerator *cg, TR::Register *castClassReg,
     TR::Register *objClassReg, TR::Register *resultReg, TR::RegisterDependencyConditions *deps,
-    TR_S390ScratchRegisterManager *srm, TR::LabelSymbol *doneLabel, TR::LabelSymbol *helperCallLabel,
-    TR::LabelSymbol *dynamicCacheTestLabel, TR::LabelSymbol *branchLabel, TR::LabelSymbol *trueLabel,
-    TR::LabelSymbol *falseLabel, bool dynamicCastClass, bool generateDynamicCache, bool cacheCastClass,
-    bool ifInstanceOf, bool trueFallThrough)
+    TR::RegisterDependencyConditions *graDeps, TR_S390ScratchRegisterManager *srm, TR::LabelSymbol *doneLabel,
+    TR::LabelSymbol *helperCallLabel, TR::LabelSymbol *dynamicCacheTestLabel, TR::LabelSymbol *branchLabel,
+    TR::LabelSymbol *trueLabel, TR::LabelSymbol *falseLabel, bool dynamicCastClass, bool generateDynamicCache,
+    bool cacheCastClass, bool ifInstanceOf, bool trueFallThrough)
 {
     TR::Compilation *comp = cg->comp();
     bool needResult = resultReg != NULL;
@@ -8563,7 +8566,7 @@ static void genInstanceOfDynamicCacheAndHelperCall(TR::Node *node, TR::CodeGener
 
     if (generateDynamicCache) {
         TR::RegisterDependencyConditions *OOLConditions
-            = new (cg->trHeapMemory()) TR::RegisterDependencyConditions(0, 9, cg);
+            = new (cg->trHeapMemory()) TR::RegisterDependencyConditions(graDeps, 0, 9, cg);
         if (cacheCastClass && isTarget64Bit && !comp->useCompressedPointers()) {
             OOLConditions->addPostCondition(cachedObjectClass, TR::RealRegister::LegalEvenOfPair);
             OOLConditions->addPostCondition(cachedCastClass, TR::RealRegister::LegalOddOfPair);
@@ -8665,9 +8668,9 @@ static void genInstanceOfDynamicCacheAndHelperCall(TR::Node *node, TR::CodeGener
  *    It calls common function to generate list of inlined tests and generates instructions handling both instanceOf and
  * ifInstanceOf case.
  */
-TR::Register *J9::Z::TreeEvaluator::VMgenCoreInstanceofEvaluator(TR::Node *node, TR::CodeGenerator *cg,
-    TR::LabelSymbol *trueLabel, TR::LabelSymbol *falseLabel, bool initialResult, bool needResult,
-    TR::RegisterDependencyConditions *graDeps, bool ifInstanceOf)
+TR::Register *J9::Z::TreeEvaluator::VMgenCoreInstanceofEvaluator(TR::Node *node, TR::CodeGenerator *cg, bool needResult,
+    int32_t initialResult, bool &ifInstanceOfSuccess, bool isIfInstanceOf, TR::LabelSymbol *trueLabel,
+    TR::LabelSymbol *falseLabel, TR::Node *graDepNode)
 {
     TR::Compilation *comp = cg->comp();
     OMR::Logger *log = comp->log();
@@ -8679,16 +8682,6 @@ TR::Register *J9::Z::TreeEvaluator::VMgenCoreInstanceofEvaluator(TR::Node *node,
     InstanceOfOrCheckCastProfiledClasses *profiledClassesList = (InstanceOfOrCheckCastProfiledClasses *)alloca(
         maxProfiledClasses * sizeof(InstanceOfOrCheckCastProfiledClasses));
 
-    TR::Node *objectNode = node->getFirstChild();
-    TR::Node *castClassNode = node->getSecondChild();
-
-    TR::Register *objectReg = cg->evaluate(objectNode);
-    TR::Register *objClassReg = NULL;
-    TR::Register *resultReg = NULL;
-    TR::Register *castClassReg = NULL;
-
-    TR_S390ScratchRegisterManager *srm = cg->generateScratchRegisterManager(2);
-
     bool topClassWasCastClass = false;
     float topClassProbability = 0.0;
     InstanceOfOrCheckCastSequences sequences[InstanceOfOrCheckCastMaxSequences];
@@ -8696,6 +8689,37 @@ TR::Register *J9::Z::TreeEvaluator::VMgenCoreInstanceofEvaluator(TR::Node *node,
     uint32_t numSequencesRemaining
         = calculateInstanceOfOrCheckCastSequences(node, sequences, &compileTimeGuessClass, cg, profiledClassesList,
             &numberOfProfiledClass, maxProfiledClasses, &topClassProbability, &topClassWasCastClass);
+    TR_S390ScratchRegisterManager *srm = cg->generateScratchRegisterManager(2);
+
+    /**
+     * This evaluator at max allocates 6 GPRs in addition to a pool of 2 scratch
+     * register manager. If we have ifInstanceOf node, we may have a GlRegDeps
+     * for the branch node. The following checks ensure that total registers
+     * including ones for GlRegDeps are within the maximum number of assignable
+     * GPRs before proceeding to generate instructions. If it is not within the
+     * range, bail out generating ifInstanceOf.
+     * If the evaluator needs to allocate more registers, rather than allocating
+     * a separate register, use scratch register manager and if needed, increase
+     * the pool size that way following check would still work.
+     */
+    if (isIfInstanceOf && graDepNode != NULL) {
+        int32_t maxNumberOfUsedRegs
+            = srm->getCapacity() + ((comp->target().is64Bit() && !comp->useCompressedPointers()) ? 3 : 0) + 4;
+        if (graDepNode->getNumChildren() + maxNumberOfUsedRegs > cg->getMaximumNumbersOfAssignableGPRs()) {
+            ifInstanceOfSuccess = false;
+            return NULL;
+        }
+    }
+
+    TR::Node *objectNode = node->getFirstChild();
+    TR::Node *castClassNode = node->getSecondChild();
+
+    TR::Register *objectReg = cg->evaluate(objectNode);
+    TR::Register *objClassReg = NULL;
+    TR::Register *resultReg = NULL;
+    TR::Register *castClassReg = NULL;
+    TR::RegisterDependencyConditions *graDeps = NULL;
+
     bool outLinedSuperClass = false;
     TR::Instruction *cursor = NULL;
     TR::Instruction *gcPoint = NULL;
@@ -8727,7 +8751,7 @@ TR::Register *J9::Z::TreeEvaluator::VMgenCoreInstanceofEvaluator(TR::Node *node,
     bool dynamicCastClass = false;
     bool generateGoToFalseBRC = true;
 
-    if (ifInstanceOf) {
+    if (isIfInstanceOf) {
         if (trueLabel) {
             logprints(trace, log, "IfInstanceOf Node : Branch True\n");
             falseLabel = (needResult) ? oppositeResultLabel : doneLabel;
@@ -8778,15 +8802,12 @@ TR::Register *J9::Z::TreeEvaluator::VMgenCoreInstanceofEvaluator(TR::Node *node,
                     generateS390MemoryReference(objectReg,
                         static_cast<int32_t>(TR::Compiler->om.offsetOfObjectVftField()), cg),
                     NULL);
-                startICFLabel = generateLabelSymbol(cg);
-                startICFLabel->setStartInternalControlFlow();
-                generateS390LabelInstruction(cg, TR::InstOpCode::label, node, startICFLabel);
                 break;
             case GoToTrue:
                 logprintf(trace, log, "%s: Emitting GoToTrue\n", node->getOpCode().getName());
                 // If fall through in True (Initial Result False)
                 // if (trueLabel != oppositeResultLabel)
-                if (trueLabel != oppositeResultLabel || (ifInstanceOf && !trueFallThrough))
+                if (trueLabel != oppositeResultLabel || (isIfInstanceOf && !trueFallThrough))
                     generateS390BranchInstruction(cg, TR::InstOpCode::BRC, TR::InstOpCode::COND_BC, node, trueLabel);
                 break;
             case GoToFalse:
@@ -8975,14 +8996,31 @@ TR::Register *J9::Z::TreeEvaluator::VMgenCoreInstanceofEvaluator(TR::Node *node,
         }
         --numSequencesRemaining;
         ++iter;
+        if (*iter != EvaluateCastClass && *iter != LoadObjectClass) {
+            // Every other test except these two would generate a branch that would
+            // go to true / false result so if startOfICFLabel is not generated,
+            // generate it now and ensure that we evaluate graDepNode before the
+            // starting of internal control flow. At this point, all children of the
+            // instanceOf would be evaluated so it is safe to evaluate the
+            // graDepNode.
+            if (startICFLabel == NULL) {
+                if (graDepNode != NULL) {
+                    cg->evaluate(graDepNode);
+                    graDeps = generateRegisterDependencyConditions(cg, graDepNode, 0);
+                }
+                startICFLabel = generateLabelSymbol(cg);
+                startICFLabel->setStartInternalControlFlow();
+                generateS390LabelInstruction(cg, TR::InstOpCode::label, node, startICFLabel);
+            }
+        }
     }
 
     TR::RegisterDependencyConditions *conditions
         = new (cg->trHeapMemory()) TR::RegisterDependencyConditions(graDeps, 0, 8 + srm->numAvailableRegisters(), cg);
     if (numSequencesRemaining > 0 && *iter == HelperCall)
-        genInstanceOfDynamicCacheAndHelperCall(node, cg, castClassReg, objClassReg, resultReg, conditions, srm,
+        genInstanceOfDynamicCacheAndHelperCall(node, cg, castClassReg, objClassReg, resultReg, conditions, graDeps, srm,
             doneLabel, callLabel, dynamicCacheTestLabel, branchLabel, trueLabel, falseLabel, dynamicCastClass,
-            generateDynamicCache, cacheCastClass, ifInstanceOf, trueFallThrough);
+            generateDynamicCache, cacheCastClass, isIfInstanceOf, trueFallThrough);
 
     if (needResult) {
         generateS390LabelInstruction(cg, TR::InstOpCode::label, node, oppositeResultLabel);
@@ -9025,7 +9063,7 @@ TR::Register *J9::Z::TreeEvaluator::VMgenCoreInstanceofEvaluator(TR::Node *node,
  *    For ifInstanceOf node, it checks if the node has GRA dependency node as third child and if it has, calls normal
  * instanceOf Otherwise calls VMgenCoreInstanceOfEvaluator with parameters to generate instructions for ifInstanceOf.
  */
-TR::Register *J9::Z::TreeEvaluator::VMifInstanceOfEvaluator(TR::Node *node, TR::CodeGenerator *cg)
+bool J9::Z::TreeEvaluator::VMifInstanceOfEvaluator(TR::Node *node, TR::CodeGenerator *cg)
 {
     TR::Node *graDepNode = NULL;
     TR::ILOpCodes opCode = node->getOpCodeValue();
@@ -9042,29 +9080,26 @@ TR::Register *J9::Z::TreeEvaluator::VMifInstanceOfEvaluator(TR::Node *node, TR::
         graDepNode = node->getChild(2);
     }
 
-    if (graDepNode && graDepsConflictWithInstanceOfDeps(graDepNode, instanceOfNode, cg)) {
-        return (TR::Register *)1;
-    }
-
-    bool needResult = (instanceOfNode->getReferenceCount() > 1);
-
     if ((opCode == TR::ificmpeq && value == 1) || (opCode != TR::ificmpeq && value == 0))
         trueLabel = branchLabel;
     else
         falseLabel = branchLabel;
 
-    if (graDepNode) {
-        cg->evaluate(graDepNode);
-        graDeps = generateRegisterDependencyConditions(cg, graDepNode, 0);
-    }
-    bool initialResult = trueLabel != NULL;
+    int32_t initialResult = trueLabel != NULL ? 1 : 0;
 
-    VMgenCoreInstanceofEvaluator(instanceOfNode, cg, trueLabel, falseLabel, initialResult, needResult, graDeps, true);
+    bool ifInstanceOfSuccess = true;
+
+    VMgenCoreInstanceofEvaluator(instanceOfNode, cg, (instanceOfNode->getReferenceCount() > 1), initialResult,
+        ifInstanceOfSuccess, true, trueLabel, falseLabel, graDepNode);
+
+    if (!ifInstanceOfSuccess) {
+        return false;
+    }
 
     cg->decReferenceCount(instanceOfNode);
     node->setRegister(NULL);
 
-    return NULL;
+    return true;
 }
 
 /**

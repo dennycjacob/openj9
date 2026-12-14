@@ -43,6 +43,20 @@ void CommunicationStream::initConfigurationFlags()
         CONFIGURATION_FLAGS |= JITServerCompressedRef;
     }
     CONFIGURATION_FLAGS |= JAVA_SPEC_VERSION & JITServerJavaVersionMask;
+
+    uint32_t arch = 0;
+    if (TR::Compiler->target.cpu.isX86())
+        arch = JITServerCompatibilityFlags::JITServerArchX86;
+    else if (TR::Compiler->target.cpu.isPower())
+        arch = TR::Compiler->target.cpu.isLittleEndian() ? JITServerCompatibilityFlags::JITServerArchPowerLE
+                                                         : JITServerCompatibilityFlags::JITServerArchPowerBE;
+    else if (TR::Compiler->target.cpu.isZ())
+        arch = JITServerCompatibilityFlags::JITServerArchZ;
+    else if (TR::Compiler->target.cpu.isARM())
+        arch = JITServerCompatibilityFlags::JITServerArchARM;
+    else if (TR::Compiler->target.cpu.isARM64())
+        arch = JITServerCompatibilityFlags::JITServerArchARM64;
+    CONFIGURATION_FLAGS |= arch << JITServerCompatibilityFlags::JITServerArchShift;
 }
 
 bool CommunicationStream::useSSL()
@@ -83,6 +97,13 @@ void CommunicationStream::readMessage(Message &msg)
         throw JITServer::StreamFailure("JITServer I/O error: read more than the message size");
     }
 
+    // Safety check: make sure that the advertised message size is sensible.
+    // A very large value would make the server allocate a lot of memory.
+    if (serializedSize > (1 << 30)) {
+        throw JITServer::StreamFailure(
+            "JITServer detected a malformed message: message size cannot be larger than 1 GB");
+    }
+
     // serializedSize >= bytesRead
     uint32_t bytesLeftToRead = serializedSize - bytesRead;
 
@@ -102,6 +123,12 @@ void CommunicationStream::readMessage(Message &msg)
 
     // rebuild the message
     msg.deserialize();
+
+    // Validate the message type before using it as an array index.
+    // The type field is read from the wire and must be a known value.
+    if (msg.type() >= MessageType::MessageType_MAXTYPE) {
+        throw JITServer::StreamFailure("JITServer detected an invalid message type");
+    }
 
     // Update message count and size statistics
     _msgTypeCount[msg.type()] += 1;
@@ -143,6 +170,15 @@ std::string CommunicationStream::showFullVersionIncompatibility(uint64_t serverF
     if (serverCompressesRefs != clientCompressesRefs)
         return "compressed refs: server " + std::to_string(serverCompressesRefs) + ", client "
             + std::to_string(clientCompressesRefs);
+
+    uint32_t serverArch = (serverFlags & JITServerCompatibilityFlags::JITServerArchMask)
+        >> JITServerCompatibilityFlags::JITServerArchShift;
+    uint32_t clientArch = (clientFlags & JITServerCompatibilityFlags::JITServerArchMask)
+        >> JITServerCompatibilityFlags::JITServerArchShift;
+    if (serverArch != clientArch) {
+        const std::string archNames[] = { "", "X86", "PowerLittleEndian", "PowerBigEndian", "Z", "ARM", "ARM64" };
+        return "architecture: server " + archNames[serverArch] + ", client " + archNames[clientArch];
+    }
 
     return "full version: server " + std::to_string(serverFullVersion) + ", client "
         + std::to_string(clientFullVersion);

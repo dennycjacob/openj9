@@ -43,7 +43,8 @@ import java.security.Permissions;
 import java.security.ProtectionDomain;
 import java.util.Collection;
 /*[IF INLINE-TYPES]*/
-import java.util.Collections;
+import jdk.internal.misc.PreviewFeatures;
+import jdk.internal.reflect.PreviewAccessFlags;
 /*[ENDIF] INLINE-TYPES */
 import java.util.HashMap;
 /*[IF (JAVA_SPEC_VERSION >= 16) | INLINE-TYPES]*/
@@ -175,8 +176,7 @@ public final class Class<T> implements java.io.Serializable, GenericDeclaration,
 	private static final int ENUM = 0x4000;
 	private static final int MEMBER_INVALID_TYPE = -1;
 /*[IF INLINE-TYPES]*/
-	private static final int CLASSFILE_MAJOR_VALHALLA = 44 + 27;
-	private static final int CLASSFILE_MINOR_PREVIEW = 65535;
+	private static final int ACC_IDENTITY = 0x0020;
 /*[ENDIF] INLINE-TYPES */
 
 /*[IF]*/
@@ -196,10 +196,6 @@ public final class Class<T> implements java.io.Serializable, GenericDeclaration,
 	/*[IF JAVA_SPEC_VERSION >= 9]*/
 	private transient Module module;
 	/*[ENDIF] JAVA_SPEC_VERSION >= 9 */
-
-	/*[IF JAVA_SPEC_VERSION == 17]*/
-	private transient Object eventHandler;
-	/*[ENDIF] JAVA_SPEC_VERSION == 17 */
 
 	/*[PR CMVC 125822] Move RAM class fields onto the heap to fix hotswap crash */
 	private transient ProtectionDomain protectionDomain;
@@ -2418,13 +2414,13 @@ public int getModifiers() {
 	if (isArray()) {
 		rawModifiers &= Modifier.PUBLIC | Modifier.PRIVATE | Modifier.PROTECTED
 /*[IF INLINE-TYPES]*/
-				| AccessFlag.IDENTITY.mask()
+				| ACC_IDENTITY
 /*[ENDIF] INLINE-TYPES */
 				| Modifier.ABSTRACT | Modifier.FINAL;
 	} else {
 		rawModifiers &= Modifier.PUBLIC | Modifier.PRIVATE | Modifier.PROTECTED
 /*[IF INLINE-TYPES]*/
-				| AccessFlag.IDENTITY.mask()
+				| ACC_IDENTITY
 /*[ENDIF] INLINE-TYPES */
 				| Modifier.STATIC | Modifier.FINAL | Modifier.INTERFACE
 				| Modifier.ABSTRACT | SYNTHETIC | ENUM | ANNOTATION;
@@ -2842,13 +2838,6 @@ public native boolean isPrimitive();
  * @return	true if receiver is a value class type, and false otherwise.
  */
 public native boolean isValue();
-
-/**
- * Answers true if the receiver represents an identity class type.
- *
- * @return	true if receiver is an identity class, and false otherwise.
- */
-public native boolean isIdentity();
 /*[ENDIF] INLINE-TYPES */
 
 /**
@@ -3033,7 +3022,7 @@ public String toGenericString() {
 	 * Modifier.toString() is used later in this function which translates them to "synchronized" and "volatile",
 	 * which is incorrect. So remove these bits if they are set.
 	 */
-	modifiers &= ~(AccessFlag.IDENTITY.mask() | Modifier.STRICT);
+	modifiers &= ~(ACC_IDENTITY | Modifier.STRICT);
 /*[ENDIF] INLINE-TYPES */
 
 	// Build generic string
@@ -3217,11 +3206,21 @@ static Class<?> getPrimitiveClass(String name)
  * Assertion is enabled/disabled based on
  * classloader default, package or class default at runtime
  *
+/*[IF JAVA_SPEC_VERSION >= 28]
+ * Array types, primitive types, and void always have an
+ * assertion status of false.
+ *
+/*[ENDIF] JAVA_SPEC_VERSION >= 28
  * @since 1.4
  *
  * @return		the assertion status for this class
  */
 public boolean desiredAssertionStatus() {
+	/*[IF JAVA_SPEC_VERSION >= 28]*/
+	if (isPrimitive() || isArray()) {
+		return false;
+	}
+	/*[ENDIF] JAVA_SPEC_VERSION >= 28 */
 	ClassLoader cldr = getClassLoaderImpl();
 	if (cldr != null) {
 		/*[PR CMVC 80253] package assertion status not checked */
@@ -3577,7 +3576,7 @@ public <A extends Annotation> A[] getAnnotationsByType(Class<A> annotationClass)
 {
 	ArrayList<A> annotationsList = internalGetDeclaredAnnotationsByType(annotationClass);
 
-	if (annotationClass.isInheritedAnnotationType()) {
+	if (AnnotationType.getInstance(annotationClass).isInherited()) {
 		Class<?> sc = this;
 		while (0 == annotationsList.size()) {
 			sc = sc.getSuperclass();
@@ -3787,14 +3786,6 @@ private static Annotation[] getAnnotationsArrayFromValue(Annotation container, C
 	}
 }
 
-private boolean isInheritedAnnotationType() {
-	LinkedHashMap<Class<? extends Annotation>, Annotation> map = getAnnotationCache().directAnnotationMap;
-	if (map != null) {
-		return map.get(Inherited.class) != null;
-	}
-	return false;
-}
-
 private LinkedHashMap<Class<? extends Annotation>, Annotation> buildAnnotations(LinkedHashMap<Class<? extends Annotation>, Annotation> directAnnotationsMap) {
 	Class<?> superClass = getSuperclass();
 	if (superClass == null) {
@@ -3806,7 +3797,7 @@ private LinkedHashMap<Class<? extends Annotation>, Annotation> buildAnnotations(
 		for (Map.Entry<Class<? extends Annotation>, Annotation> entry : superAnnotations.entrySet()) {
 			Class<? extends Annotation> annotationType = entry.getKey();
 			// if the annotation is Inherited store the annotation
-			if (annotationType.isInheritedAnnotationType()) {
+			if (AnnotationType.getInstance(annotationType).isInherited()) {
 				if (annotationsMap == null) {
 					annotationsMap = new LinkedHashMap<>((superAnnotations.size() + (directAnnotationsMap != null ? directAnnotationsMap.size() : 0)) * 4 / 3);
 				}
@@ -6180,21 +6171,6 @@ public Class<?>[] getNestMembers()
 
 /*[IF JAVA_SPEC_VERSION >= 20]*/
 
-/*[IF INLINE-TYPES]*/
-	private static int getClassFileMajorVersion(int classFileVersion) {
-		return classFileVersion & 0xFFFF;
-	}
-
-	private static int getClassFileMinorVersion(int classFileVersion) {
-		return classFileVersion >>> 16;
-	}
-
-	private static boolean isValhallaPreviewClassFile(int classFileVersion) {
-		return (getClassFileMajorVersion(classFileVersion) >= CLASSFILE_MAJOR_VALHALLA)
-			&& (getClassFileMinorVersion(classFileVersion) == CLASSFILE_MINOR_PREVIEW);
-	}
-/*[ENDIF] INLINE-TYPES */
-
 	/**
 	 * For an array class, the PUBLIC, PRIVATE and PROTECTED access flags should be the
 	 * same as those of its component type, and the FINAL access flag should always be
@@ -6215,11 +6191,19 @@ public Class<?>[] getNestMembers()
 		 */
 		int maskedModifiers = rawModifiers;
 		AccessFlag.Location location = AccessFlag.Location.CLASS;
+/*[IF INLINE-TYPES]*/
+		final boolean previewEnabled = PreviewFeatures.isEnabled();
+/*[ENDIF] INLINE-TYPES */
+
 		if (isArrayClass) {
 			maskedModifiers &= Modifier.PUBLIC | Modifier.PRIVATE | Modifier.PROTECTED
 					| Modifier.ABSTRACT | Modifier.FINAL;
+/*[IF INLINE-TYPES]*/
+			maskedModifiers |= previewEnabled ? ACC_IDENTITY : 0;
+/*[ENDIF] INLINE-TYPES */
 			location = AccessFlag.Location.INNER_CLASS;
 		} else {
+			/* ACC_SUPER is reused for ACC_IDENTITY when Valhalla preview features are enabled. */
 			maskedModifiers &= Modifier.PUBLIC | Modifier.PRIVATE | Modifier.PROTECTED
 					| Modifier.STATIC | Modifier.FINAL | Modifier.INTERFACE
 					| Modifier.ABSTRACT | SYNTHETIC | ENUM | ANNOTATION
@@ -6229,17 +6213,13 @@ public Class<?>[] getNestMembers()
 			}
 		}
 
-		Set<AccessFlag> flags = AccessFlag.maskToAccessFlags(maskedModifiers, location);
 /*[IF INLINE-TYPES]*/
-		if (isValhallaPreviewClassFile(getClassFileVersion())) {
-			if (isArrayClass && (rawModifiers & AccessFlag.IDENTITY.mask()) != 0) {
-				flags = new HashSet<>(flags);
-				flags.add(AccessFlag.IDENTITY);
-				flags = Collections.unmodifiableSet(flags);
-			}
-		}
+		return previewEnabled
+				? PreviewAccessFlags.maskToAccessFlags(maskedModifiers, location)
+				: AccessFlag.maskToAccessFlags(maskedModifiers, location);
+/*[ELSE] INLINE-TYPES */
+		return AccessFlag.maskToAccessFlags(maskedModifiers, location);
 /*[ENDIF] INLINE-TYPES */
-		return flags;
 	}
 
 	/**
@@ -6322,4 +6302,12 @@ public Class<?>[] getNestMembers()
 	native int getClassFileAccessFlags();
 /*[ENDIF] JAVA_SPEC_VERSION >= 26 */
 
+/*[IF JAVA_SPEC_VERSION >= 28]*/
+	/**
+	 * Answers if this class or any of its superclasses has been redefined or retransformed.
+	 *
+	 * @return true if this class or any of its superclasses has been redefined or retransformed, false otherwise
+	 */
+	native boolean hasBeenRedefined();
+/*[ENDIF] JAVA_SPEC_VERSION >= 28 */
 }

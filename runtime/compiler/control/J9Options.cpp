@@ -18,6 +18,7 @@
  * [2] https://openjdk.org/legal/assembly-exception.html
  *
  * SPDX-License-Identifier: EPL-2.0 OR Apache-2.0 OR GPL-2.0-only WITH Classpath-exception-2.0 OR GPL-2.0-only WITH OpenJDK-assembly-exception-1.0
+ * Assisted-by: IBM Bob
  *******************************************************************************/
 
 #include "control/J9Options.hpp"
@@ -239,6 +240,8 @@ uint32_t J9::Options::_minDiskSpaceForDisclaimMB = 1024; // 1 GB
 int32_t J9::Options::_minTimeBetweenMemoryDisclaims = 5000; // ms (for non-SCC memory areas)
 int32_t J9::Options::_minTimeBetweenSCCDisclaims = 3000; // ms (for Shared Class Cache)
 uint32_t J9::Options::_maxDeviceLatencyForDisclaimUs = 1500; // us (disable disclaiming to slow devices)
+uint32_t J9::Options::_minAOTLoadsBetweenAOTCodeCacheDisclaims = 100;
+bool J9::Options::_enableDisclaimBecauseAllDisksSuitable = false;
 int32_t J9::Options::_mallocTrimPeriod = 0; // seconds; 0 means disabled
 
 int32_t J9::Options::_numFirstTimeCompilationsToExitIdleMode = 25; // Use a large number to disable the feature
@@ -338,6 +341,7 @@ bool J9::Options::_aggressiveLockReservation = false;
 bool J9::Options::_xrsSync = false;
 
 int32_t J9::Options::_jvmStarvationThreshold = 40; // 40% CPU utilization. Use 10 (or lower) to disable the feature
+int32_t J9::Options::_cpuStatsPrintInterval = 1000; // Write CPU stats to JIT verbose log every second
 
 void J9::Options::findExternalOptions(J9JavaVM *vm, bool consume)
 {
@@ -444,8 +448,10 @@ J9::ExternalOptionsMetadata J9::Options::_externalOptionsMetadata[J9::ExternalOp
     {                   "-XX:+TrackAOTDependencies",         EXACT_MATCH, -1,  true }, // = 77
     {                   "-XX:-TrackAOTDependencies",         EXACT_MATCH, -1,  true }, // = 78
     {               "-XX:+JITServerUseProfileCache",         EXACT_MATCH, -1,  true }, // = 79
-    {               "-XX:-JITServerUseProfileCache",         EXACT_MATCH, -1,  true }  // = 80
-    // TR_NumExternalOptions                                                              = 81
+    {               "-XX:-JITServerUseProfileCache",         EXACT_MATCH, -1,  true }, // = 80
+    {                         "-XX:+MemoryDisclaim",         EXACT_MATCH, -1,  true }, // = 81
+    {                         "-XX:-MemoryDisclaim",         EXACT_MATCH, -1,  true }  // = 82
+    // TR_NumExternalOptions                                                              = 83
 };
 
 //************************************************************************
@@ -477,12 +483,10 @@ const char *getLargePageTypeString(UDATA pageFlags)
         return "not used";
 }
 
-// Formats size to be in terms of X bytes to XX(K/M/G) for printing
+// Formats size of XX bytes to YY(K/M/G/T) for printing.
 void qualifiedSize(UDATA *byteSize, const char **qualifier)
 {
-    UDATA size;
-
-    size = *byteSize;
+    UDATA size = *byteSize;
     *qualifier = "";
     if (!(size % 1024)) {
         size /= 1024;
@@ -493,6 +497,10 @@ void qualifiedSize(UDATA *byteSize, const char **qualifier)
             if (size && !(size % 1024)) {
                 size /= 1024;
                 *qualifier = "G";
+                if (size && !(size % 1024)) {
+                    size /= 1024;
+                    *qualifier = "T";
+                }
             }
         }
     }
@@ -532,6 +540,34 @@ const char *J9::Options::limitOption(const char *option, void *base, TR::OptionT
     }
 }
 
+const char *J9::Options::excludeAndDontInlineOption(const char *option, void *base, TR::OptionTable *entry)
+{
+    // This option maps the input to both exclude= and dontInline= options.
+    // First, process as exclude option.
+    const char *result = J9::Options::limitOption(option, base, entry);
+    if (!result)
+        return NULL;
+
+    // Then, process as dontInline option using the same approach as setRegex.
+    TR::SimpleRegex *regex = TR::SimpleRegex::create(option);
+    if (!regex) {
+        J9JITConfig *jitConfig = (J9JITConfig *)base;
+        PORT_ACCESS_FROM_JAVAVM(jitConfig->javaVM);
+        j9tty_printf(PORTLIB, "<JIT: Bad regular expression for excludeAndDontInline at --> '%s'>\n", option);
+        return NULL;
+    }
+
+    // Set the dontInline regex using the setter method.
+    // We need to set it in the appropriate options object (JIT or AOT).
+    TR::Options *opts = (J9::Options::getJITCmdLineOptions() == NULL) ? TR::Options::getAOTCmdLineOptions()
+                                                                      : TR::Options::getJITCmdLineOptions();
+
+    if (opts)
+        opts->setDontInline(regex);
+
+    return result;
+}
+
 const char *J9::Options::limitfileOption(const char *option, void *base, TR::OptionTable *entry)
 {
     if (!J9::Options::getDebug() && !J9::Options::createDebug())
@@ -567,6 +603,20 @@ const char *J9::Options::inlinefileOption(const char *option, void *base, TR::Op
         // otherwise, we're processing JIT options
         return J9::Options::getDebug()->inlinefileOption(option, base, entry, TR::Options::getJITCmdLineOptions());
     }
+}
+
+void J9::Options::setTuneFootprintOptions(J9JITConfig *jitConfig)
+{
+    //  NOTE: More options will be added as more experiment are run
+
+    // set initial opt level to warm and
+    _initialOptLevel = TR_Hotness::warm;
+
+    // reduce the malloc-trim period
+    _mallocTrimPeriod = 1;
+
+    // Increase the frequency of SCC disclaim (every second)
+    _minTimeBetweenSCCDisclaims = 1000; // 3000 --> 1000 ms
 }
 
 struct vmX {
@@ -676,12 +726,11 @@ const char *Options::vmStateOption(const char *option, void *base, TR::OptionTab
                                 vmStateArray[index]._xname);
                     } else {
                         OMR::Optimizations opts = static_cast<OMR::Optimizations>((state & 0xFF00) >> 8);
-                        OMR::Optimizer::AnalysisPhases phase
-                            = static_cast<OMR::Optimizer::AnalysisPhases>(state & 0xFF);
+                        TR::Optimizer::AnalysisPhases phase = static_cast<TR::Optimizer::AnalysisPhases>(state & 0xFF);
 
                         if (opts < OMR::numOpts) {
                             j9tty_printf(PORTLIB, "vmState [0x%x]: {%s} {%s} {%s}\n", state, vmStateArray[index]._xname,
-                                OMR::Optimizer::getOptimizationName(opts), OMR::Optimizer::getAnalysisPhaseName(phase));
+                                TR::Optimizer::getOptimizationName(opts), TR::Optimizer::getAnalysisPhaseName(phase));
                         } else
                             j9tty_printf(PORTLIB, "vmState [0x%x]: {%s} {Illegal optimization number}\n", state,
                                 vmStateArray[index]._xname);
@@ -931,6 +980,8 @@ TR::OptionTable OMR::Options::_feOptions[] = {
     { "cpuEntitlementForConservativeScorching=", "M<nnn>\tPercentage. 200 means two full cpus",
      TR::Options::setStaticNumeric, (intptr_t)&TR::Options::_cpuEntitlementForConservativeScorching, 0, "F%d",
      NOT_IN_SUBSET },
+    { "cpuStatsPrintInterval=", "M<nnn>\tInterval in milliseconds at which cpu stats are printed",
+     TR::Options::setStaticNumeric, (intptr_t)&TR::Options::_cpuStatsPrintInterval, 0, "F%d", NOT_IN_SUBSET },
     { "cpuUtilThresholdForStarvation=", "M<nnn>\tThreshold for deciding that a comp thread is not starved",
      TR::Options::setStaticNumeric, (intptr_t)&TR::Options::_cpuUtilThresholdForStarvation, 0, "F%d",
      NOT_IN_SUBSET },
@@ -951,6 +1002,8 @@ TR::OptionTable OMR::Options::_feOptions[] = {
     { "dltPostponeThreshold=", "M<nnn>\tNumber of dlt attempts inv. count for a method is seen not advancing",
      TR::Options::setStaticNumeric, (intptr_t)&TR::Options::_dltPostponeThreshold, 0, "F%d", NOT_IN_SUBSET },
     { "exclude=", "D<xxx>\tdo not compile methods beginning with xxx", TR::Options::limitOption, 1, 0, "P%s" },
+    { "excludeAndDontInline=", "D<xxx>\tdo not compile or inline methods beginning with xxx",
+     TR::Options::excludeAndDontInlineOption, 1, 0, "P%s" },
     { "expensiveCompWeight=", "M<nnn>\tweight of a comp request to be considered expensive",
      TR::Options::setStaticNumeric, (intptr_t)&TR::Options::_expensiveCompWeight, 0, "F%d", NOT_IN_SUBSET },
     { "experimentalClassLoadPhaseInterval=", "O<nnn>\tnumber of sampling ticks to stay in a class load phase",
@@ -1155,6 +1208,10 @@ TR::OptionTable OMR::Options::_feOptions[] = {
      NOT_IN_SUBSET },
     { "maxOnsiteCacheSlotForInstanceOf=", "R<nnn>\tnumber of onsite cache slots for instanceOf",
      TR::Options::setStaticNumeric, (intptr_t)&TR::Options::_maxOnsiteCacheSlotForInstanceOf, 0, "F%d",
+     NOT_IN_SUBSET },
+    { "minAOTLoadsBetweenAOTCodeCacheDisclaims=",
+     "M<nnn>\tIf at least this many AOT loads have happened since the previous AOT Code Cache disclaim, then the "
+        "time between AOT Code Cache Disclaims is reduced. Only applicable when enableAOTCodeCacheDisclaiming is set", TR::Options::setStaticNumeric, (intptr_t)&TR::Options::_minAOTLoadsBetweenAOTCodeCacheDisclaims, 100, "F%d",
      NOT_IN_SUBSET },
     { "minDiskSpaceForDisclaim=", "M<nnn>\tMinimum available disk space (MB) needed to enable memory disclaim",
      TR::Options::setStaticNumeric, (intptr_t)&TR::Options::_minDiskSpaceForDisclaimMB, 1024, "F%d", NOT_IN_SUBSET },
@@ -1368,11 +1425,9 @@ bool J9::Options::showPID()
 {
     static bool showedAlready = false;
 
-    if (!showedAlready) {
-        if (TR::Options::getVerboseOption(TR_VerboseMMap)) {
-            showedAlready = true;
-            return true;
-        }
+    if (!showedAlready && TR::Options::isAnyVerboseOptionSet(TR_VerboseMMap, TR_VerboseCPUStats)) {
+        showedAlready = true;
+        return true;
     }
     return false;
 }
@@ -1642,8 +1697,8 @@ void J9::Options::preProcessMode(J9JavaVM *vm, J9JITConfig *jitConfig)
         // Start with a default level and override as needed
         _aggressivenessLevel = TR::Options::TR_AggresivenessLevel::DEFAULT;
 
-        // -Xquickstart/-Xtune:quickstart, -Xtune:virtualized and -Xtune:throughput are mutually exclusive
-        // This is ensured by VM option processing
+        // -Xquickstart/-Xtune:quickstart, -Xtune:virtualized, -Xtune:throughput, -Xtune:footprint are mutually
+        // exclusive. This is ensured by VM option processing
         if (J9_ARE_ANY_BITS_SET(jitConfig->runtimeFlags, J9JIT_QUICKSTART)) {
             _aggressivenessLevel = TR::Options::TR_AggresivenessLevel::QUICKSTART;
         } else if (J9_ARE_ANY_BITS_SET(vm->extendedRuntimeFlags2, J9_EXTENDED_RUNTIME2_TUNE_THROUGHPUT)) {
@@ -2064,7 +2119,7 @@ bool J9::Options::preProcessCodeCacheXlpCodeCache(J9JavaVM *vm, J9JITConfig *jit
                 UDATA oldSize = requestedLargeCodePageSize;
                 UDATA newSize = largePageSize;
 
-                // Convert size to K,M,G qualifiers.
+                // Convert size to K,M,G,T qualifiers.
                 qualifiedSize(&oldSize, &oldQualifier);
                 qualifiedSize(&newSize, &newQualifier);
 
@@ -2567,9 +2622,13 @@ bool J9::Options::fePreProcess(void *base)
         }
     }
 
+    if (vm->runtimeFlags & J9_RUNTIME_TUNE_FOOTPRINT)
+        setTuneFootprintOptions(jitConfig);
+
 #if defined(LINUX) && defined(J9VM_OPT_SHARED_CLASSES)
     // Enable SCC disclaiming by default
     self()->setOption(TR_EnableSharedCacheDisclaiming);
+
 #if defined(J9VM_OPT_CRIU_SUPPORT)
     // For CRIU we disclaim more aggressively
     if (vm->internalVMFunctions->isCRaCorCRIUSupportEnabled(vm))
@@ -2728,11 +2787,16 @@ bool J9::Options::fePreProcess(void *base)
     // Forcing inlining of unrecognized intrinsics needs more performance investigation
     self()->setOption(TR_DisableInliningUnrecognizedIntrinsics);
 
-    // Memory disclaiming is available only on Linux
-    if (!TR::Compiler->target.isLinux()) {
+    int32_t xxPlusMemoryDisclaim = J9::Options::getExternalOptionIndex(J9::ExternalOptions::XXplusMemoryDisclaim);
+    int32_t xxMinusMemoryDisclaim = J9::Options::getExternalOptionIndex(J9::ExternalOptions::XXminusMemoryDisclaim);
+
+    // Memory disclaiming is available only on Linux or if memory disclaiming isn't disabled
+    if (!TR::Compiler->target.isLinux() || xxMinusMemoryDisclaim > xxPlusMemoryDisclaim) {
         self()->setOption(TR_DisableDataCacheDisclaiming);
         self()->setOption(TR_DisableIProfilerDataDisclaiming);
+        self()->setOption(TR_DisableRuntimeAssumptionDataDisclaiming);
         self()->setOption(TR_EnableCodeCacheDisclaiming, false);
+        self()->setOption(TR_DisableAOTCodeCacheDisclaiming);
         self()->setOption(TR_EnableSharedCacheDisclaiming, false);
     }
 
@@ -2890,7 +2954,9 @@ bool J9::Options::fePostProcessJIT(void *base)
     }
 
     if (!self()->getOption(TR_DisableDataCacheDisclaiming) || !self()->getOption(TR_DisableIProfilerDataDisclaiming)
-        || self()->getOption(TR_EnableCodeCacheDisclaiming) || self()->getOption(TR_EnableSharedCacheDisclaiming)) {
+        || !self()->getOption(TR_DisableRuntimeAssumptionDataDisclaiming)
+        || self()->getOption(TR_EnableCodeCacheDisclaiming) || !self()->getOption(TR_DisableAOTCodeCacheDisclaiming)
+        || self()->getOption(TR_EnableSharedCacheDisclaiming)) {
         // Check requirements for memory disclaiming (Linux kernel and default page size)
         TR::Options::disableMemoryDisclaimIfNeeded(jitConfig);
     }
@@ -2899,8 +2965,9 @@ bool J9::Options::fePostProcessJIT(void *base)
     int32_t argIndex = J9::Options::getExternalOptionIndex(J9::ExternalOptions::Xcodecache);
 
     if (argIndex >= 0) {
-        if (jitConfig->codeCacheKB < 4 * 1024 * 1024)
+        if (jitConfig->codeCacheKB < 4 * 1024 * 1024) {
             self()->setOption(TR_EnableCodeCacheDisclaiming, false);
+        }
     } else if (TR::Compiler->target.isLinux() && self()->getOption(TR_EnableCodeCacheDisclaiming)) {
         jitConfig->codeCacheKB *= 2;
     }
@@ -2926,8 +2993,18 @@ static bool analyzeDiskCharacteristicsForDisclaiming(OMRBlockDeviceStats &diskSt
     if (diskStats.wrIos > 0 && diskStats.wrTicksMs == 0)
         return false;
 
-    double latencyMs = static_cast<double>(diskStats.rdTicksMs + diskStats.wrTicksMs)
-        / static_cast<double>(diskStats.rdIos + diskStats.wrIos);
+    // Calculate weighted latency, giving more importance to reads since we must wait for them to complete
+    // before continuing execution, whereas writes can be buffered/asynchronous.
+    // Using the following read-to-write weight ratio based on the observation that read latency is more critical.
+    const double readWeight = 3.0;
+    const double writeWeight = 1.0;
+
+    double weightedReadTime = readWeight * static_cast<double>(diskStats.rdTicksMs);
+    double weightedWriteTime = writeWeight * static_cast<double>(diskStats.wrTicksMs);
+    double weightedReadOps = readWeight * static_cast<double>(diskStats.rdIos);
+    double weightedWriteOps = writeWeight * static_cast<double>(diskStats.wrIos);
+
+    double latencyMs = (weightedReadTime + weightedWriteTime) / (weightedReadOps + weightedWriteOps);
     return latencyMs * 1000.0 <= TR::Options::_maxDeviceLatencyForDisclaimUs;
 }
 
@@ -3028,6 +3105,40 @@ bool J9::Options::disableMemoryDisclaimIfNeeded(J9JITConfig *jitConfig)
         bool diskSuitableForDisclaiming = device != NULL && omrsysinfo_get_block_device_stats(device, &deviceStats) == 0
             && analyzeDiskCharacteristicsForDisclaiming(deviceStats, recommendedIntervalMs);
 
+        // If we couldn't map the disclaim directory or swap area to a device, it could be because we're on
+        // a filesystem that obscures that info (e.g. overlayfs, common in containers).
+        // In such cases we can look at all the block devices on the system and if none appears slow
+        // we can enable disclaiming without needing to know where individual files might reside.
+        if (device == NULL) {
+            OMRDiskStatsEntry *diskStats = NULL;
+            uintptr_t numEntries = 0;
+            if (omrsysinfo_get_all_diskstats(&diskStats, &numEntries) == 0) {
+                diskSuitableForDisclaiming = true;
+                for (uintptr_t i = 0; i < numEntries && diskSuitableForDisclaiming; i++) {
+                    // Skip devices that don't have any recorded reads/writes.
+                    // That should be extremely unlikely if we found the device from the swap or disclaim directory, but
+                    // if we're looking at all devices we could find loopback devices, seemingly unused devices, and so
+                    // on.
+                    if (diskStats[i].stats.rdIos == 0 && diskStats[i].stats.wrIos == 0)
+                        continue;
+                    // Sometimes shortly after boot the kernel will record some small number of read IOs but no
+                    // read ticks; ignore these devices.
+                    if (diskStats[i].stats.rdIos > 0 && diskStats[i].stats.rdTicksMs == 0)
+                        continue;
+                    diskSuitableForDisclaiming
+                        = analyzeDiskCharacteristicsForDisclaiming(diskStats[i].stats, recommendedIntervalMs);
+                }
+                // shouldDisableMemoryDisclaim is set above based on kernel version, page size, and so on,
+                // and checked below to determine if we should disable SCC disclaiming. If we end up on this path
+                // and we know that there are no suitable devices for disclaiming, we set shouldDisableMemoryDisclaim
+                // to disable SCC disclaiming now, since we don't want to check all disks again later.
+                if (!diskSuitableForDisclaiming)
+                    shouldDisableMemoryDisclaim = true;
+                else
+                    J9::Options::_enableDisclaimBecauseAllDisksSuitable = true;
+            }
+        }
+
         if (TR::Options::getVerboseOption(TR_VerbosePerformance)) {
             if (!diskSuitableForDisclaiming) {
                 TR_VerboseLog::writeLineLocked(TR_Vlog_PERF,
@@ -3054,7 +3165,9 @@ bool J9::Options::disableMemoryDisclaimIfNeeded(J9JITConfig *jitConfig)
     if (!compInfo->canDisclaimOnSwap() && !compInfo->canDisclaimOnFile()) {
         TR::Options::getCmdLineOptions()->setOption(TR_DisableDataCacheDisclaiming);
         TR::Options::getCmdLineOptions()->setOption(TR_DisableIProfilerDataDisclaiming);
+        TR::Options::getCmdLineOptions()->setOption(TR_DisableRuntimeAssumptionDataDisclaiming);
         TR::Options::getCmdLineOptions()->setOption(TR_EnableCodeCacheDisclaiming, false);
+        TR::Options::getCmdLineOptions()->setOption(TR_DisableAOTCodeCacheDisclaiming);
         if (TR::Options::getVerboseOption(TR_VerbosePerformance)) {
             TR_VerboseLog::writeLineLocked(TR_Vlog_PERF,
                 "WARNING: Disclaim feature disabled because swap and %s are not suitable", disclaimDir);
@@ -3071,74 +3184,100 @@ bool J9::Options::disableMemoryDisclaimIfNeeded(J9JITConfig *jitConfig)
     // SCC disclaiming does not need swap or additional files
     // For the SCC the current decision is made based on kernel version and page size.
     // Later we'll make a decision based on disk performance, similar to what was done for the private memory areas
-    // above.
+    // above, unless we could not map files to devices and instead had to check all disk devices.
+    // If we checked all disk devices and did not find a suitable one, shouldDisableMemoryDisclaim should be true
+    // and we should disable SCC disclaim now because there is no point in repeating the same checks again later.
     if (shouldDisableMemoryDisclaim) {
         TR::Options::getCmdLineOptions()->setOption(TR_EnableSharedCacheDisclaiming, false);
     }
+    J9JITMemDisclaimInfo &info = jitConfig->memDisclaimInfo;
+    info.dataCacheDisclaimEnabled
+        = TR::Options::getCmdLineOptions()->getOption(TR_DisableDataCacheDisclaiming) ? FALSE : TRUE;
+    info.iProfilerDisclaimEnabled
+        = TR::Options::getCmdLineOptions()->getOption(TR_DisableIProfilerDataDisclaiming) ? FALSE : TRUE;
+    info.runtimeAssumptionDisclaimEnabled
+        = TR::Options::getCmdLineOptions()->getOption(TR_DisableRuntimeAssumptionDataDisclaiming) ? FALSE : TRUE;
+    info.codeCacheDisclaimEnabled
+        = TR::Options::getCmdLineOptions()->getOption(TR_EnableCodeCacheDisclaiming) ? TRUE : FALSE;
+    info.AOTCodeCacheDisclaimEnabled
+        = TR::Options::getCmdLineOptions()->getOption(TR_DisableAOTCodeCacheDisclaiming) ? FALSE : TRUE;
+    info.disclaimOnSwap = compInfo->canDisclaimOnSwap() ? TRUE : FALSE;
+    info.disclaimOnFile = compInfo->canDisclaimOnFile() ? TRUE : FALSE;
+    info.disclaimDir = compInfo->canDisclaimOnFile() ? disclaimDir : NULL;
     return shouldDisableMemoryDisclaim;
-#else /* if defined(LINUX) */
+#else /* defined(LINUX) */
     TR::Options::getCmdLineOptions()->setOption(TR_DisableDataCacheDisclaiming);
     TR::Options::getCmdLineOptions()->setOption(TR_DisableIProfilerDataDisclaiming);
+    TR::Options::getCmdLineOptions()->setOption(TR_DisableRuntimeAssumptionDataDisclaiming);
     TR::Options::getCmdLineOptions()->setOption(TR_EnableCodeCacheDisclaiming, false);
     TR::Options::getCmdLineOptions()->setOption(TR_EnableSharedCacheDisclaiming, false);
+    TR::Options::getCmdLineOptions()->setOption(TR_DisableAOTCodeCacheDisclaiming);
     return true;
-#endif
+#endif /* defined(LINUX) */
 }
 
 bool J9::Options::disableSCCDisclaimIfNeeded(J9JITConfig *jitConfig)
 {
     // Disable SCC disclaiming unless the following code runs successfully and decides otherwise.
-    bool shouldDisableMemoryDisclaim = true;
+    bool shouldDisableSCCDisclaim = true;
 #if defined(LINUX) && defined(J9VM_OPT_SHARED_CLASSES)
     // Make a decision for the SCC, which has a permanent backing file that may be on a different device from other
     // memory areas.
     //
     if (TR::Options::getCmdLineOptions()->getOption(TR_EnableSharedCacheDisclaiming)) {
-        J9JavaVM *javaVM = jitConfig->javaVM;
-        PORT_ACCESS_FROM_JAVAVM(javaVM); // for j9vmem_supported_page_sizes
-        OMRPORT_ACCESS_FROM_J9PORT(javaVM->portLibrary); // for omrsysinfo_os_kernel_info
+        // If we've already checked all disks and all are suitable, we don't need to do any checks for the SCC here.
+        if (J9::Options::_enableDisclaimBecauseAllDisksSuitable) {
+            shouldDisableSCCDisclaim = false;
+        } else {
+            J9JavaVM *javaVM = jitConfig->javaVM;
+            PORT_ACCESS_FROM_JAVAVM(javaVM);
+            OMRPORT_ACCESS_FROM_J9PORT(javaVM->portLibrary);
 
-        if (javaVM->sharedClassConfig != NULL && javaVM->sharedClassConfig->getJavacoreData != NULL) {
-            J9SharedClassJavacoreDataDescriptor javacoreData;
-            memset(&javacoreData, 0, sizeof(J9SharedClassJavacoreDataDescriptor));
+            if (javaVM->sharedClassConfig != NULL && javaVM->sharedClassConfig->getJavacoreData != NULL) {
+                J9SharedClassJavacoreDataDescriptor javacoreData;
+                memset(&javacoreData, 0, sizeof(J9SharedClassJavacoreDataDescriptor));
 
-            if (javaVM->sharedClassConfig->getJavacoreData(javaVM, &javacoreData)) {
-                // cacheDir contains the full path of the base layer SCC file, despite the name.
-                char *sccDevice = omrsysinfo_get_block_device_for_path(javacoreData.cacheDir);
-                OMRBlockDeviceStats deviceStats;
-                int32_t recommendedIntervalMs = J9::Options::_minTimeBetweenSCCDisclaims;
-                bool diskSuitableForDisclaiming = sccDevice != NULL
-                    && omrsysinfo_get_block_device_stats(sccDevice, &deviceStats) == 0
-                    && analyzeDiskCharacteristicsForDisclaiming(deviceStats, recommendedIntervalMs);
+                if (javaVM->sharedClassConfig->getJavacoreData(javaVM, &javacoreData)) {
+                    // cacheDir contains the full path of the base layer SCC file, despite the name.
+                    char *sccDevice = omrsysinfo_get_block_device_for_path(javacoreData.cacheDir);
+                    OMRBlockDeviceStats deviceStats;
+                    int32_t recommendedIntervalMs = J9::Options::_minTimeBetweenSCCDisclaims;
+                    bool diskSuitableForDisclaiming = sccDevice != NULL
+                        && omrsysinfo_get_block_device_stats(sccDevice, &deviceStats) == 0
+                        && analyzeDiskCharacteristicsForDisclaiming(deviceStats, recommendedIntervalMs);
 
-                if (TR::Options::getVerboseOption(TR_VerbosePerformance)) {
-                    if (!diskSuitableForDisclaiming) {
-                        TR_VerboseLog::writeLineLocked(TR_Vlog_PERF,
-                            "WARNING: Disclaim for SCC disabled based on disk characteristics analysis");
-                    } else if (J9::Options::_minTimeBetweenSCCDisclaims != recommendedIntervalMs) {
-                        TR_VerboseLog::writeLineLocked(TR_Vlog_PERF,
-                            "Disclaim interval for SCC adjusted from %d to %d ms based on disk characteristics",
-                            J9::Options::_minTimeBetweenSCCDisclaims, recommendedIntervalMs);
+                    if (TR::Options::getVerboseOption(TR_VerbosePerformance)) {
+                        if (!diskSuitableForDisclaiming) {
+                            TR_VerboseLog::writeLineLocked(TR_Vlog_PERF,
+                                "WARNING: Disclaim for SCC disabled based on disk characteristics analysis");
+                        } else if (J9::Options::_minTimeBetweenSCCDisclaims != recommendedIntervalMs) {
+                            TR_VerboseLog::writeLineLocked(TR_Vlog_PERF,
+                                "Disclaim interval for SCC adjusted from %d to %d ms based on disk characteristics",
+                                J9::Options::_minTimeBetweenSCCDisclaims, recommendedIntervalMs);
+                        }
                     }
-                }
 
-                if (diskSuitableForDisclaiming) {
-                    shouldDisableMemoryDisclaim = false;
-                    J9::Options::_minTimeBetweenSCCDisclaims = recommendedIntervalMs;
-                }
+                    if (diskSuitableForDisclaiming) {
+                        shouldDisableSCCDisclaim = false;
+                        J9::Options::_minTimeBetweenSCCDisclaims = recommendedIntervalMs;
+                    }
 
-                if (sccDevice) {
-                    j9mem_free_memory(sccDevice);
+                    if (sccDevice) {
+                        j9mem_free_memory(sccDevice);
+                    }
+                    jitConfig->memDisclaimInfo.sccDisclaimDir = shouldDisableSCCDisclaim ? NULL : javacoreData.cacheDir;
                 }
             }
         }
 
-        if (shouldDisableMemoryDisclaim) {
+        if (shouldDisableSCCDisclaim) {
             TR::Options::getCmdLineOptions()->setOption(TR_EnableSharedCacheDisclaiming, false);
         }
     }
-#endif // if defined(LINUX) && defined(J9VM_OPT_SHARED_CLASSES)
-    return shouldDisableMemoryDisclaim;
+    jitConfig->memDisclaimInfo.sccDisclaimEnabled
+        = TR::Options::getCmdLineOptions()->getOption(TR_EnableSharedCacheDisclaiming) ? TRUE : FALSE;
+#endif // defined(LINUX) && defined(J9VM_OPT_SHARED_CLASSES)
+    return shouldDisableSCCDisclaim;
 }
 
 bool J9::Options::fePostProcessAOT(void *base)

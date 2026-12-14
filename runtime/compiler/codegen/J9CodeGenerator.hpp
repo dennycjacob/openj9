@@ -121,6 +121,20 @@ public:
 
     /**
      * \brief
+     *    Goes through all nopable virtual guards in this method and inserts
+     *    calls to recompile the method due to a phase change, placed before the
+     *    virtual call tree for each guard node. At runtime, if a nopable virtual
+     *    guard has been patched and we are taking the slow path to call the virtual
+     *    method instead of executing the optimized inlined code, the inserted call
+     *    will trigger recompilation and attribute it to the phase change event.
+     *    This should only be done at very high optimization levels, as the
+     *    performance cost of patching nopable guards in such a compilation is
+     *    significant.
+     */
+    void insertRecompDueToPhaseChangeCode();
+
+    /**
+     * \brief
      *      This query is used by both fixUpProfiledInterfaceGuardTest (a codegen level optimization) and virtual guard
      * evaluators to decide whether a NOP guard should be generated. It's used on all platforms and compilation phases
      * so that the decision of generating VG NOPs is made in a consistent way.
@@ -137,6 +151,13 @@ public:
         TR::list<TR::Block *> *newBlocks, TR_ScratchList<TR::Node> *fsdStores);
 
     TR::Linkage *createLinkageForCompilation();
+
+    /**
+     * @brief Answers whether Unsafe.setMemory transformation to arrayset is supported.
+     *
+     * @return : true if the transformation is supported; false otherwise.
+     */
+    bool canTransformUnsafeSetMemory() { return false; }
 
     bool enableAESInHardwareTransformations() { return false; }
 
@@ -547,6 +568,24 @@ public:
     void setSupportsInlineStringLatin1Inflate() { _j9Flags.set(SupportsInlineStringLatin1Inflate); }
 
     /** \brief
+     *    Determines whether the code generator supports inlining of java/lang/StringUTF16.compress
+     *
+     *    For JDK8, this does nothing since StringUTF16 does not exist.
+     *    For JDK9-26, this tests support for java/lang/StringUTF16.compress([CI[BII)I
+     *    For JDK27+, this tests support for java/lang/StringUTF16.compress0([CI[BII)I
+     */
+    bool getSupportsInlineStringUTF16Compress() { return _j9Flags.testAny(SupportsInlineStringUTF16Compress); }
+
+    /** \brief
+     *    The code generator supports inlining of java/lang/StringUTF16.compress
+     *
+     *    For JDK8, this does nothing since StringUTF16 does not exist.
+     *    For JDK9-26, this sets support for java/lang/StringUTF16.compress([CI[BII)I
+     *    For JDK27+, this sets support for java/lang/StringUTF16.compress0([CI[BII)I
+     */
+    void setSupportsInlineStringUTF16Compress() { _j9Flags.set(SupportsInlineStringUTF16Compress); }
+
+    /** \brief
      *    Determines whether the code generator supports inlining of java_util_concurrent_ConcurrentLinkedQueue_tm*
      *    methods
      */
@@ -631,6 +670,26 @@ public:
      *    The code generator supports inlining of jdk/internal/misc/Unsafe.CompareAndExchange[Object|Reference|Int|Long]
      */
     void setSupportsInlineUnsafeCompareAndExchange() { _j9Flags.set(SupportsInlineUnsafeCompareAndExchange); }
+
+    /** \brief
+     *    Determines whether the code generator supports inlining of java/lang/Integer.compareUnsigned()
+     */
+    bool getSupportsInlineIntegerCompareUnsigned() { return _j9Flags.testAny(SupportsInlineIntegerCompareUnsigned); }
+
+    /** \brief
+     *    Determines whether the code generator supports inlining of java/lang/Long.compareUnsigned()
+     */
+    bool getSupportsInlineLongCompareUnsigned() { return _j9Flags.testAny(SupportsInlineLongCompareUnsigned); }
+
+    /** \brief
+     *    The code generator supports inlining of java/lang/Integer.compareUnsigned()
+     */
+    void setSupportsInlineIntegerCompareUnsigned() { _j9Flags.set(SupportsInlineIntegerCompareUnsigned); }
+
+    /** \brief
+     *    The code generator supports inlining of java/lang/Long.compareUnsigned()
+     */
+    void setSupportsInlineLongCompareUnsigned() { _j9Flags.set(SupportsInlineLongCompareUnsigned); }
 
     /**
      * \brief
@@ -827,27 +886,32 @@ private:
 
     enum // Flags
     {
-        HasFixedFrameC_CallingConvention = 0x00000001,
-        SupportsMaxPrecisionMilliTime = 0x00000002,
-        SupportsInlineStringCaseConversion = 0x00000004, /*! codegen inlining of Java string case conversion */
-        SupportsInlineStringIndexOf = 0x00000008, /*! codegen inlining of Java string index of */
-        SupportsInlineStringHashCode = 0x00000010, /*! codegen inlining of Java string hash code */
-        SupportsInlineConcurrentLinkedQueue = 0x00000020,
+        // clang-format off
+        HasFixedFrameC_CallingConvention          = 0x00000001,
+        SupportsMaxPrecisionMilliTime             = 0x00000002,
+        SupportsInlineStringCaseConversion        = 0x00000004, /*! codegen inlining of Java string case conversion */
+        SupportsInlineStringIndexOf               = 0x00000008, /*! codegen inlining of Java string index of */
+        SupportsInlineStringHashCode              = 0x00000010, /*! codegen inlining of Java string hash code */
+        SupportsInlineConcurrentLinkedQueue       = 0x00000020,
         SupportsBigDecimalLongLookasideVersioning = 0x00000040,
-        SupportsInlineStringLatin1Inflate = 0x00000080, /*! codegen inlining of Java StringLatin1.inflate */
-        SupportsIntegerStringSize = 0x00000100,
-        SupportsIntegerToChars = 0x00000200,
-        SupportsInlineEncodeASCII = 0x00000400,
-        SavesNonVolatileGPRsForGC = 0x00000800,
-        SupportsInlineVectorizedMismatch = 0x00001000,
-        SupportsInlineVectorizedHashCode = 0x00002000,
-        SupportsInlineStringCodingHasNegatives = 0x00004000,
-        SupportsInlineStringCodingCountPositives = 0x00008000,
-        SupportsInlineMath_MaxMin_FD = 0x00010000,
-        SupportsInlineUnsafeCompareAndSet = 0x00020000,
-        SupportsInlineUnsafeCompareAndExchange = 0x00040000,
-        SupportsInlineStringIndexOfString = 0x00080000, /*! codegen inlining of Java string index of string */
-        SupportsInlineDecodeToLatin1Impl = 0x00100000,
+        SupportsInlineStringLatin1Inflate         = 0x00000080, /*! codegen inlining of Java StringLatin1.inflate */
+        SupportsIntegerStringSize                 = 0x00000100,
+        SupportsIntegerToChars                    = 0x00000200,
+        SupportsInlineEncodeASCII                 = 0x00000400,
+        SavesNonVolatileGPRsForGC                 = 0x00000800,
+        SupportsInlineVectorizedMismatch          = 0x00001000,
+        SupportsInlineVectorizedHashCode          = 0x00002000,
+        SupportsInlineStringCodingHasNegatives    = 0x00004000,
+        SupportsInlineStringCodingCountPositives  = 0x00008000,
+        SupportsInlineMath_MaxMin_FD              = 0x00010000,
+        SupportsInlineUnsafeCompareAndSet         = 0x00020000,
+        SupportsInlineUnsafeCompareAndExchange    = 0x00040000,
+        SupportsInlineStringIndexOfString         = 0x00080000, /*! codegen inlining of Java string index of string */
+        SupportsInlineDecodeToLatin1Impl          = 0x00100000,
+        SupportsInlineIntegerCompareUnsigned      = 0x00200000,
+        SupportsInlineLongCompareUnsigned         = 0x00400000,
+        SupportsInlineStringUTF16Compress         = 0x00800000,
+        // clang-format on
     };
 
     flags32_t _j9Flags;

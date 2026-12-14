@@ -577,16 +577,16 @@ void TR::CRRuntime::resetStartTime()
 
     if (TR::Options::isAnyVerboseOptionSet())
         TR_VerboseLog::writeLineLocked(TR_Vlog_CHECKPOINT_RESTORE,
-            "Start and elapsed time: startTime=%6u, elapsedTime=%6u", (uint32_t)persistentInfo->getStartTime(),
-            (uint32_t)persistentInfo->getElapsedTime());
+            "Start and elapsed time: startTime=%6llu, elapsedTime=%6llu",
+            (unsigned long long)persistentInfo->getStartTime(), (unsigned long long)persistentInfo->getElapsedTime());
 
     uint64_t crtTime = j9time_current_time_millis() - persistentInfo->getElapsedTime();
     persistentInfo->setStartTime(crtTime);
 
     if (TR::Options::isAnyVerboseOptionSet())
         TR_VerboseLog::writeLineLocked(TR_Vlog_CHECKPOINT_RESTORE,
-            "Reset start and elapsed time: startTime=%6u, elapsedTime=%6u", (uint32_t)persistentInfo->getStartTime(),
-            (uint32_t)persistentInfo->getElapsedTime());
+            "Reset start and elapsed time: startTime=%6llu, elapsedTime=%6llu",
+            (unsigned long long)persistentInfo->getStartTime(), (unsigned long long)persistentInfo->getElapsedTime());
 
     _restoreTime = persistentInfo->getElapsedTime();
 }
@@ -689,10 +689,15 @@ void TR::CRRuntime::prepareForCheckpoint()
 #endif
 
         // Make sure the limit for the ghost files is at least as big as the data cache size
-        if (!TR::Options::getCmdLineOptions()->getOption(TR_DisableDataCacheDisclaiming)
-            || TR::Options::getCmdLineOptions()->getOption(TR_EnableCodeCacheDisclaiming)) {
-            U_32 ghostFileLimit
-                = std::max(vm->jitConfig->dataCacheKB, vm->jitConfig->codeCacheTotalKB) * 1024; // convert to bytes
+        U_32 ghostFileLimit = 0;
+        if (!TR::Options::getCmdLineOptions()->getOption(TR_DisableDataCacheDisclaiming)) {
+            ghostFileLimit = std::max(ghostFileLimit, (U_32)vm->jitConfig->dataCacheKB * 1024);
+        }
+        if (TR::Options::getCmdLineOptions()->getOption(TR_EnableCodeCacheDisclaiming)
+            || !TR::Options::getCmdLineOptions()->getOption(TR_DisableAOTCodeCacheDisclaiming)) {
+            ghostFileLimit = std::max(ghostFileLimit, (U_32)vm->jitConfig->codeCacheKB * 1024);
+        }
+        if (ghostFileLimit) {
             vm->internalVMFunctions->setRequiredGhostFileLimit(vmThread, ghostFileLimit);
         }
 

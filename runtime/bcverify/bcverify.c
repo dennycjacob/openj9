@@ -86,14 +86,15 @@ static void bcvHookClassesUnload (J9HookInterface** hook, UDATA eventNum, void* 
 static void printMethod (J9BytecodeVerificationData * verifyData);
 static IDATA simulateStack (J9BytecodeVerificationData * verifyData);
 
-static IDATA parseOptions (J9JavaVM *vm, char *optionValues, const char **errorString);
-static IDATA setVerifyState ( J9JavaVM *vm, char *option, const char **errorString );
+static IDATA parseOptions(J9JavaVM *vm, const char *optionValues, const char **errorString);
+static IDATA setVerifyState(J9JavaVM *vm, const char *option, const char **errorString );
 
 #if defined(J9VM_OPT_VALHALLA_STRICT_FIELDS)
 static UDATA strictFieldHashFn(void *key, void *userData);
 static UDATA strictFieldHashEqualFn(void *leftKey, void *rightKey, void *userData);
 static UDATA earlyLarvalFrameHashFn(void *key, void *userData);
 static UDATA earlyLarvalFrameEqualFn(void *leftKey, void *rightKey, void *userData);
+static IDATA validateEarlyLarvalUninitializedThis(J9BytecodeVerificationData *verifyData);
 #endif /* defined(J9VM_OPT_VALHALLA_STRICT_FIELDS) */
 
 /**
@@ -122,12 +123,23 @@ setInitializedThisStatus(J9BytecodeVerificationData *verifyData)
 			 * which means 'Locals' starts from 0 to stackBaseIndex while 'Stacks' starts from stackBaseIndex
 			 * to stackTopIndex.
 			 *
+			 * Before Java 27:
 			 * The JVM Spec at 4.10.1.4 Stack Map Frame Representation says that if any local variable in 'Locals'
 			 * has the type 'uninitializedThis', then 'Flags' has the single element 'flagThisUninit'; otherwise
 			 * 'Flags' is an empty list. That is to say, we only check the elements of 'Locals' rather than the
 			 * whole operation stack frame to determine whether to set the flags.
+			 *
+			 * In Java 27 the spec changed so that flagThisUninit must be set when
+			 * uninitializedThis appears in either locals or the stack. While this
+			 * change appears in the JVMS for Java 27 it was not enforced in the ri
+			 * until Java 28. To match this behavior OpenJ9 also will not enforce
+			 * this until Java 28.
 			 */
+#if JAVA_SPEC_VERSION >= 28
+			for (; i < currentStack->stackTopIndex; i++) {
+#else /* JAVA_SPEC_VERSION >= 28 */
 			for (; i < currentStack->stackBaseIndex; i++) {
+#endif /* JAVA_SPEC_VERSION >= 28 */
 				if (J9_ARE_ALL_BITS_SET(currentStack->stackElements[i], BCV_SPECIAL_INIT)) {
 					flag_uninitialized = TRUE;
 					break;
@@ -513,6 +525,34 @@ decompressStackMaps (J9BytecodeVerificationData * verifyData, IDATA localsCount,
 }
 
 #if defined(J9VM_OPT_VALHALLA_STRICT_FIELDS)
+/**
+ * Walk every early_larval frame and verify that its base frame has uninitializedThis.
+ * An early_larval frame without uninitializedThis in the base frame is invalid because
+ * unset strict fields are only meaningful before super() has been called.
+ *
+ * Returns BCV_SUCCESS or BCV_ERR_INTERNAL_ERROR (with verifyData error fields set).
+ */
+static IDATA
+validateEarlyLarvalUninitializedThis(J9BytecodeVerificationData *verifyData)
+{
+	J9HashTableState hashTableState = {0};
+	J9EarlyLarvalFrame *entry = (J9EarlyLarvalFrame *)hashTableStartDo(verifyData->earlyLarvalFrames, &hashTableState);
+	while (NULL != entry) {
+		UDATA baseFramePC = (UDATA)entry->baseFramePC;
+		UDATA stackIndex = verifyData->bytecodeMap[baseFramePC] >> BRANCH_INDEX_SHIFT;
+		J9BranchTargetStack *baseStack = BCV_INDEX_STACK(stackIndex);
+		if (!baseStack->uninitializedThis) {
+			verifyData->errorPC = baseFramePC;
+			verifyData->errorModule = J9NLS_BCV_ERR_EARLY_LARVAL_NO_UNINIT_THIS__MODULE;
+			verifyData->errorCode = J9NLS_BCV_ERR_EARLY_LARVAL_NO_UNINIT_THIS__ID;
+			verifyData->errorDetailCode = BCV_ERR_EARLY_LARVAL_NO_UNINIT_THIS;
+			return BCV_ERR_INTERNAL_ERROR;
+		}
+		entry = (J9EarlyLarvalFrame *)hashTableNextDo(&hashTableState);
+	}
+	return BCV_SUCCESS;
+}
+
 static J9EarlyLarvalFrame *
 parseUnsetFields(J9BytecodeVerificationData *verifyData, U_8 **stackMapData)
 {
@@ -2449,7 +2489,6 @@ j9bcv_initializeVerificationData(J9JavaVM* javaVM)
 	if (NULL == verifyData->strictFields) {
 		goto error_no_memory;
 	}
-	verifyData->earlyLarvalFramePrevious = NULL;
 #endif /* defined(J9VM_OPT_VALHALLA_STRICT_FIELDS) */
 
 	verifyData->verifyBytecodesFunction = j9bcv_verifyBytecodes;
@@ -2687,6 +2726,10 @@ _fallBack:
 					setInitializedThisStatus(verifyData);
 #if defined(J9VM_OPT_VALHALLA_STRICT_FIELDS)
 					if (J9_CLASSFILE_OR_ROMCLASS_SUPPORTS_STRICT_FIELDS(romClass)) {
+						result = validateEarlyLarvalUninitializedThis(verifyData);
+						if (BCV_SUCCESS != result) {
+							goto _done;
+						}
 						createOrResetStrictFieldsList(verifyData, &addToStrictFieldTable);
 					}
 #endif /* defined(J9VM_OPT_VALHALLA_STRICT_FIELDS) */
@@ -2788,10 +2831,10 @@ _done:
 IDATA
 j9bcv_J9VMDllMain (J9JavaVM* vm, IDATA stage, void* reserved)
 {
-	J9BytecodeVerificationData* verifyData = NULL;
-	char optionValuesBuffer[128];					/* Needs to be big enough to hold -Xverify option values */
-	char* optionValuesBufferPtr = optionValuesBuffer;
-	J9VMDllLoadInfo* loadInfo = NULL;
+	J9BytecodeVerificationData *verifyData = NULL;
+	char optionValuesBuffer[128]; /* Needs to be big enough to hold -Xverify option values. */
+	char *optionValuesBufferPtr = optionValuesBuffer;
+	J9VMDllLoadInfo *loadInfo = NULL;
 	IDATA xVerifyIndex = -1;
 	IDATA xVerifyColonIndex = -1;
 	IDATA verboseVerificationIndex = -1;
@@ -2802,12 +2845,12 @@ j9bcv_J9VMDllMain (J9JavaVM* vm, IDATA stage, void* reserved)
 	IDATA noClassRelationshipVerifierIndex = -1;
 	IDATA returnVal = J9VMDLLMAIN_OK;
 #if defined(J9VM_GC_DYNAMIC_CLASS_UNLOADING)
-	J9HookInterface ** vmHooks = vm->internalVMFunctions->getVMHookInterface(vm);
+	J9HookInterface **vmHooks = vm->internalVMFunctions->getVMHookInterface(vm);
 #endif /* J9VM_GC_DYNAMIC_CLASS_UNLOADING */
 
 	PORT_ACCESS_FROM_JAVAVM(vm);
 
-	switch(stage) {
+	switch (stage) {
 
 		case ALL_VM_ARGS_CONSUMED :
 			FIND_AND_CONSUME_VMARG( OPTIONAL_LIST_MATCH, OPT_XVERIFY, NULL);
@@ -2843,15 +2886,15 @@ j9bcv_J9VMDllMain (J9JavaVM* vm, IDATA stage, void* reserved)
 			 *
 			 * This parsing is a duplicate of the parsing in the function VMInitStages of jvminit.c
 			 */
-			xVerifyIndex = FIND_ARG_IN_VMARGS( EXACT_MATCH, OPT_XVERIFY, NULL);
-			xVerifyColonIndex = FIND_ARG_IN_VMARGS_FORWARD( STARTSWITH_MATCH, OPT_XVERIFY_COLON, NULL);
+			xVerifyIndex = FIND_ARG_IN_VMARGS(EXACT_MATCH, OPT_XVERIFY, NULL);
+			xVerifyColonIndex = FIND_ARG_IN_VMARGS_FORWARD(STARTSWITH_MATCH, OPT_XVERIFY_COLON, NULL);
 			while (xVerifyColonIndex >= 0) {
-				/* Ignore -Xverify:<opt>'s prior to the last -Xverify */
+				/* Ignore -Xverify:<opt>'s prior to the last -Xverify. */
 				if (xVerifyColonIndex > xVerifyIndex) {
-					/* Deal with possible -Xverify:<opt>,<opt> case */
-					GET_OPTION_VALUES( xVerifyColonIndex, ':', ',', &optionValuesBufferPtr, 128 );
+					/* Deal with possible -Xverify:<opt>,<opt> case. */
+					GET_OPTION_VALUES(xVerifyColonIndex, ':', ',', &optionValuesBufferPtr, sizeof(optionValuesBuffer));
 
-					if ('\0' != *optionValuesBuffer) {
+					if ('\0' != optionValuesBuffer[0]) {
 						const char *errorString = NULL;
 						if (!parseOptions(vm, optionValuesBuffer, &errorString)) {
 							vm->internalVMFunctions->setErrorJ9dll(PORTLIB, loadInfo, errorString, FALSE);
@@ -2906,7 +2949,7 @@ j9bcv_J9VMDllMain (J9JavaVM* vm, IDATA stage, void* reserved)
 
 
 static IDATA
-setVerifyState(J9JavaVM *vm, char *option, const char **errorString)
+setVerifyState(J9JavaVM *vm, const char *option, const char **errorString)
 {
 	PORT_ACCESS_FROM_JAVAVM(vm);
 
@@ -2925,25 +2968,25 @@ setVerifyState(J9JavaVM *vm, char *option, const char **errorString)
 		vm->bytecodeVerificationData->verificationFlags |= J9_VERIFY_IGNORE_STACK_MAPS;
 	} else if (0 == strncmp(option, OPT_EXCLUDEATTRIBUTE_EQUAL, sizeof(OPT_EXCLUDEATTRIBUTE_EQUAL) - 1)) {
 		if (0 != option[sizeof(OPT_EXCLUDEATTRIBUTE_EQUAL)]) {
-			UDATA length;
+			UDATA length = 0;
 			vm->bytecodeVerificationData->verificationFlags |= J9_VERIFY_EXCLUDE_ATTRIBUTE;
 			/* Save the parameter string, NULL terminated and the length excluding the NULL */
 			length = strlen(option) - sizeof(OPT_EXCLUDEATTRIBUTE_EQUAL) + 1;
 			vm->bytecodeVerificationData->excludeAttribute = j9mem_allocate_memory(length + 1, J9MEM_CATEGORY_CLASSES);
 			if (NULL == vm->bytecodeVerificationData->excludeAttribute) {
-				if (errorString) {
+				if (NULL != errorString) {
 					*errorString = "Out of memory processing -Xverify:<opt>";
 				}
 				return FALSE;
 			}
-			memcpy(vm->bytecodeVerificationData->excludeAttribute, &(option[sizeof(OPT_EXCLUDEATTRIBUTE_EQUAL) - 1]), length + 1);
+			memcpy(vm->bytecodeVerificationData->excludeAttribute, &option[sizeof(OPT_EXCLUDEATTRIBUTE_EQUAL) - 1], length + 1);
 		}
 	} else if (0 == strcmp(option, OPT_BOOTCLASSPATH_STATIC)) {
 		vm->bytecodeVerificationData->verificationFlags |= J9_VERIFY_BOOTCLASSPATH_STATIC;
 	} else if (0 == strcmp(option, OPT_DO_PROTECTED_ACCESS_CHECK)) {
 		vm->bytecodeVerificationData->verificationFlags |= J9_VERIFY_DO_PROTECTED_ACCESS_CHECK;
 	} else {
-		if (errorString) {
+		if (NULL != errorString) {
 			*errorString = "Unrecognised option(s) for -Xverify:<opt>";
 		}
 		return FALSE;
@@ -2954,16 +2997,16 @@ setVerifyState(J9JavaVM *vm, char *option, const char **errorString)
 
 
 static IDATA
-parseOptions(J9JavaVM *vm, char *optionValues, const char **errorString)
+parseOptions(J9JavaVM *vm, const char *optionValues, const char **errorString)
 {
-	char *optionValue = optionValues;			/* Values are separated by single NULL characters. */
+	const char *optionValue = optionValues; /* Values are separated by single NULL characters. */
 
 	/* call setVerifyState on each individual option */
-	while (*optionValue) {
-		if( !setVerifyState( vm, optionValue, errorString ) ) {
+	while ('\0' != optionValue[0]) {
+		if (!setVerifyState(vm, optionValue, errorString)) {
 			return FALSE;
 		}
-		optionValue = optionValue + strlen(optionValue) + 1;			/* Step past null separator to next element */
+		optionValue += strlen(optionValue) + 1; /* Step past NULL separator to next element. */
 	}
 	return TRUE;
 }
@@ -3015,5 +3058,3 @@ static UDATA earlyLarvalFrameEqualFn(void *leftKey, void *rightKey, void *userDa
 	return (leftEntry->baseFramePC == rightEntry->baseFramePC);
 }
 #endif /* defined(J9VM_OPT_VALHALLA_STRICT_FIELDS) */
-
-

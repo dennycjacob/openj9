@@ -214,7 +214,7 @@ public class ValueTypeTestClasses {
 		}
 	}
 
-	/* Static array for ValueClassSubArray test */
+	/* Static array for ValueClassSubArray test. */
 	static final int[] intArray = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
 
 	static value class ValueClassSubArray {
@@ -228,4 +228,70 @@ public class ValueTypeTestClasses {
 			this.Array = intArray;
 		}
 	}
+
+	/* Empty value classes. */
+	static value class V1 {
+	}
+
+	static value class V2 {
+	}
+
+	/* Similar value classes. */
+	static value class Point {
+		int x;
+		int y;
+		Point(int x, int y) {
+			this.x = x;
+			this.y = y;
+		}
+	}
+
+	static value class Velocity {
+		int vx;
+		int vy;
+		Velocity(int vx, int vy) {
+			this.vx = vx;
+			this.vy = vy;
+		}
+	}
+
+	static value class ValueTypePoint3D {
+		@NullRestricted
+		final ValueTypePoint2D point;
+		@NullRestricted
+		final ValueTypeInt z;
+		ValueTypePoint3D(ValueTypePoint2D point, ValueTypeInt z) {
+			this.point = point;
+			this.z = z;
+		}
+	}
+
+	static value class ValueTypeLine3D {
+		@NullRestricted
+		final ValueTypePoint3D start;
+		@NullRestricted
+		final ValueTypePoint3D end;
+		ValueTypeLine3D(ValueTypePoint3D start, ValueTypePoint3D end) {
+			this.start = start;
+			this.end = end;
+		}
+	}
+
+	static abstract value class Base {
+		final int baseInt;
+		Base(int baseInt) {
+			this.baseInt = baseInt;
+		}
+	}
+
+	static value class Derived extends Base {
+		final int derivedInt;
+		Derived(int baseInt, int derivedInt) {
+			this.derivedInt = derivedInt;
+			super(baseInt);
+		}
+	}
+
+
+
 }

@@ -1491,8 +1491,17 @@ initialArgumentScan(JavaVMInitArgs *args, J9SpecialArguments *specialArgs, J9Cre
 		}
 	}
 
-	if ((NULL != classPathValue) && (NULL != javaCommandValue) && (strcmp(javaCommandValue, classPathValue) == 0)) {
-		specialArgs->executableJarPath = javaCommandValue;
+	if ((NULL != classPathValue) && (NULL != javaCommandValue)) {
+		size_t len = strlen(classPathValue);
+		if ((0 == strncmp(javaCommandValue, classPathValue, len))
+			&& (('\0' == javaCommandValue[len]) || (' ' == javaCommandValue[len]))
+		) {
+			/*
+			 * Set executableJarPath if the classPathValue might be a jar file. When -jar is used the
+			 * -Dsun.java.command= starts with the same value as -Djava.class.path=, with java arguments
+			 * following after a space. */
+			specialArgs->executableJarPath = classPathValue;
+		}
 	}
 
 	if (xCheckFound) {
@@ -2455,6 +2464,9 @@ JNI_GetDefaultJavaVMInitArgs(void *vm_args)
 #if JAVA_SPEC_VERSION >= 24
 	case JNI_VERSION_24:
 #endif /* JAVA_SPEC_VERSION >= 24 */
+#if JAVA_SPEC_VERSION >= 28
+	case JNI_VERSION_28:
+#endif /* JAVA_SPEC_VERSION >= 28 */
 		return JNI_OK;
 	}
 
@@ -4005,6 +4017,63 @@ JVM_LoadLibrary(const char *libName, jboolean throwOnFailure)
 
 	return result;
 }
+
+#if JAVA_SPEC_VERSION >= 17
+/**
+ * Records the native library filename to the J9ClassLoader so it's output to the javacore.
+ *
+ * @param env the JNIEnv *
+ * @param nativeLibImpl the jdk.internal.loader.NativeLibraries$NativeLibraryImpl JNI object
+ * @param name the filename of the loaded JNI library
+ *
+ * DLL: jvm
+ */
+void JNICALL
+JVM_RecordLibrary(JNIEnv *env, jobject nativeLibImpl, const char *name)
+{
+	J9VMThread *currentThread = (J9VMThread *)env;
+	J9JavaVM *javaVM = currentThread->javaVM;
+	J9InternalVMFunctions *vmFuncs = javaVM->internalVMFunctions;
+	j9object_t fromClass = NULL;
+	J9ClassLoader *classLoader = NULL;
+	PORT_ACCESS_FROM_JAVAVM(javaVM);
+
+	vmFuncs->internalEnterVMFromJNI(currentThread);
+
+	fromClass = J9VMJDKINTERNALLOADERNATIVELIBRARIESNATIVELIBRARYIMPL_FROMCLASS(currentThread, J9_JNI_UNWRAP_REFERENCE(nativeLibImpl));
+	if (NULL == fromClass) {
+		classLoader = javaVM->systemClassLoader;
+	} else {
+		j9object_t classLoaderObj = J9VMJAVALANGCLASS_CLASSLOADER(currentThread, fromClass);
+		classLoader = J9VMJAVALANGCLASSLOADER_VMREF(currentThread, classLoaderObj);
+	}
+
+	vmFuncs->internalExitVMToJNI(currentThread);
+
+	f_monitorEnter(javaVM->nativeLibraryMonitor);
+
+	if (NULL == classLoader->sharedLibraries) {
+		classLoader->sharedLibraries = pool_new(
+			sizeof(J9NativeLibrary), 0, 0, 0, J9_GET_CALLSITE(), J9MEM_CATEGORY_CLASSES,
+			POOL_FOR_PORT(OMRPORT_FROM_J9PORT(PORTLIB)));
+	}
+
+	if (NULL != classLoader->sharedLibraries) {
+		J9NativeLibrary *newNativeLibrary = pool_newElement(classLoader->sharedLibraries);
+
+		if (NULL != newNativeLibrary) {
+			newNativeLibrary->name = j9mem_allocate_memory(strlen(name) + 1, J9MEM_CATEGORY_CLASSES);
+			if (NULL == newNativeLibrary->name) {
+				pool_removeElement(classLoader->sharedLibraries, newNativeLibrary);
+			} else {
+				strcpy(newNativeLibrary->name, name);
+			}
+		}
+	}
+
+	f_monitorExit(javaVM->nativeLibraryMonitor);
+}
+#endif /* JAVA_SPEC_VERSION >= 17 */
 
 /* NOTE this is required by JDK15+ jdk.internal.loader.NativeLibraries.unload().
  */

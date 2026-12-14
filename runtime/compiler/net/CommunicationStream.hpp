@@ -37,6 +37,18 @@ namespace JITServer {
 enum JITServerCompatibilityFlags {
     JITServerJavaVersionMask = 0x00000FFF,
     JITServerCompressedRef = 0x00001000,
+
+    // Platform Architecture
+    JITServerArchX86 = 1,
+    JITServerArchPowerLE = 2,
+    JITServerArchPowerBE = 3,
+    JITServerArchZ = 4,
+    JITServerArchARM = 5,
+    JITServerArchARM64 = 6,
+
+    // Bit layout configuration for architecture field
+    JITServerArchShift = 13,
+    JITServerArchMask = 0xE000,
 };
 
 class CommunicationStream {
@@ -128,7 +140,7 @@ protected:
     // likely to lose an increment when merging/rebasing/etc.
     //
     static const uint8_t MAJOR_NUMBER = 1;
-    static const uint16_t MINOR_NUMBER = 102; // ID: pZ74UIsffkVgvUgGWXhc
+    static const uint16_t MINOR_NUMBER = 107; // ID: 2f4bJqk/H5S9ZN56wRaK
     static const uint8_t PATCH_NUMBER = 0;
     static uint32_t CONFIGURATION_FLAGS;
 

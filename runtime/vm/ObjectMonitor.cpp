@@ -53,6 +53,28 @@ spinOnFlatLock(J9VMThread *currentThread, j9objectmonitor_t volatile *lwEA, j9ob
 static bool
 spinOnTryEnter(J9VMThread *currentThread, J9ObjectMonitor *objectMonitor, j9objectmonitor_t volatile *lwEA, j9object_t object);
 
+/**
+ * Give back a monitor this thread just won natively (via omrthread_monitor_enter_using_threadId)
+ * because VM access could not be acquired without blocking (e.g. a JVMTI suspend is pending on
+ * this thread, even though it just won ownership as the successor picked when the previous owner
+ * released it). Blocking here while still holding the monitor would starve any other waiters
+ * behind it, potentially indefinitely, so the monitor is released first, then this thread blocks
+ * for VM access. The caller is expected to retry the whole blocking acquire (goto restart) once
+ * this returns.
+ *
+ * @param[in] currentThread the current J9VMThread
+ * @param[in] monitor the just-won native monitor to release
+ * @param[in] osThread currentThread's osThread
+ */
+static VMINLINE void
+giveBackMonitorAndReacquireVMAccess(J9VMThread *currentThread, omrthread_monitor_t monitor, omrthread_t osThread)
+{
+	Trc_VM_objectMonitorEnterBlocking_tryAcquireVMAccessFailed(currentThread);
+	SET_IGNORE_ENTER(monitor);
+	omrthread_monitor_exit_using_threadId(monitor, osThread);
+	internalAcquireVMAccess(currentThread);
+}
+
 void
 monitorExitWriteBarrier()
 {
@@ -188,7 +210,7 @@ objectMonitorEnterBlocking(J9VMThread *currentThread)
 
 		if (J9_EVENT_IS_HOOKED(vm->hookInterface, J9HOOK_VM_MONITOR_CONTENDED_ENTER)) {
 			bool frameBuilt = saveBlockingEnterObject(currentThread);
-			VM_VMHelpers::setThreadState(currentThread, J9VMTHREAD_STATE_BLOCKED);
+			VM_VMHelpers::setThreadStateNoSave(currentThread, J9VMTHREAD_STATE_BLOCKED);
 			VM_VMAccess::setPublicFlags(currentThread, J9_PUBLIC_FLAGS_THREAD_BLOCKED);
 			ALWAYS_TRIGGER_J9HOOK_VM_MONITOR_CONTENDED_ENTER(vm->hookInterface, currentThread, monitor);
 			restoreBlockingEnterObject(currentThread, frameBuilt);
@@ -201,7 +223,7 @@ objectMonitorEnterBlocking(J9VMThread *currentThread)
 			goto releasedAccess;
 		}
 restart:
-		VM_VMHelpers::setThreadState(currentThread, J9VMTHREAD_STATE_BLOCKED);
+		VM_VMHelpers::setThreadStateNoSave(currentThread, J9VMTHREAD_STATE_BLOCKED);
 		internalReleaseVMAccessSetStatus(currentThread, J9_PUBLIC_FLAGS_THREAD_BLOCKED);
 releasedAccess:
 		omrthread_monitor_enter_using_threadId(monitor, osThread);
@@ -213,6 +235,12 @@ releasedAccess:
 			/* if the INFLATED bit is set, then we own the object and can safely block in acquireVMAccess */
 			if (J9_ARE_ANY_BITS_SET(((J9ThreadMonitor*)monitor)->flags, J9THREAD_MONITOR_INFLATED)) {
 				Trc_VM_objectMonitorEnterBlocking_alreadyInflated(currentThread);
+				if (J9_UNEXPECTED(J9_ARE_ANY_BITS_SET(currentThread->publicFlags, J9_PUBLIC_FLAGS_HALT_THREAD_SUSPEND_ANY))) {
+					/* A JVMTI suspend can be pending on this thread even though it just won
+					 * ownership as successor; see giveBackMonitorAndReacquireVMAccess(). */
+					giveBackMonitorAndReacquireVMAccess(currentThread, monitor, osThread);
+					goto restart;
+				}
 				internalAcquireVMAccess(currentThread);
 #if JAVA_SPEC_VERSION >= 19
 				currentThread->ownedMonitorCount += 1;
@@ -220,10 +248,7 @@ releasedAccess:
 				goto done;
 			}
 			if (0 != internalTryAcquireVMAccess(currentThread)) {
-				Trc_VM_objectMonitorEnterBlocking_tryAcquireVMAccessFailed(currentThread);
-				SET_IGNORE_ENTER(monitor);
-				omrthread_monitor_exit_using_threadId(monitor, osThread);
-				internalAcquireVMAccess(currentThread);
+				giveBackMonitorAndReacquireVMAccess(currentThread, monitor, osThread);
 				goto restart;
 			}
 			/* In a Concurrent GC where monitor object can *move* in a middle of GC cycle,
@@ -291,7 +316,7 @@ releasedAccess:
 				J9_STORE_LOCKWORD(currentThread, lwEA, lock);
 				goto done;
 			}
-			VM_VMHelpers::setThreadState(currentThread, J9VMTHREAD_STATE_BLOCKED);
+			VM_VMHelpers::setThreadStateNoSave(currentThread, J9VMTHREAD_STATE_BLOCKED);
 			internalReleaseVMAccessSetStatus(currentThread, J9_PUBLIC_FLAGS_THREAD_BLOCKED);
 			SET_IGNORE_ENTER(monitor);
 			omrthread_monitor_wait_timed(monitor, (I_64)waitTime, 0);
@@ -303,7 +328,7 @@ releasedAccess:
 		}
 done:
 		clearEventFlag(currentThread, J9_PUBLIC_FLAGS_THREAD_BLOCKED);
-		VM_VMHelpers::setThreadState(currentThread, J9VMTHREAD_STATE_RUNNING);
+		VM_VMHelpers::setThreadStateNoSave(currentThread, J9VMTHREAD_STATE_RUNNING);
 
 		/* Clear the SUPPRESS_CONTENDED_EXITS bit in the monitor saying that CONTENDED EXIT can be sent again */
 		((J9ThreadMonitor*)monitor)->flags &= ~(UDATA)J9THREAD_MONITOR_SUPPRESS_CONTENDED_EXIT;
@@ -339,7 +364,7 @@ objectMonitorEnterNonBlocking(J9VMThread *currentThread, j9object_t object)
 {
 	UDATA result = (UDATA)object;
 	J9JavaVM *vm = currentThread->javaVM;
-	j9objectmonitor_t volatile *lwEA = VM_ObjectMonitor::inlineGetLockAddress(currentThread, object);
+	j9objectmonitor_t volatile *lwEA = NULL;
 #if JAVA_SPEC_VERSION >= 16
 	J9Class * objClass = J9OBJECT_CLAZZ(currentThread, object);
 #endif /* JAVA_SPEC_VERSION >= 16 */
@@ -353,6 +378,7 @@ objectMonitorEnterNonBlocking(J9VMThread *currentThread, j9object_t object)
 		goto done;
 	}
 #endif /* J9VM_OPT_VALHALLA_VALUE_TYPES */
+	lwEA = VM_ObjectMonitor::inlineGetLockAddress(currentThread, object);
 #if JAVA_SPEC_VERSION >= 16
 	if (J9_IS_J9CLASS_VALUEBASED(objClass)) {
 		U_32 runtimeFlags2 = vm->extendedRuntimeFlags2;
@@ -715,14 +741,18 @@ spinOnTryEnter(J9VMThread *currentThread, J9ObjectMonitor *objectMonitor, j9obje
 #if defined(OMR_THR_THREE_TIER_LOCKING) && defined(OMR_THR_SPIN_WAKE_CONTROL)
 	bool tryEnterSpin = true;
 	if (OMRTHREAD_IGNORE_SPIN_THREAD_BOUND != lib->maxSpinThreads) {
-		if (monitor->spinThreads < lib->maxSpinThreads) {
-			VM_AtomicSupport::add(&monitor->spinThreads, 1);
-		} else {
-			tryEnterSpinCount1 = 1;
-			tryEnterSpinCount2 = 1;
-			tryEnterYieldCount = 1;
-			tryEnterSpin = false;
-		}
+		uintptr_t oldSpinThreads = 0;
+		do {
+			oldSpinThreads = monitor->spinThreads;
+			if (oldSpinThreads >= lib->maxSpinThreads) {
+				tryEnterSpinCount1 = 1;
+				tryEnterSpinCount2 = 1;
+				tryEnterYieldCount = 1;
+				tryEnterSpin = false;
+				break;
+			}
+		} while (oldSpinThreads != VM_AtomicSupport::lockCompareExchange(
+				&monitor->spinThreads, oldSpinThreads, oldSpinThreads + 1));
 	}
 #endif /* defined(OMR_THR_THREE_TIER_LOCKING) && defined(OMR_THR_SPIN_WAKE_CONTROL) */
 

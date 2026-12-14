@@ -29,12 +29,50 @@
 
 #include "JFRConstantPoolTypes.hpp"
 
+static void *
+findInPersistentTableFirst(J9HashTable *persistentTable, J9HashTable *transientTable, void *entry)
+{
+	void *result = NULL;
+
+	if (NULL != persistentTable) {
+		result = hashTableFind(persistentTable, entry);
+		if (NULL != result) {
+			goto done;
+		}
+	}
+
+	result = hashTableFind(transientTable, entry);
+
+done:
+	return result;
+}
+
+void
+VM_JFRConstantPoolTypes::copyToPersistentHashTable(J9HashTable *persistentTable, J9HashTable *transientTable)
+{
+	J9HashTableState walkState;
+
+	Assert_VM_true(persistentTable->entrySize == transientTable->entrySize);
+
+	void *entry = hashTableStartDo(transientTable, &walkState);
+	while (NULL != entry) {
+		Assert_VM_true(NULL == hashTableFind(persistentTable, entry));
+
+		if (NULL == hashTableAdd(persistentTable, entry)) {
+			_buildResult = OutOfMemory;
+			break;
+		}
+
+		entry = hashTableNextDo(&walkState);
+	}
+}
+
 UDATA
 VM_JFRConstantPoolTypes::jfrClassHashFn(void *key, void *userData)
 {
 	ClassEntry *classEntry = (ClassEntry *) key;
 
-	return (UDATA) classEntry->clazz;
+	return (UDATA) classEntry->classID;
 }
 
 UDATA
@@ -43,7 +81,7 @@ VM_JFRConstantPoolTypes::jfrClassHashEqualFn(void *tableNode, void *queryNode, v
 	ClassEntry *tableEntry = (ClassEntry *) tableNode;
 	ClassEntry *queryEntry = (ClassEntry *) queryNode;
 
-	return tableEntry->clazz == queryEntry->clazz;
+	return tableEntry->classID == queryEntry->classID;
 }
 
 UDATA
@@ -64,54 +102,37 @@ VM_JFRConstantPoolTypes::jfrPackageHashEqualFn(void *tableNode, void *queryNode,
 }
 
 UDATA
-VM_JFRConstantPoolTypes::classloaderNameHashFn(void *key, void *userData)
+VM_JFRConstantPoolTypes::classloaderHashFn(void *key, void *userData)
 {
 	ClassloaderEntry *classLoaderEntry = (ClassloaderEntry *) key;
 
-	return (UDATA) classLoaderEntry->classLoader;
+	return (UDATA) classLoaderEntry->classLoaderID;
 }
 
 UDATA
-VM_JFRConstantPoolTypes::VM_JFRConstantPoolTypes::classloaderNameHashEqualFn(void *tableNode, void *queryNode, void *userData)
+VM_JFRConstantPoolTypes::VM_JFRConstantPoolTypes::classloaderHashEqualFn(void *tableNode, void *queryNode, void *userData)
 {
 	ClassloaderEntry *tableEntry = (ClassloaderEntry *) tableNode;
 	ClassloaderEntry *queryEntry = (ClassloaderEntry *) queryNode;
 
-	return tableEntry->classLoader == queryEntry->classLoader;
+	return tableEntry->classLoaderID == queryEntry->classLoaderID;
 }
 
 UDATA
-VM_JFRConstantPoolTypes::methodNameHashFn(void *key, void *userData)
+VM_JFRConstantPoolTypes::methodHashFn(void *key, void *userData)
 {
 	MethodEntry *methodEntry = (MethodEntry *) key;
 
-	return (UDATA) methodEntry->romMethod;
+	return methodEntry->methodID;
 }
 
 UDATA
-VM_JFRConstantPoolTypes::methodNameHashEqualFn(void *tableNode, void *queryNode, void *userData)
+VM_JFRConstantPoolTypes::methodHashEqualFn(void *tableNode, void *queryNode, void *userData)
 {
 	MethodEntry *tableEntry = (MethodEntry *) tableNode;
 	MethodEntry *queryEntry = (MethodEntry *) queryNode;
 
-	return tableEntry->romMethod == queryEntry->romMethod;
-}
-
-UDATA
-VM_JFRConstantPoolTypes::threadHashFn(void *key, void *userData)
-{
-	ThreadEntry *threadEntry = (ThreadEntry *) key;
-
-	return (UDATA) threadEntry->vmThread;
-}
-
-UDATA
-VM_JFRConstantPoolTypes::threadHashEqualFn(void *tableNode, void *queryNode, void *userData)
-{
-	ThreadEntry *tableEntry = (ThreadEntry *) tableNode;
-	ThreadEntry *queryEntry = (ThreadEntry *) queryNode;
-
-	return tableEntry->vmThread == queryEntry->vmThread;
+	return tableEntry->methodID == queryEntry->methodID;
 }
 
 UDATA
@@ -119,7 +140,7 @@ VM_JFRConstantPoolTypes::stackTraceHashFn(void *key, void *userData)
 {
 	StackTraceEntry *entry = (StackTraceEntry*) key;
 
-	return (U_64)(UDATA)entry->vmThread ^ (U_64)entry->ticks;
+	return (UDATA)(entry->currentThreadID ^ entry->ticks);
 }
 
 UDATA
@@ -134,26 +155,20 @@ VM_JFRConstantPoolTypes::stackTraceHashEqualFn(void *tableNode, void *queryNode,
 UDATA
 VM_JFRConstantPoolTypes::threadGroupHashFn(void *key, void *userData)
 {
-	J9JavaVM *vm = (J9JavaVM*) userData;
 	ThreadGroupEntry *entry = (ThreadGroupEntry *) key;
 
-	void *name = entry->threadGroupName;
+	J9UTF8 *name = entry->name;
 
-	return vm->memoryManagerFunctions->j9gc_stringHashFn(&name, vm);
+	return (UDATA)VM_VMHelpers::computeHashForUTF8(J9UTF8_DATA(name), J9UTF8_LENGTH(name));
 }
 
 UDATA
 VM_JFRConstantPoolTypes::threadGroupHashEqualFn(void *tableNode, void *queryNode, void *userData)
 {
-	J9JavaVM *vm = (J9JavaVM*) userData;
 	ThreadGroupEntry *tableEntry = (ThreadGroupEntry *) tableNode;
 	ThreadGroupEntry *queryEntry = (ThreadGroupEntry *) queryNode;
 
-	j9object_t tableName = tableEntry->threadGroupName;
-
-	j9object_t queryName = queryEntry->threadGroupName;
-
-	return vm->memoryManagerFunctions->j9gc_stringHashEqualFn(&tableName, &queryName, vm);
+	return J9UTF8_EQUALS(tableEntry->name, queryEntry->name);
 }
 
 
@@ -164,7 +179,7 @@ VM_JFRConstantPoolTypes::jfrStringUTF8HashFn(void *key, void *userData)
 
 	J9UTF8 *name = stringEntry->string;
 
-	return (UDATA) name;
+	return (UDATA)VM_VMHelpers::computeHashForUTF8(J9UTF8_DATA(name), J9UTF8_LENGTH(name));
 }
 
 UDATA
@@ -173,11 +188,7 @@ VM_JFRConstantPoolTypes::jfrStringUTF8HashEqualFn(void *tableNode, void *queryNo
 	StringUTF8Entry *tableEntry = (StringUTF8Entry *) tableNode;
 	StringUTF8Entry *queryEntry = (StringUTF8Entry *) queryNode;
 
-	J9UTF8 *tableName = tableEntry->string;
-
-	J9UTF8 *queryName = queryEntry->string;
-
-	return tableName == queryName;
+	return J9UTF8_EQUALS(tableEntry->string, queryEntry->string);
 }
 
 UDATA
@@ -185,7 +196,7 @@ VM_JFRConstantPoolTypes::jfrModuleHashFn(void *key, void *userData)
 {
 	ModuleEntry *moduleEntry = (ModuleEntry *) key;
 
-	return (UDATA) moduleEntry->module;
+	return (UDATA) moduleEntry->moduleID;
 }
 
 UDATA
@@ -194,11 +205,7 @@ VM_JFRConstantPoolTypes::jfrModuleHashEqualFn(void *tableNode, void *queryNode, 
 	ModuleEntry *tableEntry = (ModuleEntry *) tableNode;
 	ModuleEntry *queryEntry = (ModuleEntry *) queryNode;
 
-	J9Module *tableName = tableEntry->module;
-
-	J9Module *queryName = queryEntry->module;
-
-	return tableName == queryName;
+	return tableEntry->moduleID == queryEntry->moduleID;
 }
 
 UDATA
@@ -273,16 +280,34 @@ VM_JFRConstantPoolTypes::walkPackageTablePrint(void *entry, void *userData)
 	return FALSE;
 }
 
-UDATA
+void
 VM_JFRConstantPoolTypes::walkThreadTablePrint(void *entry, void *userData)
 {
 	ThreadEntry *tableEntry = (ThreadEntry *) entry;
 	J9VMThread *currentThread = (J9VMThread *)userData;
 	PORT_ACCESS_FROM_VMC(currentThread);
 
-	j9tty_printf(PORTLIB, "%u) osTID=%lu javaTID=%lu javaThreadName=%.*s osThreadName=%.*s threadGroupIndex=%u\n", tableEntry->index, tableEntry->osTID, tableEntry->javaTID, J9UTF8_LENGTH(tableEntry->javaThreadName), J9UTF8_DATA(tableEntry->javaThreadName), J9UTF8_LENGTH(tableEntry->osThreadName), J9UTF8_DATA(tableEntry->osThreadName), tableEntry->threadGroupIndex);
+	j9tty_printf(PORTLIB, "%u) osTID=%lld javaTID=%lld javaThreadName=%.*s osThreadName=%.*s threadGroupIndex=%u\n", tableEntry->index, tableEntry->osTID, tableEntry->javaTID, J9UTF8_LENGTH(tableEntry->javaThreadName), J9UTF8_DATA(tableEntry->javaThreadName), J9UTF8_LENGTH(tableEntry->osThreadName), J9UTF8_DATA(tableEntry->osThreadName), tableEntry->threadGroupIndex);
+}
 
-	return FALSE;
+void
+VM_JFRConstantPoolTypes::walkThreadStartTablePrint(void *entry, void *userData)
+{
+	ThreadStartEntry *tableEntry = (ThreadStartEntry *) entry;
+	J9VMThread *currentThread = (J9VMThread *)userData;
+	PORT_ACCESS_FROM_VMC(currentThread);
+
+	j9tty_printf(PORTLIB, "ticks=%lld stackTraceIndex=%u threadIndex=%llu eventThreadIndex=%llu parentThreadIndex=%llu\n", tableEntry->ticks, tableEntry->stackTraceIndex, tableEntry->threadIndex, tableEntry->eventThreadIndex, tableEntry->parentThreadIndex);
+}
+
+void
+VM_JFRConstantPoolTypes::walkThreadParkTablePrint(void *entry, void *userData)
+{
+	ThreadParkEntry *tableEntry = (ThreadParkEntry *) entry;
+	J9VMThread *currentThread = (J9VMThread *)userData;
+	PORT_ACCESS_FROM_VMC(currentThread);
+
+	j9tty_printf(PORTLIB, "ticks=%lld duration=%lld threadIndex=%llu eventThreadIndex=%llu stackTraceIndex=%u parkedClass=%u timeOut=%lld untilTime=%lld parkedAddress=%llx\n", tableEntry->ticks, tableEntry->duration, tableEntry->threadIndex, tableEntry->eventThreadIndex, tableEntry->stackTraceIndex, tableEntry->parkedClass, tableEntry->timeOut, tableEntry->untilTime, tableEntry->parkedAddress);
 }
 
 UDATA
@@ -330,7 +355,8 @@ VM_JFRConstantPoolTypes::fixupShallowEntries(void *entry, void *userData)
 	ClassEntry *tableEntry = *(ClassEntry **) entry;
 	VM_JFRConstantPoolTypes *cp = (VM_JFRConstantPoolTypes*) userData;
 
-	cp->getClassEntry(tableEntry->clazz, false);
+	cp->getClassEntry(tableEntry->shallow, false);
+	tableEntry->shallow = NULL;
 }
 
 UDATA
@@ -338,7 +364,6 @@ VM_JFRConstantPoolTypes::mergeStringUTF8EntriesToGlobalTable(void *entry, void *
 {
 	StringUTF8Entry *tableEntry = (StringUTF8Entry *) entry;
 	VM_JFRConstantPoolTypes *cp = (VM_JFRConstantPoolTypes*) userData;
-
 	cp->_globalStringTable[tableEntry->index] = tableEntry;
 	cp->_requiredBufferSize += J9UTF8_LENGTH(tableEntry->string);
 	return FALSE;
@@ -349,8 +374,16 @@ VM_JFRConstantPoolTypes::mergePackageEntriesToGlobalTable(void *entry, void *use
 {
 	PackageEntry *tableEntry = (PackageEntry *) entry;
 	VM_JFRConstantPoolTypes *cp = (VM_JFRConstantPoolTypes*) userData;
+	U_32 globalStringTableCount = cp->_vm->jfrState.checkpointEventTables.globalStringTableCount;
+	U_32 index = tableEntry->index - (cp->_packageCount - cp->_newPackageCount);
+	tableEntry->symbolTableEntry = globalStringTableCount + index + cp->_newStringUTF8Count;
 
-	cp->_globalStringTable[tableEntry->index + cp->_stringUTF8Count] = tableEntry;
+	if (0 == globalStringTableCount) {
+		/* Exclude the default package. */
+		tableEntry->symbolTableEntry--;
+	}
+
+	cp->_globalStringTable[tableEntry->symbolTableEntry] = tableEntry;
 	cp->_requiredBufferSize += tableEntry->packageNameLength;
 	return FALSE;
 }
@@ -363,10 +396,9 @@ VM_JFRConstantPoolTypes::getMethodEntry(J9ROMMethod *romMethod, J9Class *ramClas
 	MethodEntry entryBuffer = {0};
 
 	entry = &entryBuffer;
-	entry->romMethod = romMethod;
-	_buildResult = OK;
+	entry->methodID = (UDATA)J9_BYTECODE_START_FROM_ROM_METHOD(romMethod);
 
-	entry = (MethodEntry *) hashTableFind(_methodTable, entry);
+	entry = (MethodEntry *) findInPersistentTableFirst(_vm->jfrState.checkpointEventTables.methodTable, _methodTable, entry);
 	if (NULL != entry) {
 		index = entry->index;
 		goto done;
@@ -417,10 +449,9 @@ VM_JFRConstantPoolTypes::getClassEntry(J9Class *clazz, bool shallow)
 	ClassEntry entryBuffer = {0};
 
 	entry = &entryBuffer;
-	entry->clazz = clazz;
-	_buildResult = OK;
+	entry->classID = clazz->classID;
 
-	entry = (ClassEntry *) hashTableFind(_classTable, entry);
+	entry = (ClassEntry *) findInPersistentTableFirst(_vm->jfrState.checkpointEventTables.classTable, _classTable, entry);
 	if (NULL != entry) {
 		index = entry->index;
 		if (!entry->shallow) {
@@ -430,20 +461,42 @@ VM_JFRConstantPoolTypes::getClassEntry(J9Class *clazz, bool shallow)
 		entry = &entryBuffer;
 	}
 
-	entry->nameStringUTF8Index = addStringUTF8Entry(J9ROMCLASS_CLASSNAME(clazz->romClass));
-	if (isResultNotOKay()) goto done;
+	{
+		BOOLEAN freeUTF8 = FALSE;
+		J9UTF8 *className = buildClassNameJ9UTF8(_currentThread, J9MEM_CATEGORY_JFR, clazz, NULL, 0, &freeUTF8);
+		if (NULL == className) {
+			_buildResult = OutOfMemory;
+			goto done;
+		}
+		entry->nameStringUTF8Index = addStringUTF8Entry(className, FALSE != freeUTF8);
+		if (isResultNotOKay()) {
+			goto done;
+		}
+	}
+
+	{
+		J9ROMClass *romClass = clazz->romClass;
+		if (J9ROMCLASS_IS_ARRAY(romClass)) {
+			J9ArrayClass *arrayClass = (J9ArrayClass *)clazz;
+			romClass = arrayClass->leafComponentType->romClass;
+		}
+		entry->hidden = J9_ARE_ANY_BITS_SET(romClass->extraModifiers, J9AccClassAnonClass | J9AccClassHidden);
+	}
 
 	entry->classLoaderIndex = addClassLoaderEntry(clazz->classLoader, shallow);
-	if (isResultNotOKay()) goto done;
+	if (isResultNotOKay()) {
+		goto done;
+	}
 
 	entry->packageIndex = addPackageEntry(clazz);
-	if (isResultNotOKay()) goto done;
+	if (isResultNotOKay()) {
+		goto done;
+	}
 
 	entry->modifiers = clazz->romClass->modifiers;
-	entry->hidden = FALSE; //TODO
 
 	if (NULL != entry && !entry->shallow) {
-		entry->index = _classCount;
+		entry->index = clazz->classID;
 		_classCount++;
 
 		entry = (ClassEntry*) hashTableAdd(_classTable, entry);
@@ -481,18 +534,17 @@ VM_JFRConstantPoolTypes::addPackageEntry(J9Class *clazz)
 	PackageEntry entryBuffer = {0};
 
 	entry = &entryBuffer;
-	_buildResult = OK;
 
 	pkgID = hashPkgTableAt(clazz->classLoader, clazz->romClass);
-	entry->romClass = clazz->romClass;
-
 	if (NULL == pkgID) {
 		/* default pacakge */
 		index = 0;
 		goto done;
 	}
 
-	entry = (PackageEntry *) hashTableFind(_packageTable, entry);
+	entry->romClass = pkgID->taggedROMClass;
+
+	entry = (PackageEntry *) findInPersistentTableFirst(_vm->jfrState.checkpointEventTables.packageTable, _packageTable, entry);
 	if (NULL != entry) {
 		index = entry->index;
 		goto done;
@@ -572,7 +624,6 @@ VM_JFRConstantPoolTypes::addPackageEntry(J9Module *fromModule, J9Package *packag
 	NNSRP_SET(queryROMClass->className, pkgNameUTF8);
 
 	entry = &entryBuffer;
-	_buildResult = OK;
 
 	pkgID = hashPkgTableAt(_vm->systemClassLoader, queryROMClass);
 
@@ -581,9 +632,9 @@ VM_JFRConstantPoolTypes::addPackageEntry(J9Module *fromModule, J9Package *packag
 		goto done;
 	}
 
-	entry->romClass = (J9ROMClass *)(pkgID->taggedROMClass & ~(UDATA)(J9PACKAGE_ID_TAG | J9PACKAGE_ID_GENERATED));
+	entry->romClass = pkgID->taggedROMClass;
 
-	entry = (PackageEntry *)hashTableFind(_packageTable, entry);
+	entry = (PackageEntry *)findInPersistentTableFirst(_vm->jfrState.checkpointEventTables.packageTable, _packageTable, entry);
 
 	if (NULL != entry) {
 		index = entry->index;
@@ -632,17 +683,16 @@ VM_JFRConstantPoolTypes::addModuleEntry(J9Module *module)
 	ModuleEntry *entry = NULL;
 	ModuleEntry entryBuffer = {0};
 
-	entry = &entryBuffer;
-	entry->module = module;
-	_buildResult = OK;
-
-	if (NULL == entry->module) {
+	if (NULL == module) {
 		/* unnamed module */
 		index = 0;
 		goto done;
 	}
 
-	entry = (ModuleEntry *) hashTableFind(_moduleTable, entry);
+	entry = &entryBuffer;
+	entry->moduleID = module->moduleID;
+
+	entry = (ModuleEntry *) findInPersistentTableFirst(_vm->jfrState.checkpointEventTables.moduleTable, _moduleTable, entry);
 	if (NULL != entry) {
 		index = entry->index;
 		goto done;
@@ -650,16 +700,16 @@ VM_JFRConstantPoolTypes::addModuleEntry(J9Module *module)
 		entry = &entryBuffer;
 	}
 
-	entry->nameStringIndex = addStringUTF8Entry(entry->module->moduleName);
+	entry->nameStringIndex = addStringUTF8Entry(module->moduleName);
 	if (isResultNotOKay()) goto done;
 
-	entry->versionStringIndex = addStringEntry(entry->module->version);
+	entry->versionStringIndex = addStringEntry(module->version);
 	if (isResultNotOKay()) goto done;
 
-	entry->locationStringUTF8Index = addStringUTF8Entry(getModuleJRTURL(_currentThread, entry->module->classLoader, entry->module));
+	entry->locationStringUTF8Index = addStringUTF8Entry(getModuleJRTURL(_currentThread, module->classLoader, module));
 	if (isResultNotOKay()) goto done;
 
-	entry->classLoaderIndex = addClassLoaderEntry(entry->module->classLoader);
+	entry->classLoaderIndex = addClassLoaderEntry(module->classLoader);
 	if (isResultNotOKay()) goto done;
 
 	entry->index = _moduleCount;
@@ -694,10 +744,9 @@ VM_JFRConstantPoolTypes::addClassLoaderEntry(J9ClassLoader *classLoader, bool sh
 	j9object_t loaderName = NULL;
 
 	entry = &entryBuffer;
-	entry->classLoader = classLoader;
-	_buildResult = OK;
+	entry->classLoaderID = classLoader->classLoaderID;
 
-	entry = (ClassloaderEntry *) hashTableFind(_classLoaderTable, entry);
+	entry = (ClassloaderEntry *) findInPersistentTableFirst(_vm->jfrState.checkpointEventTables.classLoaderTable, _classLoaderTable, entry);
 	if (NULL != entry) {
 		index = entry->index;
 		goto done;
@@ -756,10 +805,9 @@ VM_JFRConstantPoolTypes::getShallowClassEntry(J9Class *clazz)
 	ClassEntry entryBuffer = {0};
 
 	entry = &entryBuffer;
-	entry->clazz = clazz;
-	_buildResult = OK;
+	entry->classID = clazz->classID;
 
-	entry = (ClassEntry *) hashTableFind(_classTable, entry);
+	entry = (ClassEntry *) findInPersistentTableFirst(_vm->jfrState.checkpointEventTables.classTable, _classTable, entry);
 	if (NULL != entry) {
 		index = entry->index;
 		goto done;
@@ -767,7 +815,7 @@ VM_JFRConstantPoolTypes::getShallowClassEntry(J9Class *clazz)
 		entry = &entryBuffer;
 	}
 
-	entry->index = _classCount;
+	entry->index = clazz->classID;
 	_classCount++;
 
 	entry = (ClassEntry*)hashTableAdd(_classTable, entry);
@@ -797,6 +845,20 @@ done:
 	return index;
 }
 
+static J9UTF8 *
+copyStringUTF8(J9JavaVM *vm, J9UTF8 *string)
+{
+	PORT_ACCESS_FROM_JAVAVM(vm);
+	UDATA size = J9UTF8_TOTAL_SIZE(string);
+	J9UTF8 *copy = (J9UTF8 *)j9mem_allocate_memory(size, J9MEM_CATEGORY_JFR);
+
+	if (NULL != copy) {
+		memcpy(copy, string, size);
+	}
+
+	return copy;
+}
+
 U_32
 VM_JFRConstantPoolTypes::addStringUTF8Entry(J9UTF8 *string, bool free)
 {
@@ -806,7 +868,6 @@ VM_JFRConstantPoolTypes::addStringUTF8Entry(J9UTF8 *string, bool free)
 
 	entry = &entryBuffer;
 	entry->string = string;
-	_buildResult = OK;
 
 	if (NULL == string) {
 		/* default null string */
@@ -814,7 +875,7 @@ VM_JFRConstantPoolTypes::addStringUTF8Entry(J9UTF8 *string, bool free)
 		goto done;
 	}
 
-	entry = (StringUTF8Entry *) hashTableFind(_stringUTF8Table, entry);
+	entry = (StringUTF8Entry *) findInPersistentTableFirst(_vm->jfrState.checkpointEventTables.stringUTF8Table, _stringUTF8Table, entry);
 	if (NULL != entry) {
 		index = entry->index;
 		if (free) {
@@ -826,11 +887,26 @@ VM_JFRConstantPoolTypes::addStringUTF8Entry(J9UTF8 *string, bool free)
 	}
 
 	entry->index = _stringUTF8Count;
-	entry->free = free;
+
+	if (!free) {
+		/* If the string is not a copy then make it one as it may point to ROM class memory
+		 * which will be invalid after a GC.
+		 */
+		entry->string = copyStringUTF8(_vm, string);
+		if (NULL == entry->string) {
+			_buildResult = OutOfMemory;
+			goto done;
+		}
+		entry->free = true;
+	} else {
+		entry->free = free;
+	}
 	_stringUTF8Count++;
 
 	if (NULL == hashTableAdd(_stringUTF8Table, &entryBuffer)) {
 		_buildResult = OutOfMemory;
+		/* entry->string is either the caller-owned string (free) a new copy. */
+		j9mem_free_memory(entry->string);
 		goto done;
 	}
 	index = entry->index;
@@ -857,51 +933,38 @@ VM_JFRConstantPoolTypes::addStringEntry(j9object_t string)
 	}
 }
 
-U_32
-VM_JFRConstantPoolTypes::addThreadEntry(J9VMThread *vmThread)
+void
+VM_JFRConstantPoolTypes::addAllThreads()
 {
-	U_32 index = U_32_MAX;
+	omrthread_monitor_enter(_vm->jfrState.threadObjectsMutex);
+	J9HashTableState hashTableState = {0};
+	J9JFRThreadObject *entry = (J9JFRThreadObject *)hashTableStartDo(_vm->jfrState.threadObjectJNIRefTable, &hashTableState);
+	while (NULL != entry) {
+		addThreadObjectEntry(entry);
+		entry = (J9JFRThreadObject *)hashTableNextDo(&hashTableState);
+	}
+	omrthread_monitor_exit(_vm->jfrState.threadObjectsMutex);
+}
+
+void
+VM_JFRConstantPoolTypes::addThreadObjectEntry(J9JFRThreadObject *tableEntry)
+{
 	ThreadEntry *entry = NULL;
-	ThreadEntry entryBuffer = {0};
-	omrthread_t osThread = NULL;
-	j9object_t threadObject = NULL;
+	j9object_t threadObject = J9_JNI_UNWRAP_REFERENCE(tableEntry->threadObject);
 
-	if (NULL == vmThread) {
-		index = 0;
+	entry = (ThreadEntry *)pool_newElement(_threadTable);
+	if (NULL == entry) {
+		_buildResult = OutOfMemory;
 		goto done;
 	}
 
-	entry = &entryBuffer;
-	entry->vmThread = vmThread;
-	_buildResult = OK;
-	osThread = vmThread->osThread;
-#if JAVA_SPEC_VERSION >= 19
-	threadObject = vmThread->carrierThreadObject;
-#else /* JAVA_SPEC_VERSION >= 19 */
-	threadObject = vmThread->threadObject;
-#endif /* JAVA_SPEC_VERSION >= 19 */
-
-	if ((NULL == osThread) || (NULL == threadObject)) {
-		/* this can happen if a thread dies during a monitor enter */
-		index = 0;
-		goto done;
-	}
-
-	entry = (ThreadEntry *) hashTableFind(_threadTable, entry);
-	if (NULL != entry) {
-		index = entry->index;
-		goto done;
-	} else {
-		entry = &entryBuffer;
-	}
-
-	entry->osTID = ((J9AbstractThread*)osThread)->tid;
 	if ((NULL != threadObject) && J9VMJAVALANGTHREAD_STARTED(_currentThread, threadObject)) {
-		entry->javaTID = J9VMJAVALANGTHREAD_TID(_currentThread, threadObject);
-
 		entry->javaThreadName = copyStringToJ9UTF8WithMemAlloc(_currentThread, J9VMJAVALANGTHREAD_NAME(_currentThread, threadObject), J9_STR_NONE, "", 0, NULL, 0);
-
-		if (isResultNotOKay()) goto done;
+		entry->freeName = TRUE;
+		if (NULL == entry->javaThreadName) {
+			_buildResult = OutOfMemory;
+			goto done;
+		}
 #if JAVA_SPEC_VERSION >= 19
 		entry->threadGroupIndex = addThreadGroupEntry(J9VMJAVALANGTHREADFIELDHOLDER_GROUP(_currentThread, (J9VMJAVALANGTHREAD_HOLDER(_currentThread, threadObject))));
 #else /* JAVA_SPEC_VERSION >= 19 */
@@ -913,14 +976,11 @@ VM_JFRConstantPoolTypes::addThreadEntry(J9VMThread *vmThread)
 	/* TODO is this always true? */
 	entry->osThreadName = entry->javaThreadName;
 
-	entry->index = _threadCount;
-	_threadCount++;
+	entry->javaTID = tableEntry->javaTID;
+	entry->osTID = tableEntry->nativeTID;
+	entry->index = entry->javaTID;
 
-	entry = (ThreadEntry*) hashTableAdd(_threadTable, &entryBuffer);
-	if (NULL == entry) {
-		_buildResult = OutOfMemory;
-		goto done;
-	}
+	_threadCount++;
 
 	if (NULL == _firstThreadEntry) {
 		_firstThreadEntry = entry;
@@ -930,6 +990,69 @@ VM_JFRConstantPoolTypes::addThreadEntry(J9VMThread *vmThread)
 		_previousThreadEntry->next = entry;
 	}
 	_previousThreadEntry = entry;
+
+done:
+	return;
+}
+
+void
+VM_JFRConstantPoolTypes::addJavaEventDataEntry(J9JFRJavaEventData *event)
+{
+	JavaEventDataEntry *eventData = (JavaEventDataEntry *)pool_newElement(_javaEventDataTable);
+	if (NULL == eventData) {
+		_buildResult = OutOfMemory;
+		goto done;
+	}
+	eventData->size = event->size;
+	eventData->data = (U_8 *)J9JFRJAVAEVENTDATA_EVENTDATA(event);
+
+	_javaEventDataCount += event->size;
+
+done:
+	return;
+}
+
+U_32
+VM_JFRConstantPoolTypes::addNetworkInterfaceNameEntry(const char *networkInterfaceName)
+{
+	U_32 index = U_32_MAX;
+	NetworkInterfaceNameEntry *entry = NULL;
+	size_t nameLength = 0;
+
+	Assert_VM_notNull(networkInterfaceName);
+
+	/* Search through linked list for existing entry. */
+	entry = _firstNetworkInterfaceNameEntry;
+	while (NULL != entry) {
+		if (0 == strcmp(entry->networkInterfaceName, networkInterfaceName)) {
+			index = entry->index;
+			goto done;
+		}
+		entry = entry->next;
+	}
+
+	nameLength = strlen(networkInterfaceName);
+
+	/* Not found, create new entry. */
+	entry = (NetworkInterfaceNameEntry *)j9mem_allocate_memory(sizeof(*entry) + nameLength + 1, J9MEM_CATEGORY_JFR);
+	if (NULL == entry) {
+		_buildResult = OutOfMemory;
+		goto done;
+	}
+
+	memset(entry, 0, sizeof(*entry));
+	memcpy(entry->networkInterfaceName, networkInterfaceName, nameLength + 1);
+	entry->index = _networkInterfaceNameCount;
+	_networkInterfaceNameCount += 1;
+
+	if (NULL == _firstNetworkInterfaceNameEntry) {
+		_firstNetworkInterfaceNameEntry = entry;
+	}
+
+	if (NULL != _previousNetworkInterfaceNameEntry) {
+		_previousNetworkInterfaceNameEntry->next = entry;
+	}
+	_previousNetworkInterfaceNameEntry = entry;
 
 	index = entry->index;
 
@@ -950,30 +1073,38 @@ VM_JFRConstantPoolTypes::addThreadGroupEntry(j9object_t threadGroup)
 		return 0;
 	}
 
-	entry->threadGroupName = J9VMJAVALANGTHREADGROUP_NAME(_currentThread, threadGroup);
-	_buildResult = OK;
-
-	entry = (ThreadGroupEntry *) hashTableFind(_threadGroupTable, entry);
+	entryBuffer.name = copyStringToJ9UTF8WithMemAlloc(_currentThread, J9VMJAVALANGTHREADGROUP_NAME(_currentThread, threadGroup), J9_STR_NONE, "", 0, NULL, 0);
+	if (NULL == entryBuffer.name) {
+		_buildResult = OutOfMemory;
+		goto done;
+	}
+	entry = (ThreadGroupEntry *) findInPersistentTableFirst(_vm->jfrState.checkpointEventTables.threadGroupTable, _threadGroupTable, entry);
 	if (NULL != entry) {
 		index = entry->index;
+		j9mem_free_memory(entryBuffer.name);
+		entryBuffer.name = NULL;
 		goto done;
 	} else {
 		entry = &entryBuffer;
 	}
 
 	entry->parentIndex = addThreadGroupEntry(J9VMJAVALANGTHREADGROUP_PARENT(_currentThread, threadGroup));
-	if (isResultNotOKay()) goto done;
+	if (isResultNotOKay()) {
+		j9mem_free_memory(entryBuffer.name);
+		entryBuffer.name = NULL;
+		goto done;
+	}
 
 	/* Check again to see if the Threadgroup was added recursively. */
-	entry = (ThreadGroupEntry *) hashTableFind(_threadGroupTable, entry);
+	entry = (ThreadGroupEntry *) findInPersistentTableFirst(_vm->jfrState.checkpointEventTables.threadGroupTable, _threadGroupTable, entry);
 	if (NULL != entry) {
 		index = entry->index;
+		j9mem_free_memory(entryBuffer.name);
+		entryBuffer.name = NULL;
 		goto done;
 	} else {
 		entry = &entryBuffer;
 	}
-
-	entry->name = copyStringToJ9UTF8WithMemAlloc(_currentThread, J9VMJAVALANGTHREADGROUP_NAME(_currentThread, threadGroup), J9_STR_NONE, "", 0, NULL, 0);
 
 	entry->index = _threadGroupCount;
 	_threadGroupCount++;
@@ -1000,16 +1131,15 @@ done:
 }
 
 U_32
-VM_JFRConstantPoolTypes::addStackTraceEntry(J9VMThread *vmThread, I_64 ticks, U_32 numOfFrames)
+VM_JFRConstantPoolTypes::addStackTraceEntry(U_64 threadTID, I_64 ticks, U_32 numOfFrames, U_32 stackTraceID)
 {
 	U_32 index = U_32_MAX;
 	StackTraceEntry *entry = NULL;
 	StackTraceEntry entryBuffer = {0};
 
 	entry = &entryBuffer;
-	entry->vmThread = vmThread;
+	entry->currentThreadID = threadTID;
 	entry->ticks = ticks;
-	_buildResult = OK;
 
 	entry = (StackTraceEntry *) hashTableFind(_stackTraceTable, entry);
 	if (NULL != entry) {
@@ -1024,7 +1154,7 @@ VM_JFRConstantPoolTypes::addStackTraceEntry(J9VMThread *vmThread, I_64 ticks, U_
 
 	_currentStackFrameBuffer = NULL;
 
-	entry->index = _stackTraceCount;
+	entry->index = stackTraceID;
 	entry->truncated = FALSE;
 
 	entry->next = NULL;
@@ -1061,14 +1191,13 @@ VM_JFRConstantPoolTypes::addExecutionSampleEntry(J9JFRExecutionSample *execution
 		goto done;
 	}
 
-	entry->vmThread = executionSampleData->vmThread;
 	entry->ticks = executionSampleData->startTicks;
 	entry->state = RUNNABLE; //TODO
 
-	entry->threadIndex = addThreadEntry(entry->vmThread);
-	if (isResultNotOKay()) goto done;
+	/* Use the TID directly as the thread index */
+	entry->threadIndex = executionSampleData->currentThreadTID;
 
-	entry->stackTraceIndex = consumeStackTrace(entry->vmThread, J9JFREXECUTIONSAMPLE_STACKTRACE(executionSampleData), executionSampleData->stackTraceSize);
+	entry->stackTraceIndex = consumeStackTrace(executionSampleData->currentThreadTID, J9JFREXECUTIONSAMPLE_STACKTRACE(executionSampleData), executionSampleData->stackTraceSize, executionSampleData->stackTraceID);
 	if (isResultNotOKay()) goto done;
 
 	_executionSampleCount += 1;
@@ -1089,16 +1218,11 @@ VM_JFRConstantPoolTypes::addThreadStartEntry(J9JFRThreadStart *threadStartData)
 
 	entry->ticks = threadStartData->startTicks;
 
-	entry->threadIndex = addThreadEntry(threadStartData->thread);
-	if (isResultNotOKay()) goto done;
-
-	entry->eventThreadIndex = addThreadEntry(threadStartData->thread);
-	if (isResultNotOKay()) goto done;
-
-	entry->parentThreadIndex = addThreadEntry(threadStartData->parentThread);
-	if (isResultNotOKay()) goto done;
-
-	entry->stackTraceIndex = consumeStackTrace(threadStartData->parentThread, J9JFRTHREADSTART_STACKTRACE(threadStartData), threadStartData->stackTraceSize);
+	/* Use the TIDs directly as thread indices */
+	entry->threadIndex = threadStartData->threadTID;
+	entry->eventThreadIndex = threadStartData->threadTID;
+	entry->parentThreadIndex = threadStartData->parentThreadTID;
+	entry->stackTraceIndex = consumeStackTrace(threadStartData->currentThreadTID, J9JFRTHREADSTART_STACKTRACE(threadStartData), threadStartData->stackTraceSize, threadStartData->stackTraceID);
 	if (isResultNotOKay()) goto done;
 
 	_threadStartCount += 1;
@@ -1119,11 +1243,9 @@ VM_JFRConstantPoolTypes::addThreadEndEntry(J9JFREvent *threadEndData)
 
 	entry->ticks = threadEndData->startTicks;
 
-	entry->threadIndex = addThreadEntry(threadEndData->vmThread);
-	if (isResultNotOKay()) goto done;
-
-	entry->eventThreadIndex = addThreadEntry(threadEndData->vmThread);
-	if (isResultNotOKay()) goto done;
+	/* Use the TID directly as the thread index */
+	entry->threadIndex = threadEndData->currentThreadTID;
+	entry->eventThreadIndex = threadEndData->currentThreadTID;
 
 	_threadEndCount += 1;
 
@@ -1145,13 +1267,11 @@ VM_JFRConstantPoolTypes::addThreadSleepEntry(J9JFRThreadSlept *threadSleepData)
 	entry->duration = threadSleepData->duration;
 	entry->sleepTime = threadSleepData->time;
 
-	entry->threadIndex = addThreadEntry(threadSleepData->vmThread);
-	if (isResultNotOKay()) goto done;
+	/* Use the TID directly as the thread index */
+	entry->threadIndex = threadSleepData->currentThreadTID;
+	entry->eventThreadIndex = threadSleepData->currentThreadTID;
 
-	entry->eventThreadIndex = addThreadEntry(threadSleepData->vmThread);
-	if (isResultNotOKay()) goto done;
-
-	entry->stackTraceIndex = consumeStackTrace(threadSleepData->vmThread, J9JFRTHREADSLEPT_STACKTRACE(threadSleepData), threadSleepData->stackTraceSize);
+	entry->stackTraceIndex = consumeStackTrace(threadSleepData->currentThreadTID, J9JFRTHREADSLEPT_STACKTRACE(threadSleepData), threadSleepData->stackTraceSize, threadSleepData->stackTraceID);
 	if (isResultNotOKay()) goto done;
 
 	_threadSleepCount += 1;
@@ -1176,13 +1296,11 @@ VM_JFRConstantPoolTypes::addMonitorWaitEntry(J9JFRMonitorWaited* threadWaitData)
 	entry->monitorAddress = (I_64)(U_64)threadWaitData->monitorAddress;
 	entry->timedOut = threadWaitData->timedOut;
 
-	entry->threadIndex = addThreadEntry(threadWaitData->vmThread);
-	if (isResultNotOKay()) goto done;
+	/* Use the TIDs directly as thread indices */
+	entry->threadIndex = threadWaitData->currentThreadTID;
+	entry->eventThreadIndex = threadWaitData->currentThreadTID;
 
-	entry->eventThreadIndex = addThreadEntry(threadWaitData->vmThread);
-	if (isResultNotOKay()) goto done;
-
-	entry->stackTraceIndex = consumeStackTrace(threadWaitData->vmThread, J9JFRMonitorWaitedED_STACKTRACE(threadWaitData), threadWaitData->stackTraceSize);
+	entry->stackTraceIndex = consumeStackTrace(threadWaitData->currentThreadTID, J9JFRMonitorWaitedED_STACKTRACE(threadWaitData), threadWaitData->stackTraceSize, threadWaitData->stackTraceID);
 	if (isResultNotOKay()) goto done;
 
 	entry->monitorClass = getClassEntry(threadWaitData->monitorClass);
@@ -1209,16 +1327,12 @@ VM_JFRConstantPoolTypes::addMonitorEnterEntry(J9JFRMonitorEntered *monitorEnterD
 	entry->duration = monitorEnterData->duration;
 	entry->monitorAddress = monitorEnterData->monitorAddress;
 
-	entry->threadIndex = addThreadEntry(monitorEnterData->vmThread);
-	if (isResultNotOKay()) goto done;
+	/* Use the TIDs directly as thread indices */
+	entry->threadIndex = monitorEnterData->currentThreadTID;
+	entry->previousOwnerThread = monitorEnterData->previousOwnerTID;
+	entry->eventThreadIndex = monitorEnterData->currentThreadTID;
 
-	entry->previousOwnerThread = addThreadEntry(monitorEnterData->previousOwner);
-	if (isResultNotOKay()) goto done;
-
-	entry->eventThreadIndex = addThreadEntry(monitorEnterData->vmThread);
-	if (isResultNotOKay()) goto done;
-
-	entry->stackTraceIndex = consumeStackTrace(monitorEnterData->vmThread, J9JFRMONITORENTERED_STACKTRACE(monitorEnterData), monitorEnterData->stackTraceSize);
+	entry->stackTraceIndex = consumeStackTrace(monitorEnterData->currentThreadTID, J9JFRMONITORENTERED_STACKTRACE(monitorEnterData), monitorEnterData->stackTraceSize, monitorEnterData->stackTraceID);
 	if (isResultNotOKay()) goto done;
 
 	entry->monitorClass = getClassEntry(monitorEnterData->monitorClass);
@@ -1244,14 +1358,10 @@ VM_JFRConstantPoolTypes::addThreadParkEntry(J9JFRThreadParked* threadParkData)
 	entry->duration = threadParkData->duration;
 
 	entry->parkedAddress = (U_64)threadParkData->parkedAddress;
+	entry->threadIndex = threadParkData->currentThreadTID;
+	entry->eventThreadIndex = threadParkData->currentThreadTID;
 
-	entry->threadIndex = addThreadEntry(threadParkData->vmThread);
-	if (isResultNotOKay()) goto done;
-
-	entry->eventThreadIndex = addThreadEntry(threadParkData->vmThread);
-	if (isResultNotOKay()) goto done;
-
-	entry->stackTraceIndex = consumeStackTrace(threadParkData->vmThread, J9JFRTHREADPARKED_STACKTRACE(threadParkData), threadParkData->stackTraceSize);
+	entry->stackTraceIndex = consumeStackTrace(threadParkData->currentThreadTID, J9JFRTHREADPARKED_STACKTRACE(threadParkData), threadParkData->stackTraceSize, threadParkData->stackTraceID);
 	if (isResultNotOKay()) goto done;
 
 	entry->parkedClass = getClassEntry(threadParkData->parkedClass);
@@ -1301,10 +1411,8 @@ VM_JFRConstantPoolTypes::addThreadCPULoadEntry(J9JFRThreadCPULoad *threadCPULoad
 	entry->userCPULoad = threadCPULoadData->userCPULoad;
 	entry->systemCPULoad = threadCPULoadData->systemCPULoad;
 
-	entry->threadIndex = addThreadEntry(threadCPULoadData->vmThread);
-	if (isResultNotOKay()) {
-		goto done;
-	}
+	/* Use the TID directly as the thread index */
+	entry->threadIndex = threadCPULoadData->currentThreadTID;
 
 	_threadCPULoadCount += 1;
 
@@ -1382,10 +1490,10 @@ VM_JFRConstantPoolTypes::addSystemGCEntry(J9JFRSystemGC *systemGCData)
 	entry->ticks = systemGCData->startTicks;
 	entry->duration = systemGCData->duration;
 
-	entry->eventThreadIndex = addThreadEntry(systemGCData->vmThread);
-	if (isResultNotOKay()) goto done;
+	/* Use the TID directly as the thread index */
+	entry->eventThreadIndex = systemGCData->currentThreadTID;
 
-	entry->stackTraceIndex = consumeStackTrace(systemGCData->vmThread, J9JFRSYSTEMGC_STACKTRACE(systemGCData), systemGCData->stackTraceSize);
+	entry->stackTraceIndex = consumeStackTrace(systemGCData->currentThreadTID, J9JFRSYSTEMGC_STACKTRACE(systemGCData), systemGCData->stackTraceSize, systemGCData->stackTraceID);
 	if (isResultNotOKay()) goto done;
 
 	_systemGCCount += 1;
@@ -1491,6 +1599,177 @@ done:
 }
 
 void
+VM_JFRConstantPoolTypes::addNetworkUtilizationEntry(J9JFRNetworkUtilization *networkUtilizationData)
+{
+	NetworkUtilizationEntry *entry = (NetworkUtilizationEntry *)pool_newElement(_networkUtilizationTable);
+
+	if (NULL == entry) {
+		_buildResult = OutOfMemory;
+		goto done;
+	}
+
+	entry->ticks = networkUtilizationData->startTicks;
+	entry->networkInterfaceIndex = addNetworkInterfaceNameEntry(networkUtilizationData->networkInterface);
+	entry->readRate = networkUtilizationData->readRate;
+	entry->writeRate = networkUtilizationData->writeRate;
+
+	_networkUtilizationCount += 1;
+
+done:
+	return;
+}
+
+void
+VM_JFRConstantPoolTypes::addDataLossEntry(J9JFRDataLoss *dataLossData)
+{
+	DataLossEntry *entry = (DataLossEntry *)pool_newElement(_dataLossTable);
+
+	if (NULL == entry) {
+		_buildResult = OutOfMemory;
+		goto done;
+	}
+
+	entry->ticks = dataLossData->startTicks;
+	entry->amount = dataLossData->amount;
+	entry->total = dataLossData->total;
+
+	_dataLossCount += 1;
+
+done:
+	return;
+}
+
+void
+VM_JFRConstantPoolTypes::addThreadDumpEntry(J9JFRThreadDump *threadDumpData)
+{
+	ThreadDumpEntry *entry = (ThreadDumpEntry *)pool_newElement(_threadDumpTable);
+
+	if (NULL == entry) {
+		_buildResult = OutOfMemory;
+		goto done;
+	}
+
+	entry->ticks = threadDumpData->startTicks;
+	entry->result = threadDumpData->result;
+	entry->resultLength = threadDumpData->resultLength;
+
+	_threadDumpCount += threadDumpData->resultLength;
+
+done:
+	return;
+}
+
+void
+VM_JFRConstantPoolTypes::addThreadAllocationStatistics(J9JFRThreadAllocationStatistics *threadAlocationData)
+{
+	ThreadAllocationStatisticsEntry *entry = (ThreadAllocationStatisticsEntry *)pool_newElement(_threadAllocationStatisticsTable);
+
+	if (NULL == entry) {
+		_buildResult = OutOfMemory;
+		goto done;
+	}
+
+	entry->ticks = threadAlocationData->startTicks;
+	entry->threadIndex = threadAlocationData->currentThreadTID;
+	entry->allocated = threadAlocationData->allocated;
+
+	_threadAllocationStatisticsCount += 1;
+
+done:
+	return;
+}
+
+void
+VM_JFRConstantPoolTypes::addPhysicalMemoryEntry(J9JFRPhysicalMemory *physicalMemoryData)
+{
+	PhysicalMemoryEntry *entry = (PhysicalMemoryEntry *)pool_newElement(_physicalMemoryTable);
+
+	if (NULL == entry) {
+		_buildResult = OutOfMemory;
+		goto done;
+	}
+
+	entry->ticks = physicalMemoryData->startTicks;
+	entry->totalSize = physicalMemoryData->totalSize;
+	entry->usedSize = physicalMemoryData->usedSize;
+
+	_physicalMemoryCount += 1;
+
+done:
+	return;
+}
+
+void
+VM_JFRConstantPoolTypes::addObjectAllocationSampleEntry(J9JFRObjectAllocationSample *objectAllocationSampleData)
+{
+	ObjectAllocationSampleEntry *entry =
+		(ObjectAllocationSampleEntry *)pool_newElement(_objectAllocationSampleTable);
+
+	if (NULL == entry) {
+		_buildResult = OutOfMemory;
+		goto done;
+	}
+
+	entry->ticks = objectAllocationSampleData->startTicks;
+	entry->weight = objectAllocationSampleData->weight;
+
+	entry->eventThreadIndex = objectAllocationSampleData->currentThreadTID;
+
+	entry->stackTraceIndex = consumeStackTrace(objectAllocationSampleData->currentThreadTID, J9JFROBJECTALLOCATIONSAMPLE_STACKTRACE(objectAllocationSampleData), objectAllocationSampleData->stackTraceSize, objectAllocationSampleData->stackTraceID);
+	if (isResultNotOKay()) {
+		goto done;
+	}
+
+	entry->objectClassIndex = getClassEntry(objectAllocationSampleData->objectClass);
+	if (isResultNotOKay()) {
+		goto done;
+	}
+
+	_objectAllocationSampleCount += 1;
+
+done:
+	return;
+}
+
+void
+VM_JFRConstantPoolTypes::addClassLoaderStatisticsEntry(J9JFRClassLoaderStatistics *classLoaderStatisticsData)
+{
+	ClassLoaderStatisticsEntry *entry = (ClassLoaderStatisticsEntry *)pool_newElement(_classLoaderStatisticsTable);
+
+	if (NULL == entry) {
+		_buildResult = OutOfMemory;
+		goto done;
+	}
+
+	entry->ticks = classLoaderStatisticsData->startTicks;
+	entry->classLoaderIndex = addClassLoaderEntry(classLoaderStatisticsData->classLoader);
+	if (isResultNotOKay()) {
+		goto done;
+	}
+
+	if (NULL != classLoaderStatisticsData->parentClassLoader) {
+		entry->parentClassLoaderIndex = addClassLoaderEntry(classLoaderStatisticsData->parentClassLoader);
+		if (isResultNotOKay()) {
+			goto done;
+		}
+	} else {
+		entry->parentClassLoaderIndex = 0;
+	}
+
+	entry->classLoaderData = (U_64)classLoaderStatisticsData->classLoader;
+	entry->classCount = classLoaderStatisticsData->classCount;
+	entry->chunkSize = classLoaderStatisticsData->chunkSize;
+	entry->blockSize = classLoaderStatisticsData->blockSize;
+	entry->hiddenClassCount = classLoaderStatisticsData->hiddenClassCount;
+	entry->hiddenChunkSize = classLoaderStatisticsData->hiddenChunkSize;
+	entry->hiddenBlockSize = classLoaderStatisticsData->hiddenBlockSize;
+
+	_classLoaderStatisticsCount += 1;
+done:
+	return;
+}
+
+void
 VM_JFRConstantPoolTypes::printTables()
 {
 	j9tty_printf(PORTLIB, "--------------- StringUTF8Table ---------------\n");
@@ -1512,7 +1791,16 @@ VM_JFRConstantPoolTypes::printTables()
 	hashTableForEachDo(_packageTable, &walkPackageTablePrint, _currentThread);
 
 	j9tty_printf(PORTLIB, "--------------- Thread Table ---------------\n");
-	hashTableForEachDo(_threadTable, &walkThreadTablePrint, _currentThread);
+	pool_do(_threadTable, &walkThreadTablePrint, _currentThread);
+	j9tty_printf(PORTLIB, "total count %d\n", (int)_threadCount);
+
+	j9tty_printf(PORTLIB, "--------------- ThreadStart Table ---------------\n");
+	pool_do(_threadStartTable, &walkThreadStartTablePrint, _currentThread);
+	j9tty_printf(PORTLIB, "total count %d\n", (int)_threadStartCount);
+
+	j9tty_printf(PORTLIB, "--------------- ThreadPark Table ---------------\n");
+	pool_do(_threadParkTable, &walkThreadParkTablePrint, _currentThread);
+	j9tty_printf(PORTLIB, "total count %d\n", (int)_threadParkCount);
 
 	j9tty_printf(PORTLIB, "--------------- ThreadGroup Table ---------------\n");
 	hashTableForEachDo(_threadGroupTable, &walkThreadGroupTablePrint, _currentThread);
@@ -1580,7 +1868,7 @@ VM_JFRConstantPoolTypes::freeStackStraceEntries(void *entry, void *userData)
 	return FALSE;
 }
 
-UDATA
+void
 VM_JFRConstantPoolTypes::freeThreadNameEntries(void *entry, void *userData)
 {
 	ThreadEntry *tableEntry = (ThreadEntry *) entry;
@@ -1588,12 +1876,10 @@ VM_JFRConstantPoolTypes::freeThreadNameEntries(void *entry, void *userData)
 	PORT_ACCESS_FROM_VMC(currentThread);
 
 	/* Name of the unknown thread entry cannot be freed */
-	if (0 != tableEntry->index) {
+	if (tableEntry->freeName) {
 		j9mem_free_memory(tableEntry->javaThreadName);
 	}
 	tableEntry->javaThreadName = NULL;
-
-	return FALSE;
 }
 
 UDATA
@@ -1609,5 +1895,16 @@ VM_JFRConstantPoolTypes::freeThreadGroupNameEntries(void *entry, void *userData)
 	return FALSE;
 }
 
+void
+VM_JFRConstantPoolTypes::freeNetworkInterfaceNames()
+{
+	NetworkInterfaceNameEntry *entry = _firstNetworkInterfaceNameEntry;
+
+	while (NULL != entry) {
+		NetworkInterfaceNameEntry *next = entry->next;
+		j9mem_free_memory(entry);
+		entry = next;
+	}
+}
 
 #endif /* defined(J9VM_OPT_JFR) */

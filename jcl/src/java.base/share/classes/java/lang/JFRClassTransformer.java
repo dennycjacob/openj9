@@ -24,10 +24,25 @@ package java.lang;
 
 import jdk.internal.org.objectweb.asm.*;
 
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
 
 final class JFRClassTransformer {
+
+    /*[IF JAVA_SPEC_VERSION == 17]*/
+    private static Method bytesForEagerInstrumentation;
+
+    static {
+        try {
+            Class<?> jfrUpCallClass = Class.forName("jdk.jfr.internal.JVMUpcalls");
+            bytesForEagerInstrumentation = jfrUpCallClass.getDeclaredMethod("bytesForEagerInstrumentation", long.class, boolean.class, Class.class, byte[].class);
+            bytesForEagerInstrumentation.setAccessible(true);
+        } catch (ReflectiveOperationException e) {
+            throw new RuntimeException(e);
+        }
+    }
+    /*[ENDIF] JAVA_SPEC_VERSION == 17 */
 
     private static final String EVENT_HANDLER_FIELD = "eventHandler";
     private static final String START_TIME_FIELD = "startTime";
@@ -89,7 +104,37 @@ final class JFRClassTransformer {
         ClassReader reader = new ClassReader(classBytes);
         ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
 
+        String[] className = new String[1];
+        boolean[] hasClinitSeen = { false };
+        boolean[] shouldNotInject = { false };
+
         ClassVisitor visitor = new ClassVisitor(Opcodes.ASM7, writer) {
+            @Override
+            public void visit(int version, int access, String name, String signature,
+                              String superName, String[] interfaces) {
+                className[0] = name;
+                shouldNotInject[0] = (access & Opcodes.ACC_ABSTRACT) != 0;
+                super.visit(version, access, name, signature, superName, interfaces);
+            }
+
+            @Override
+            public MethodVisitor visitMethod(int access, String name, String descriptor,
+                                             String signature, String[] exceptions) {
+                MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
+                if (!shouldNotInject[0] && "<clinit>".equals(name)) {
+                    hasClinitSeen[0] = true;
+
+					return new MethodVisitor(Opcodes.ASM7, mv) {
+                        @Override
+                        public void visitCode() {
+                            super.visitCode();
+                            emitRegister(mv, className[0]);
+                        }
+                    };
+                }
+                return mv;
+            }
+
             @Override
             public void visitEnd() {
                 for (FieldDescriptor field : fields) {
@@ -108,12 +153,33 @@ final class JFRClassTransformer {
                     }
                 }
 
+                if (!shouldNotInject[0] && !hasClinitSeen[0]) {
+                    MethodVisitor mv = super.visitMethod(
+                        Opcodes.ACC_STATIC, "<clinit>", "()V", null, null);
+                    if (mv != null) {
+                        mv.visitCode();
+                        emitRegister(mv, className[0]);
+                        mv.visitInsn(Opcodes.RETURN);
+                        mv.visitMaxs(1, 0);
+                        mv.visitEnd();
+                    }
+                }
+
                 super.visitEnd();
             }
         };
 
         reader.accept(visitor, 0);
         return writer.toByteArray();
+    }
+
+    private static void emitRegister(MethodVisitor mv, String className) {
+        mv.visitLdcInsn(Type.getObjectType(className));
+        mv.visitMethodInsn(Opcodes.INVOKESTATIC,
+            "jdk/jfr/FlightRecorder",
+            "register",
+            "(Ljava/lang/Class;)V",
+            false);
     }
 
 	/**
@@ -124,7 +190,7 @@ final class JFRClassTransformer {
 	 * @param addMethods whether to add the JFR event handler methods
 	 * @return the transformed class bytes
 	 */
-    static byte[] transformClass(byte[] classBytes, boolean addMethods) {
+    static byte[] transformClass(byte[] classBytes) {
         List<FieldDescriptor> fields = new ArrayList<>();
 
         fields.add(FieldDescriptor.staticField(EVENT_HANDLER_FIELD, OBJECT_DESC));
@@ -135,35 +201,62 @@ final class JFRClassTransformer {
 
         List<MethodDescriptor> methods = new ArrayList<>();
 
-        if (addMethods) {
-            methods.add(MethodDescriptor.publicMethod("isEnabled", "()Z", mv -> {
-                mv.visitInsn(Opcodes.ICONST_0);
-                mv.visitInsn(Opcodes.IRETURN);
-                mv.visitMaxs(1, 1);
-            }));
+        methods.add(MethodDescriptor.publicMethod("isEnabled", "()Z", mv -> {
+            mv.visitInsn(Opcodes.ICONST_0);
+            mv.visitInsn(Opcodes.IRETURN);
+            mv.visitMaxs(1, 1);
+        }));
 
-            methods.add(MethodDescriptor.publicMethod("shouldCommit", "()Z", mv -> {
-                mv.visitInsn(Opcodes.ICONST_0);
-                mv.visitInsn(Opcodes.IRETURN);
-                mv.visitMaxs(1, 1);
-            }));
+        methods.add(MethodDescriptor.publicMethod("shouldCommit", "()Z", mv -> {
+            mv.visitInsn(Opcodes.ICONST_0);
+            mv.visitInsn(Opcodes.IRETURN);
+            mv.visitMaxs(1, 1);
+        }));
 
-            methods.add(MethodDescriptor.publicMethod("commit", "()V", mv -> {
-                mv.visitInsn(Opcodes.RETURN);
-                mv.visitMaxs(0, 1);
-            }));
+        methods.add(MethodDescriptor.publicMethod("commit", "()V", mv -> {
+            mv.visitInsn(Opcodes.RETURN);
+            mv.visitMaxs(0, 1);
+        }));
 
-            methods.add(MethodDescriptor.publicMethod("end", "()V", mv -> {
-                mv.visitInsn(Opcodes.RETURN);
-                mv.visitMaxs(0, 1);
-            }));
+        methods.add(MethodDescriptor.publicMethod("end", "()V", mv -> {
+            mv.visitInsn(Opcodes.RETURN);
+            mv.visitMaxs(0, 1);
+        }));
 
-            methods.add(MethodDescriptor.publicMethod("begin", "()V", mv -> {
-                mv.visitInsn(Opcodes.RETURN);
-                mv.visitMaxs(0, 1);
-            }));
-        }
+        methods.add(MethodDescriptor.publicMethod("begin", "()V", mv -> {
+            mv.visitInsn(Opcodes.RETURN);
+            mv.visitMaxs(0, 1);
+        }));
 
         return addFieldsAndMethods(classBytes, fields, methods);
     }
+
+    /*[IF JAVA_SPEC_VERSION == 17]*/
+    static byte[] transformJFREventClass(byte[] classBytes) {
+        ClassReader reader = new ClassReader(classBytes);
+        ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+
+        ClassVisitor visitor = new ClassVisitor(Opcodes.ASM7, writer) {
+            @Override
+            public MethodVisitor visitMethod(int access, String name, String descriptor, String signature, String[] exceptions) {
+                // Remove the ACC_FINAL flag from the method access modifiers
+                int modifiedAccess = access & ~Opcodes.ACC_FINAL;
+                return super.visitMethod(modifiedAccess, name, descriptor, signature, exceptions);
+            }
+        };
+
+        reader.accept(visitor, 0);
+        return writer.toByteArray();
+    }
+
+    static byte[] transformClassAndInvokebytesForEagerInstrumentation(long traceId, boolean forceInstrumentation, Class<?> superClass, byte[] oldBytes) throws ReflectiveOperationException {
+        try {
+            oldBytes = transformClass(oldBytes);
+            return (byte[])bytesForEagerInstrumentation.invoke(null, traceId, forceInstrumentation, superClass, oldBytes);
+        } catch (Throwable t) {
+            t.printStackTrace();
+            throw t;
+        }
+    }
+    /*[ENDIF] JAVA_SPEC_VERSION == 17 */
 }

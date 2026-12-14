@@ -26,17 +26,139 @@
 
 #include "JFRChunkWriter.hpp"
 #include "JFRConstantPoolTypes.hpp"
+#if JAVA_SPEC_VERSION >= 17
+#include "JFRPeriodic.hpp"
+#include "JFRTypeMappings.hpp"
+#endif /* JAVA_SPEC_VERSION >= 17 */
 
-#define J9VM_JFR_GC_DEBUG_DUMP 1
+const VM_JFRChunkWriter::EventIds VM_JFRChunkWriter::v1Events = {
+	2,
+	3,
+	4,
+	5,
+	6,
+	7,
+	27,
+	35,
+	36,
+	38,
+	39,
+	83,
+	87,
+	88,
+	89,
+	90,
+	91,
+	92,
+	93,
+	95,
+	96,
+	97,
+	98,
+	99,
+	86,
+	100,
+	101,
+	107,
+	108,
+	109,
+	111,
+	112,
+	113,
+	114,
+	130,
+	131,
+	132,
+	133,
+	134,
+	163,
+	164,
+	165,
+	166,
+	167,
+	168,
+	169,
+	170,
+	171,
+	172,
+	173,
+	180,
+	186,
+	187,
+	188,
+	189,
+	198,
+};
 
-#include <cstdio>
-#include <cstdint>
-#include <cstring>
+#if JAVA_SPEC_VERSION >= 17
+const VM_JFRChunkWriter::EventIds VM_JFRChunkWriter::v2Events = {
+	JfrThreadStartEvent,
+	JfrThreadEndEvent,
+#if JAVA_SPEC_VERSION == 17
+	JfrThreadSleepEvent,
+#else /* JAVA_SPEC_VERSION == 17 */
+	4,
+#endif /* JAVA_SPEC_VERSION == 17 */
+	JfrThreadParkEvent,
+	JfrJavaMonitorEnterEvent,
+	JfrJavaMonitorWaitEvent,
+	JfrGCHeapSummaryEvent,
+	JfrGarbageCollectionEvent,
+	JfrSystemGCEvent,
+	JfrYoungGarbageCollectionEvent,
+	JfrOldGarbageCollectionEvent,
+	JfrObjectAllocationSampleEvent,
+	JfrJVMInformationEvent,
+	JfrOSInformationEvent,
+	JfrVirtualizationInformationEvent,
+	JfrInitialSystemPropertyEvent,
+	JfrInitialEnvironmentVariableEvent,
+	JfrSystemProcessEvent,
+	JfrCPUInformationEvent,
+	JfrCPULoadEvent,
+	JfrThreadCPULoadEvent,
+	JfrThreadContextSwitchRateEvent,
+	JfrNetworkUtilizationEvent,
+	JfrJavaThreadStatisticsEvent,
+	JfrDataLossEvent,
+	JfrClassLoadingStatisticsEvent,
+	JfrClassLoaderStatisticsEvent,
+	JfrThreadAllocationStatisticsEvent,
+	JfrPhysicalMemoryEvent,
+	JfrExecutionSampleEvent,
+	JfrThreadDumpEvent,
+	JfrNativeLibraryEvent,
+	JfrModuleRequireEvent,
+	JfrModuleExportEvent,
+	JfrGCConfigurationEvent,
+	JfrGCSurvivorConfigurationEvent,
+	JfrGCTLABConfigurationEvent,
+	JfrGCHeapConfigurationEvent,
+	JfrYoungGenerationConfigurationEvent,
+	TYPE_NETWORKINTERFACENAME,
+	TYPE_THREAD,
+	TYPE_THREADGROUP,
+	TYPE_CLASS,
+	TYPE_CLASSLOADER,
+	TYPE_METHOD,
+	TYPE_SYMBOL,
+	TYPE_THREADSTATE,
+	TYPE_GCNAME,
+	TYPE_GCCAUSE,
+	TYPE_GCWHEN,
+	TYPE_NARROWOOPMODE,
+	TYPE_MODULE,
+	TYPE_PACKAGE,
+	TYPE_STACKTRACE,
+	TYPE_FRAMETYPE,
+	TYPE_CHUNKHEADER,
+};
+#endif /* JAVA_SPEC_VERSION >= 17 */
 
 void
-VM_JFRChunkWriter::writeJFRHeader()
+VM_JFRChunkWriter::writeJFRHeader(U_8 *headerStart)
 {
-	_bufferWriter->setCursor(_jfrHeaderCursor);
+	_bufferWriter->setCursor(headerStart);
 
 	/* Magic number "FLR\0" in ASCII */
 	_bufferWriter->writeU32(0x464c5200); // 0
@@ -46,19 +168,19 @@ VM_JFRChunkWriter::writeJFRHeader()
 	_bufferWriter->writeU16(1);
 
 	/* chunk size */
-	_bufferWriter->writeU64(_bufferWriter->getSize()); // 8
+	_bufferWriter->writeU64(_vm->jfrState.lastGenerationFileCursor + _bufferWriter->getSize()); // 8
 
 	/* checkpoint offset */
-	_bufferWriter->writeU64(_bufferWriter->getFileOffsetFromStart(_checkPointEventOffset)); // 16
+	_bufferWriter->writeU64(_vm->jfrState.lastGenerationFileCursor + _bufferWriter->getFileOffsetFromStart(_checkPointEventOffset)); // 16
 
 	/* metadata offset */
-	_bufferWriter->writeU64(_bufferWriter->getFileOffsetFromStart(_metadataOffset)); // 24
+	_bufferWriter->writeU64(_vm->jfrState.lastGenerationFileCursor + _bufferWriter->getFileOffsetFromStart(_metadataOffset)); // 24
 
 	/* start time */
 	_bufferWriter->writeU64(_vm->jfrState.chunkStartTime); // 32
 
-	/* duration */
-	_bufferWriter->writeU64(0); // 40
+	/* duration in nanos */
+	_bufferWriter->writeU64(_chunkDuration); // 40
 
 	/* start ticks */
 	_bufferWriter->writeU64(_vm->jfrState.chunkStartTicks); // 48
@@ -67,7 +189,7 @@ VM_JFRChunkWriter::writeJFRHeader()
 	_bufferWriter->writeU64(1000000000); // 56
 
 	/* file state or generation */
-	_bufferWriter->writeU8(0); // 64 // TODO ???
+	_bufferWriter->writeU8(_newChunk ? 0 : _vm->jfrState.chunkGeneration); // 64
 
 	/* pad */
 	_bufferWriter->writeU16(0); // 65
@@ -77,6 +199,37 @@ VM_JFRChunkWriter::writeJFRHeader()
 		flags |= JFR_HEADER_SPECIALFLAGS_LAST_CHUNK;
 	}
 	_bufferWriter->writeU8(flags);
+}
+
+U_8 *
+VM_JFRChunkWriter::writeCheckpointHeader()
+{
+	U_8 *dataStart = writeCheckpointEventHeader(FlushHeader, 1);
+
+	/* class ID */
+	_bufferWriter->writeLEB128(events->ChunkHeaderID);
+
+	/* entry count */
+	_bufferWriter->writeLEB128(1);
+
+	/* write index */
+	_bufferWriter->writeLEB128(1);
+
+	/* header length */
+	_bufferWriter->writeLEB128(VM_JFRChunkWriter::JFR_CHUNK_HEADER_SIZE);
+
+	_checkpointHeaderStart = _bufferWriter->getAndIncCursor(JFR_CHUNK_HEADER_SIZE);
+
+	/* The chunk header points to the last checkpoint event written. */
+	_checkPointEventOffset = dataStart;
+
+	/* write size */
+	writeEventSize(dataStart);
+
+	/* Write the header inside the checkpoint event, then the one at the start of the chunk. */
+	writeJFRHeader(_checkpointHeaderStart);
+
+	return dataStart;
 }
 
 U_8 *
@@ -102,7 +255,11 @@ VM_JFRChunkWriter::writeJFRMetadata()
 	_bufferWriter->writeLEB128((U_64)0);
 
 	/* metadata ID */
-	_bufferWriter->writeLEB128((U_64)METADATA_ID);
+	if (_isJFRv2) {
+		_bufferWriter->writeLEB128(_vm->jfrState.metadataID);
+	} else {
+		_bufferWriter->writeLEB128((U_64)METADATA_ID);
+	}
 
 
 	U_8 *blobStart = _bufferWriter->getCursor();
@@ -141,16 +298,11 @@ VM_JFRChunkWriter::writeJFRMetadata()
 U_8 *
 VM_JFRChunkWriter::writeCheckpointEventHeader(CheckpointTypeMask typeMask, U_32 cpCount)
 {
-	/* write delta offset in previous checkpoint event */
-	if (NULL != _previousCheckpointDelta) {
-		_bufferWriter->writeLEB128PaddedU72(
-				_previousCheckpointDelta,
-				_bufferWriter->getFileOffset(_bufferWriter->getCursor(), _lastDataStart));
-	}
-
 	/* reserve size field */
 	U_8 *dataStart = reserveEventSize();
-	_lastDataStart = dataStart;
+
+	/* To account chunk spanning multiple generations. */
+	I_64 absoluteDataStart = _vm->jfrState.lastGenerationFileCursor + _bufferWriter->getFileOffsetFromStart(dataStart);
 
 	if (_debug) {
 		j9tty_printf(
@@ -168,17 +320,13 @@ VM_JFRChunkWriter::writeCheckpointEventHeader(CheckpointTypeMask typeMask, U_32 
 	/* duration */
 	_bufferWriter->writeLEB128((U_64)0);
 
-	/* reserve delta offset to next checkpoint event */
-	_previousCheckpointDelta = _bufferWriter->getCursor();
-	_bufferWriter->writeLEB128PaddedU72(0);
-
-	if (_debug) {
-		j9tty_printf(
-				PORTLIB,
-				"next pointer=0x%llX val=%llu\n",
-				_bufferWriter->getFileOffsetFromStart(_previousCheckpointDelta),
-				VM_BufferWriter::convertFromLEB128ToU64(_previousCheckpointDelta));
+	/* Write the negative delta offset to the previous checkpoint event, or 0 if there is none. */
+	U_64 deltaToPrevious = 0;
+	if (0 != _lastDataStart) {
+		deltaToPrevious = (U_64)(_lastDataStart - absoluteDataStart);
 	}
+	_bufferWriter->writeLEB128(deltaToPrevious);
+	_lastDataStart = absoluteDataStart;
 
 	/* type mask */
 	_bufferWriter->writeU8(typeMask);
@@ -221,10 +369,10 @@ VM_JFRChunkWriter::writeStringLiteral(const char *string)
 U_8 *
 VM_JFRChunkWriter::writeThreadStateCheckpointEvent()
 {
-	U_8 *dataStart = writeCheckpointEventHeader(Generic, 1);
+	U_8 *dataStart = writeCheckpointEventHeader(Statics, 1);
 
 	/* class ID */
-	_bufferWriter->writeLEB128(ThreadStateID);
+	_bufferWriter->writeLEB128(events->ThreadStateID);
 
 	/* number of states */
 	_bufferWriter->writeLEB128(THREADSTATE_COUNT);
@@ -259,7 +407,7 @@ VM_JFRChunkWriter::writePackageCheckpointEvent()
 		dataStart = writeCheckpointEventHeader(Generic, 1);
 
 		/* class ID */
-		_bufferWriter->writeLEB128(PackageID);
+		_bufferWriter->writeLEB128(events->PackageID);
 
 		/* number of states */
 		_bufferWriter->writeLEB128(_constantPoolTypes.getPackageCount());
@@ -270,7 +418,7 @@ VM_JFRChunkWriter::writePackageCheckpointEvent()
 			_bufferWriter->writeLEB128(entry->index);
 
 			/* name index */
-			_bufferWriter->writeLEB128(_constantPoolTypes.getStringUTF8Count() + entry->index);
+			_bufferWriter->writeLEB128(entry->symbolTableEntry);
 
 			/* module index */
 			_bufferWriter->writeLEB128(entry->moduleIndex);
@@ -297,7 +445,7 @@ VM_JFRChunkWriter::writeMethodCheckpointEvent()
 		dataStart = writeCheckpointEventHeader(Generic, 1);
 
 		/* class ID */
-		_bufferWriter->writeLEB128(MethodID);
+		_bufferWriter->writeLEB128(events->MethodID);
 
 		/* number of states */
 		_bufferWriter->writeLEB128(_constantPoolTypes.getMethodCount());
@@ -341,7 +489,7 @@ VM_JFRChunkWriter::writeClassloaderCheckpointEvent()
 		dataStart = writeCheckpointEventHeader(Generic, 1);
 
 		/* class ID */
-		_bufferWriter->writeLEB128(ClassLoaderID);
+		_bufferWriter->writeLEB128(events->ClassLoaderID);
 
 		/* number of states */
 		_bufferWriter->writeLEB128(_constantPoolTypes.getClassloaderCount());
@@ -376,7 +524,7 @@ VM_JFRChunkWriter:: writeClassCheckpointEvent()
 		dataStart = writeCheckpointEventHeader(Generic, 1);
 
 		/* class ID */
-		_bufferWriter->writeLEB128(ClassID);
+		_bufferWriter->writeLEB128(events->ClassID);
 
 		/* number of states */
 		_bufferWriter->writeLEB128(_constantPoolTypes.getClassCount());
@@ -420,7 +568,7 @@ VM_JFRChunkWriter::writeModuleCheckpointEvent()
 		dataStart = writeCheckpointEventHeader(Generic, 1);
 
 		/* class ID */
-		_bufferWriter->writeLEB128(ModuleID);
+		_bufferWriter->writeLEB128(events->ModuleID);
 
 		/* number of states */
 		_bufferWriter->writeLEB128(_constantPoolTypes.getModuleCount());
@@ -458,10 +606,10 @@ VM_JFRChunkWriter::writeThreadCheckpointEvent()
 	U_8 *dataStart = NULL;
 
 	if (_constantPoolTypes.getThreadCount() > 0) {
-		dataStart = writeCheckpointEventHeader(Generic, 1);
+		dataStart = writeCheckpointEventHeader(Thread, 1);
 
 		/* class ID */
-		_bufferWriter->writeLEB128(ThreadID);
+		_bufferWriter->writeLEB128(events->ThreadID);
 
 		/* number of states */
 		_bufferWriter->writeLEB128(_constantPoolTypes.getThreadCount());
@@ -505,7 +653,7 @@ VM_JFRChunkWriter::writeThreadGroupCheckpointEvent()
 		dataStart = writeCheckpointEventHeader(Generic, 1);
 
 		/* class ID */
-		_bufferWriter->writeLEB128(ThreadGroupID);
+		_bufferWriter->writeLEB128(events->ThreadGroupID);
 
 		/* number of states */
 		_bufferWriter->writeLEB128(_constantPoolTypes.getThreadGroupCount());
@@ -534,10 +682,10 @@ VM_JFRChunkWriter::writeThreadGroupCheckpointEvent()
 U_8 *
 VM_JFRChunkWriter::writeFrameTypeCheckpointEvent()
 {
-	U_8 *dataStart = writeCheckpointEventHeader(Generic, 1);
+	U_8 *dataStart = writeCheckpointEventHeader(Statics, 1);
 
 	/* class ID */
-	_bufferWriter->writeLEB128(FrameTypeID);
+	_bufferWriter->writeLEB128(events->FrameTypeID);
 
 	/* number of states */
 	_bufferWriter->writeLEB128(FrameTypeCount);
@@ -576,29 +724,64 @@ VM_JFRChunkWriter::writeSymbolTableCheckpointEvent()
 {
 	U_8 *dataStart = NULL;
 
-	if (_constantPoolTypes.getPackageCount() > 0) {
+	if (_constantPoolTypes.getSymbolTableCount() > 0) {
+		UDATA globalStringTableCount = _vm->jfrState.checkpointEventTables.globalStringTableCount;
 		dataStart = writeCheckpointEventHeader(Generic, 1);
 
 		/* class ID */
-		_bufferWriter->writeLEB128(SymbolID);
+		_bufferWriter->writeLEB128(events->SymbolID);
 
 		/* number of states */
 		UDATA stringCount = _constantPoolTypes.getStringUTF8Count();
 		UDATA packageCount = _constantPoolTypes.getPackageCount();
-		_bufferWriter->writeLEB128(stringCount + packageCount);
+		UDATA symbolCount = stringCount + packageCount;
+		if (0 == globalStringTableCount) {
+			/* The default package is counted in both stringCount and packageCount but is written once. */
+			symbolCount -= 1;
+		}
+		_bufferWriter->writeLEB128(symbolCount);
 
-		for (UDATA i = 0; i < stringCount; i++) {
-			StringUTF8Entry *stringEntry = (StringUTF8Entry*)_constantPoolTypes.getSymbolTableEntry(i);
+		if (0 == globalStringTableCount) {
+			_bufferWriter->writeLEB128(0);
+			writeUTF8String(((StringUTF8Entry *)_constantPoolTypes.getSymbolTableEntry(0))->string);
+			_bufferWriter->writeLEB128(1);
+			writeUTF8String(((StringUTF8Entry *)_constantPoolTypes.getSymbolTableEntry(1))->string);
+			_bufferWriter->writeLEB128(2);
+			writeUTF8String(((StringUTF8Entry *)_constantPoolTypes.getSymbolTableEntry(2))->string);
+			_bufferWriter->writeLEB128(3);
+			writeUTF8String(((StringUTF8Entry *)_constantPoolTypes.getSymbolTableEntry(3))->string);
+			_bufferWriter->writeLEB128(4);
+			PackageEntry *defaultPackage = ((PackageEntry *)_constantPoolTypes.getSymbolTableEntry(4));
+			writeUTF8String(defaultPackage->packageName, defaultPackage->packageNameLength);
 
-			/* write index */
-			_bufferWriter->writeLEB128(i);
+			for (UDATA i = 5; i < stringCount; i++) {
+				StringUTF8Entry *stringEntry = (StringUTF8Entry *)_constantPoolTypes.getSymbolTableEntry(i);
 
-			/* write string */
-			writeUTF8String(stringEntry->string);
+				/* write index */
+				_bufferWriter->writeLEB128(i);
+
+				/* write string */
+				writeUTF8String(stringEntry->string);
+			}
+		} else {
+			for (UDATA i = globalStringTableCount; i < (globalStringTableCount + stringCount); i++) {
+				StringUTF8Entry *stringEntry = (StringUTF8Entry *)_constantPoolTypes.getSymbolTableEntry(i);
+
+				/* write index */
+				_bufferWriter->writeLEB128(i);
+
+				/* write string */
+				writeUTF8String(stringEntry->string);
+			}
 		}
 
-		for (UDATA i = stringCount; i < (stringCount + packageCount); i++) {
-			PackageEntry *packageEntry = (PackageEntry*)_constantPoolTypes.getSymbolTableEntry(i);
+		UDATA packageLimit = stringCount + packageCount;
+		if (0 == globalStringTableCount) {
+			packageLimit -= 1;
+		}
+
+		for (UDATA i = globalStringTableCount + stringCount; i < (globalStringTableCount + packageLimit); i++) {
+			PackageEntry *packageEntry = (PackageEntry *)_constantPoolTypes.getSymbolTableEntry(i);
 
 			/* write index */
 			_bufferWriter->writeLEB128(i);
@@ -623,7 +806,7 @@ VM_JFRChunkWriter::writeStacktraceCheckpointEvent()
 		dataStart = writeCheckpointEventHeader(Generic, 1);
 
 		/* class ID */
-		_bufferWriter->writeLEB128(StackTraceID);
+		_bufferWriter->writeLEB128(events->StackTraceID);
 
 		/* number of states */
 		_bufferWriter->writeLEB128(_constantPoolTypes.getStackTraceCount());
@@ -667,6 +850,37 @@ VM_JFRChunkWriter::writeStacktraceCheckpointEvent()
 }
 
 U_8 *
+VM_JFRChunkWriter::writeNetworkInterfaceNameCheckpointEvent()
+{
+	U_8 *dataStart = NULL;
+
+	if (_constantPoolTypes.getNetworkInterfaceNameCount() > 0) {
+		dataStart = writeCheckpointEventHeader(Generic, 1);
+
+		/* Write class ID. */
+		_bufferWriter->writeLEB128(events->NetworkInterfaceNameID);
+
+		/* Write number of entries. */
+		_bufferWriter->writeLEB128(_constantPoolTypes.getNetworkInterfaceNameCount());
+
+		NetworkInterfaceNameEntry *entry = _constantPoolTypes.getNetworkInterfaceNameEntry();
+		while (NULL != entry) {
+			/* Write index. */
+			_bufferWriter->writeLEB128(entry->index);
+
+			/* Write network interface name. */
+			writeStringLiteral(entry->networkInterfaceName);
+			entry = entry->next;
+		}
+
+		/* Write size. */
+		writeEventSize(dataStart);
+	}
+
+	return dataStart;
+}
+
+U_8 *
 VM_JFRChunkWriter::writeJVMInformationEvent()
 {
 	JVMInformationEntry *jvmInfo= &(VM_JFRConstantPoolTypes::getJFRConstantEvents(_vm)->JVMInfoEntry);
@@ -675,7 +889,7 @@ VM_JFRChunkWriter::writeJVMInformationEvent()
 	U_8 *dataStart = reserveEventSize();
 
 	/* write event type */
-	_bufferWriter->writeLEB128(JVMInformationID);
+	_bufferWriter->writeLEB128(events->JVMInformationID);
 
 	/* write start time */
 	_bufferWriter->writeLEB128(j9time_nano_time());
@@ -713,7 +927,7 @@ VM_JFRChunkWriter::writePhysicalMemoryEvent()
 	/* reserve size field */
 	U_8 *dataStart = reserveEventSize();
 
-	_bufferWriter->writeLEB128(PhysicalMemoryID);
+	_bufferWriter->writeLEB128(events->PhysicalMemoryID);
 
 	/* write start time */
 	_bufferWriter->writeLEB128(j9time_nano_time());
@@ -743,7 +957,7 @@ VM_JFRChunkWriter::writeCPUInformationEvent()
 	U_8 *dataStart = reserveEventSize();
 
 	/* write event type */
-	_bufferWriter->writeLEB128(CPUInformationID);
+	_bufferWriter->writeLEB128(events->CPUInformationID);
 
 	/* write start time */
 	_bufferWriter->writeLEB128(j9time_nano_time());
@@ -778,7 +992,7 @@ VM_JFRChunkWriter::writeVirtualizationInformationEvent()
 	U_8 *dataStart = reserveEventSize();
 
 	/* write event type */
-	_bufferWriter->writeLEB128(VirtualizationInformationID);
+	_bufferWriter->writeLEB128(events->VirtualizationInformationID);
 
 	/* write start time */
 	_bufferWriter->writeLEB128(j9time_nano_time());
@@ -801,7 +1015,7 @@ VM_JFRChunkWriter::writeOSInformationEvent()
 	U_8 *dataStart = reserveEventSize();
 
 	/* write event type */
-	_bufferWriter->writeLEB128(OSInformationID);
+	_bufferWriter->writeLEB128(events->OSInformationID);
 
 	/* write start time */
 	_bufferWriter->writeLEB128(j9time_nano_time());
@@ -818,10 +1032,10 @@ VM_JFRChunkWriter::writeOSInformationEvent()
 void
 VM_JFRChunkWriter::writeNarrowOOPModeTypesEvent()
 {
-	U_8 *dataStart = writeCheckpointEventHeader(Generic, 1);
+	U_8 *dataStart = writeCheckpointEventHeader(Statics, 1);
 
 	/* class ID */
-	_bufferWriter->writeLEB128(NarrowOopModesID);
+	_bufferWriter->writeLEB128(events->NarrowOopModesID);
 
 	/* number of states */
 	_bufferWriter->writeLEB128(OOPModeTypeCount);
@@ -841,10 +1055,10 @@ VM_JFRChunkWriter::writeNarrowOOPModeTypesEvent()
 void
 VM_JFRChunkWriter::writeGCNameTypesEvent()
 {
-	U_8 *dataStart = writeCheckpointEventHeader(Generic, 1);
+	U_8 *dataStart = writeCheckpointEventHeader(Statics, 1);
 
 	/* class ID */
-	_bufferWriter->writeLEB128(GCNamesID);
+	_bufferWriter->writeLEB128(events->GCNamesID);
 
 	/* number of states */
 	_bufferWriter->writeLEB128(GCNameTypeCount);
@@ -864,10 +1078,10 @@ VM_JFRChunkWriter::writeGCNameTypesEvent()
 void
 VM_JFRChunkWriter::writeGCCauseTypesEvent()
 {
-	U_8 *dataStart = writeCheckpointEventHeader(Generic, 1);
+	U_8 *dataStart = writeCheckpointEventHeader(Statics, 1);
 
 	/* class ID */
-	_bufferWriter->writeLEB128(GCCausesID);
+	_bufferWriter->writeLEB128(events->GCCausesID);
 
 	/* number of states */
 	_bufferWriter->writeLEB128(GCCauseTypeCount);
@@ -885,6 +1099,29 @@ VM_JFRChunkWriter::writeGCCauseTypesEvent()
 }
 
 void
+VM_JFRChunkWriter::writeGCWhenTypesEvent()
+{
+	U_8 *dataStart = writeCheckpointEventHeader(Statics, 1);
+
+	/* class ID */
+	_bufferWriter->writeLEB128(events->GCWhensID);
+
+	/* number of states */
+	_bufferWriter->writeLEB128(GCWhenTypeCount);
+
+	for (int i = 0; i < GCWhenTypeCount; i++) {
+		/* constant index */
+		_bufferWriter->writeLEB128(i);
+
+		/* write string */
+		writeStringLiteral(gcWhens[i]);
+	}
+
+	/* write size */
+	writeEventSize(dataStart);
+}
+
+void
 VM_JFRChunkWriter::writeGCHeapConfigurationEvent()
 {
 	GCHeapConfigurationEntry *gcConfig = &(VM_JFRConstantPoolTypes::getJFRConstantEvents(_vm)->GCHeapConfigEntry);
@@ -893,7 +1130,7 @@ VM_JFRChunkWriter::writeGCHeapConfigurationEvent()
 	U_8 *dataStart = reserveEventSize();
 
 	/* write event type */
-	_bufferWriter->writeLEB128(GCHeapConfigID);
+	_bufferWriter->writeLEB128(events->GCHeapConfigID);
 
 	/* write event start time */
 	_bufferWriter->writeLEB128(j9time_nano_time());
@@ -932,7 +1169,7 @@ VM_JFRChunkWriter::writeYoungGenerationConfigurationEvent()
 	U_8 *dataStart = reserveEventSize();
 
 	/* write event type */
-	_bufferWriter->writeLEB128(YoungGenerationConfigID);
+	_bufferWriter->writeLEB128(events->YoungGenerationConfigID);
 
 	/* write event start time */
 	_bufferWriter->writeLEB128(j9time_nano_time());
@@ -951,6 +1188,104 @@ VM_JFRChunkWriter::writeYoungGenerationConfigurationEvent()
 }
 
 void
+VM_JFRChunkWriter::writeGCTLABConfigurationEvent()
+{
+	GCTLABConfigurationEntry *tlabConfig = &(VM_JFRConstantPoolTypes::getJFRConstantEvents(_vm)->GCTLABConfigEntry);
+
+	/* reserve size field */
+	U_8 *dataStart = reserveEventSize();
+
+	/* write event type */
+	_bufferWriter->writeLEB128(events->GCTLABConfigurationID);
+
+	/* write event start time */
+	_bufferWriter->writeLEB128(j9time_nano_time());
+
+	/* write whether TLABs are in use */
+	_bufferWriter->writeBoolean(tlabConfig->usesTLABs);
+
+	/* write minimum TLAB size */
+	_bufferWriter->writeLEB128(tlabConfig->minTLABSize);
+
+	/* write TLAB refill waste limit */
+	_bufferWriter->writeLEB128(tlabConfig->tlabRefillWasteLimit);
+
+	/* write event size */
+	writeEventSize(dataStart);
+}
+
+void
+VM_JFRChunkWriter::writeGCConfigurationEvent()
+{
+	GCConfigurationEntry *gcConfig = &(VM_JFRConstantPoolTypes::getJFRConstantEvents(_vm)->GCConfigEntry);
+
+	/* reserve size field */
+	U_8 *dataStart = reserveEventSize();
+
+	/* write event type */
+	_bufferWriter->writeLEB128(events->GCConfigurationID);
+
+	/* write event start time */
+	_bufferWriter->writeLEB128(j9time_nano_time());
+
+	/* write young collector name */
+	_bufferWriter->writeLEB128(gcConfig->youngCollector);
+
+	/* write old collector name */
+	_bufferWriter->writeLEB128(gcConfig->oldCollector);
+
+	/* write parallel GC thread count */
+	_bufferWriter->writeLEB128(gcConfig->parallelGCThreads);
+
+	/* write concurrent GC thread count */
+	_bufferWriter->writeLEB128(gcConfig->concurrentGCThreads);
+
+	/* write whether dynamic GC threads are used */
+	_bufferWriter->writeBoolean(gcConfig->usesDynamicGCThreads);
+
+	/* write whether explicit GC is concurrent */
+	_bufferWriter->writeBoolean(gcConfig->isExplicitGCConcurrent);
+
+	/* write whether explicit GC is disabled */
+	_bufferWriter->writeBoolean(gcConfig->isExplicitGCDisabled);
+
+	/* write pause target (use padded U72 form to handle -1 sentinel for "not applicable",
+	 * which as U_64 = 0xFFFFFFFFFFFFFFFF needs 10 bytes in variable-length LEB128 but
+	 * only 9 bytes with the padded form — matching LEB128_64_SIZE in GC_CONFIGURATION_EVENT_SIZE) */
+	_bufferWriter->writeLEB128PaddedU72((U_64)gcConfig->pauseTarget);
+
+	/* write GC time ratio */
+	_bufferWriter->writeLEB128(gcConfig->gcTimeRatio);
+
+	/* write event size */
+	writeEventSize(dataStart);
+}
+
+void
+VM_JFRChunkWriter::writeGCSurvivorConfigurationEvent()
+{
+	GCSurvivorConfigurationEntry *survivorConfig = &(VM_JFRConstantPoolTypes::getJFRConstantEvents(_vm)->GCSurvivorConfigEntry);
+
+	/* reserve size field */
+	U_8 *dataStart = reserveEventSize();
+
+	/* write event type */
+	_bufferWriter->writeLEB128(events->GCSurvivorConfigurationID);
+
+	/* write event start time */
+	_bufferWriter->writeLEB128(j9time_nano_time());
+
+	/* write maximum tenuring threshold */
+	_bufferWriter->writeLEB128(survivorConfig->maxTenuringThreshold);
+
+	/* write initial tenuring threshold */
+	_bufferWriter->writeLEB128(survivorConfig->initialTenuringThreshold);
+
+	/* write event size */
+	writeEventSize(dataStart);
+}
+
+void
 VM_JFRChunkWriter::writeInitialSystemPropertyEvents(J9JavaVM *vm)
 {
 	pool_state walkState;
@@ -961,7 +1296,7 @@ VM_JFRChunkWriter::writeInitialSystemPropertyEvents(J9JavaVM *vm)
 		U_8 *dataStart = reserveEventSize();
 
 		/* write event type */
-		_bufferWriter->writeLEB128(InitialSystemPropertyID);
+		_bufferWriter->writeLEB128(events->InitialSystemPropertyID);
 
 		/* write start time */
 		_bufferWriter->writeLEB128(j9time_nano_time());
@@ -1007,7 +1342,7 @@ VM_JFRChunkWriter::writeInitialEnvironmentVariableEvents()
 						const char *equalChar = strchr(envElement.nameAndValue, '=');
 
 						/* write event type */
-						_bufferWriter->writeLEB128(InitialEnvironmentVariableID);
+						_bufferWriter->writeLEB128(events->InitialEnvironmentVariableID);
 
 						/* write start time */
 						_bufferWriter->writeLEB128(j9time_nano_time());
@@ -1031,14 +1366,15 @@ VM_JFRChunkWriter::writeInitialEnvironmentVariableEvents()
 void
 VM_JFRChunkWriter::writeClassLoadingStatisticsEvent(void *anElement, void *userData)
 {
-	ClassLoadingStatisticsEntry *entry = (ClassLoadingStatisticsEntry  *)anElement;
-	VM_BufferWriter *_bufferWriter = (VM_BufferWriter *)userData;
+	ClassLoadingStatisticsEntry *entry = (ClassLoadingStatisticsEntry *)anElement;
+	VM_JFRChunkWriter *writer = (VM_JFRChunkWriter *)userData;
+	VM_BufferWriter *_bufferWriter = writer->_bufferWriter;
 
 	/* reserve size field */
-	U_8 *dataStart = reserveEventSize(_bufferWriter );
+	U_8 *dataStart = reserveEventSize(_bufferWriter);
 
 	/* write event type */
-	_bufferWriter->writeLEB128(ClassLoadingStatisticsID);
+	_bufferWriter->writeLEB128(writer->events->ClassLoadingStatisticsID);
 
 	/* write start time */
 	_bufferWriter->writeLEB128(entry->ticks);
@@ -1057,13 +1393,14 @@ void
 VM_JFRChunkWriter::writeClassLoaderStatisticsEvent(void *anElement, void *userData)
 {
 	ClassLoaderStatisticsEntry *entry = (ClassLoaderStatisticsEntry *)anElement;
-	VM_BufferWriter *_bufferWriter = (VM_BufferWriter *)userData;
+	VM_JFRChunkWriter *writer = (VM_JFRChunkWriter *)userData;
+	VM_BufferWriter *_bufferWriter = writer->_bufferWriter;
 
 	/* reserve size field */
 	U_8 *dataStart = reserveEventSize(_bufferWriter);
 
 	/* write event type */
-	_bufferWriter->writeLEB128(ClassLoaderStatisticsID);
+	_bufferWriter->writeLEB128(writer->events->ClassLoaderStatisticsID);
 
 	/* write start time */
 	_bufferWriter->writeLEB128(entry->ticks);
@@ -1104,16 +1441,43 @@ VM_JFRChunkWriter::writeClassLoaderStatisticsEvent(void *anElement, void *userDa
 }
 
 void
-VM_JFRChunkWriter::writeThreadContextSwitchRateEvent(void *anElement, void *userData)
+VM_JFRChunkWriter::writeThreadAllocationStatisticsEvent(void *anElement, void *userData)
 {
-	ThreadContextSwitchRateEntry *entry = (ThreadContextSwitchRateEntry *)anElement;
-	VM_BufferWriter *_bufferWriter = (VM_BufferWriter *)userData;
+	ThreadAllocationStatisticsEntry *entry = (ThreadAllocationStatisticsEntry *)anElement;
+	VM_JFRChunkWriter *writer = (VM_JFRChunkWriter *)userData;
+	VM_BufferWriter *_bufferWriter = writer->_bufferWriter;
 
 	/* reserve size field */
 	U_8 *dataStart = reserveEventSize(_bufferWriter);
 
 	/* write event type */
-	_bufferWriter->writeLEB128(ThreadContextSwitchRateID);
+	_bufferWriter->writeLEB128(writer->events->ThreadAllocationStatisticsID);
+
+	/* write start time */
+	_bufferWriter->writeLEB128(entry->ticks);
+
+	/* write allocated bytes */
+	_bufferWriter->writeLEB128(entry->allocated);
+
+	/* write thread */
+	_bufferWriter->writeLEB128(entry->threadIndex);
+
+	/* write size */
+	writeEventSize(_bufferWriter, dataStart);
+}
+
+void
+VM_JFRChunkWriter::writeThreadContextSwitchRateEvent(void *anElement, void *userData)
+{
+	ThreadContextSwitchRateEntry *entry = (ThreadContextSwitchRateEntry *)anElement;
+	VM_JFRChunkWriter *writer = (VM_JFRChunkWriter *)userData;
+	VM_BufferWriter *_bufferWriter = writer->_bufferWriter;
+
+	/* reserve size field */
+	U_8 *dataStart = reserveEventSize(_bufferWriter);
+
+	/* write event type */
+	_bufferWriter->writeLEB128(writer->events->ThreadContextSwitchRateID);
 
 	/* write start time */
 	_bufferWriter->writeLEB128(entry->ticks);
@@ -1129,13 +1493,14 @@ void
 VM_JFRChunkWriter::writeThreadStatisticsEvent(void *anElement, void *userData)
 {
 	ThreadStatisticsEntry *entry = (ThreadStatisticsEntry *)anElement;
-	VM_BufferWriter *_bufferWriter = (VM_BufferWriter *)userData;
+	VM_JFRChunkWriter *writer = (VM_JFRChunkWriter *)userData;
+	VM_BufferWriter *_bufferWriter = writer->_bufferWriter;
 
 	/* reserve event size */
 	U_8 *dataStart = reserveEventSize(_bufferWriter);
 
 	/* write event type */
-	_bufferWriter->writeLEB128(ThreadStatisticsID);
+	_bufferWriter->writeLEB128(writer->events->ThreadStatisticsID);
 
 	/* write start ticks */
 	_bufferWriter->writeLEB128(entry->ticks);
@@ -1156,84 +1521,6 @@ VM_JFRChunkWriter::writeThreadStatisticsEvent(void *anElement, void *userData)
 	writeEventSize(_bufferWriter, dataStart);
 }
 
-static void
-writeObject(J9JavaVM *vm, j9object_t obj, VM_BufferWriter *bufferWriter)
-{
-	J9ROMClass *romClass = NULL;
-	if (J9VM_IS_INITIALIZED_HEAPCLASS_VM(vm, obj)) {
-		romClass = J9VM_J9CLASS_FROM_HEAPCLASS_VM(vm, obj)->romClass;
-	} else {
-		romClass = J9OBJECT_CLAZZ_VM(vm, obj)->romClass;
-	}
-
-	J9UTF8 *className = J9ROMCLASS_CLASSNAME(romClass);
-	bufferWriter->writeFormattedString("%.*s@%p", J9UTF8_LENGTH(className), J9UTF8_DATA(className), obj);
-}
-
-static UDATA
-stackWalkCallback(J9VMThread *vmThread, J9StackWalkState *state)
-{
-	J9JavaVM *vm = vmThread->javaVM;
-	J9ObjectMonitorInfo *monitorInfo = (J9ObjectMonitorInfo *)state->userData2;
-	IDATA *monitorCount = (IDATA *)(&state->userData3);
-	J9Method *method = state->method;
-	J9Class *methodClass = J9_CLASS_FROM_METHOD(method);
-	J9UTF8 *className = J9ROMCLASS_CLASSNAME(methodClass->romClass);
-	J9ROMMethod *romMethod = J9_ROM_METHOD_FROM_RAM_METHOD(method);
-	J9UTF8 *methodName = J9ROMMETHOD_NAME(romMethod);
-
-	VM_BufferWriter *bufferWriter = (VM_BufferWriter *)state->userData1;
-
-	bufferWriter->writeFormattedString(
-			"at %.*s.%.*s",
-			J9UTF8_LENGTH(className), J9UTF8_DATA(className),
-			J9UTF8_LENGTH(methodName), J9UTF8_DATA(methodName));
-
-	if (J9_ARE_ANY_BITS_SET(romMethod->modifiers, J9AccNative)) {
-		bufferWriter->writeFormattedString("(Native Method)\n");
-	} else {
-		UDATA offsetPC = state->bytecodePCOffset;
-		bool compiledMethod = (NULL != state->jitInfo);
-		J9UTF8 *sourceFile = getSourceFileNameForROMClass(vm, methodClass->classLoader, methodClass->romClass);
-		if (NULL != sourceFile) {
-			bufferWriter->writeFormattedString(
-					"(%.*s", J9UTF8_LENGTH(sourceFile), J9UTF8_DATA(sourceFile));
-
-			UDATA lineNumber = getLineNumberForROMClass(vm, method, offsetPC);
-
-			if ((UDATA)-1 != lineNumber) {
-				bufferWriter->writeFormattedString(":%zu", lineNumber);
-			}
-
-			if (compiledMethod) {
-				bufferWriter->writeFormattedString("(Compiled Code)");
-			}
-
-			bufferWriter->writeFormattedString(")\n");
-		} else {
-			bufferWriter->writeFormattedString("(Bytecode PC: %zu", offsetPC);
-			if (compiledMethod) {
-				bufferWriter->writeFormattedString("(Compiled Code)");
-			}
-			bufferWriter->writeFormattedString(")\n");
-		}
-
-		/* Use a while loop as there may be more than one lock taken in a stack frame. */
-		while ((0 != *monitorCount) && ((UDATA)monitorInfo->depth == state->framesWalked)) {
-			bufferWriter->writeFormattedString("\t(entered lock: ");
-			writeObject(vm, monitorInfo->object, bufferWriter);
-			bufferWriter->writeFormattedString(")\n");
-
-			monitorInfo += 1;
-			state->userData2 = monitorInfo;
-
-			(*monitorCount) -= 1;
-		}
-	}
-
-	return J9_STACKWALK_KEEP_ITERATING;
-}
-
 void
 VM_JFRChunkWriter::writeNativeLibraryEvent(void *anElement, void *userData)
 {
@@ -1246,7 +1533,7 @@ VM_JFRChunkWriter::writeNativeLibraryEvent(void *anElement, void *userData)
 	U_8 *dataStart = writer->reserveEventSize(bufferWriter);
 
 	/* write event type */
-	bufferWriter->writeLEB128(NativeLibraryID);
+	bufferWriter->writeLEB128(writer->events->NativeLibraryID);
 
 	/* write start time */
 	bufferWriter->writeLEB128(entry->ticks);
@@ -1267,171 +1554,42 @@ VM_JFRChunkWriter::writeNativeLibraryEvent(void *anElement, void *userData)
 	entry->name = NULL;
 }
 
-static void
-writeThreadInfo(J9VMThread *currentThread, J9VMThread *walkThread, VM_BufferWriter *bufferWriter)
+void
+VM_JFRChunkWriter::writeThreadDumpEvent(void *anElement, void *userData)
 {
-	J9JavaVM *vm = currentThread->javaVM;
-	J9InternalVMFunctions *vmFuncs = vm->internalVMFunctions;
-	UDATA javaTID = J9VMJAVALANGTHREAD_TID(currentThread, walkThread->threadObject);
-	UDATA osTID = ((J9AbstractThread *)walkThread->osThread)->tid;
-	UDATA javaPriority = vmFuncs->getJavaThreadPriority(vm, walkThread);
-	UDATA state = J9VMTHREAD_STATE_UNKNOWN;
-	const char *stateStr = "?";
-	j9object_t monitorObject = NULL;
-	char *threadName = NULL;
+	ThreadDumpEntry *entry = (ThreadDumpEntry *)anElement;
+	VM_JFRChunkWriter *writer = (VM_JFRChunkWriter *)userData;
+	VM_BufferWriter *bufferWriter = writer->_bufferWriter;
+	PORT_ACCESS_FROM_JAVAVM(writer->_vm);
 
-	/* Get thread state and monitor */
-	state = getVMThreadObjectState(walkThread, &monitorObject, NULL, NULL);
-	switch (state) {
-	case J9VMTHREAD_STATE_RUNNING:
-		stateStr = "R";
-		break;
-	case J9VMTHREAD_STATE_BLOCKED:
-		stateStr = "B";
-		break;
-	case J9VMTHREAD_STATE_WAITING:
-	case J9VMTHREAD_STATE_WAITING_TIMED:
-	case J9VMTHREAD_STATE_SLEEPING:
-		stateStr = "CW";
-		break;
-	case J9VMTHREAD_STATE_PARKED:
-	case J9VMTHREAD_STATE_PARKED_TIMED:
-		stateStr = "P";
-		break;
-	case J9VMTHREAD_STATE_SUSPENDED:
-		stateStr = "S";
-		break;
-	case J9VMTHREAD_STATE_DEAD:
-		stateStr = "Z";
-		break;
-	case J9VMTHREAD_STATE_INTERRUPTED:
-		stateStr = "I";
-		break;
-	case J9VMTHREAD_STATE_UNKNOWN:
-		stateStr = "?";
-		break;
-	default:
-		stateStr = "??";
-		break;
+	/* Reserve size field. */
+	U_8 *dataStart = reserveEventSize(bufferWriter);
+
+	bufferWriter->writeLEB128(writer->events->ThreadDumpID);
+
+	/* Write start time. */
+	bufferWriter->writeLEB128(entry->ticks);
+
+	/* Write result. */
+	writer->writeUTF8String(entry->result, entry->resultLength);
+
+	if (J9_ARE_NO_BITS_SET(writer->_vm->extendedRuntimeFlags3, J9_EXTENDED_RUNTIME3_JFR_V2_SUPPORT)) {
+		/* entry->result was originally allocated by loadThreadDumpEvents() in JFR v1 */
+		j9mem_free_memory(entry->result);
 	}
 
-/* Get thread name */
-#if JAVA_SPEC_VERSION >= 21
-	if (IS_JAVA_LANG_VIRTUALTHREAD(currentThread, walkThread->threadObject)) {
-		/* For VirtualThread, get name from threadObject directly. */
-		j9object_t nameObject = J9VMJAVALANGTHREAD_NAME(currentThread, walkThread->threadObject);
-		threadName = getVMThreadNameFromString(currentThread, nameObject);
-	} else
-#endif /* JAVA_SPEC_VERSION >= 21 */
-	{
-		threadName = getOMRVMThreadName(walkThread->omrVMThread);
-		releaseOMRVMThreadName(walkThread->omrVMThread);
-	}
-	bufferWriter->writeFormattedString(
-			"\"%s\" J9VMThread: %p tid: %zd nid: %zd prio: %zd state: %s rawStateValue: 0x%zX",
-			threadName,
-			walkThread,
-			javaTID,
-			osTID,
-			javaPriority,
-			stateStr,
-			state);
-
-	if (J9VMTHREAD_STATE_BLOCKED == state) {
-		bufferWriter->writeFormattedString(" blocked on: ");
-	} else if ((J9VMTHREAD_STATE_WAITING == state) || (J9VMTHREAD_STATE_WAITING_TIMED == state)) {
-		bufferWriter->writeFormattedString(" waiting on: ");
-	} else if ((J9VMTHREAD_STATE_PARKED == state) || (J9VMTHREAD_STATE_PARKED_TIMED == state)) {
-		bufferWriter->writeFormattedString(" parked on: ");
-	} else {
-		bufferWriter->writeFormattedString("\n");
-		return;
-	}
-
-	if (NULL != monitorObject) {
-		writeObject(vm, monitorObject, bufferWriter);
-	} else {
-		bufferWriter->writeFormattedString("<unknown>");
-	}
-	bufferWriter->writeFormattedString("\n");
+	/* Write size. */
+	writeEventSize(bufferWriter, dataStart);
 }
 
-static void
-writeStacktrace(J9VMThread *currentThread, J9VMThread *walkThread, VM_BufferWriter *bufferWriter)
+void
+VM_JFRChunkWriter::writeJavaEventData(void *anElement, void *userData)
 {
-	J9JavaVM *vm = currentThread->javaVM;
-	J9InternalVMFunctions *vmFuncs = vm->internalVMFunctions;
-	J9StackWalkState stackWalkState = {0};
-	const size_t maxMonitorInfosPerThread = 32;
-	J9ObjectMonitorInfo monitorInfos[maxMonitorInfosPerThread];
-	memset(monitorInfos, 0, sizeof(monitorInfos));
+	JavaEventDataEntry *eventData = (JavaEventDataEntry *)anElement;
+	VM_JFRChunkWriter *writer = (VM_JFRChunkWriter *)userData;
+	VM_BufferWriter *bufferWriter = writer->_bufferWriter;
 
-	IDATA monitorCount = vmFuncs->getOwnedObjectMonitors(currentThread, walkThread, monitorInfos, maxMonitorInfosPerThread, FALSE);
-
-	stackWalkState.walkThread = walkThread;
-	stackWalkState.flags =
-			J9_STACKWALK_ITERATE_FRAMES
-			| J9_STACKWALK_INCLUDE_NATIVES
-			| J9_STACKWALK_VISIBLE_ONLY
-			| J9_STACKWALK_RECORD_BYTECODE_PC_OFFSET
-			| J9_STACKWALK_NO_ERROR_REPORT;
-	stackWalkState.skipCount = 0;
-	stackWalkState.frameWalkFunction = stackWalkCallback;
-	stackWalkState.userData1 = bufferWriter;
-	stackWalkState.userData2 = monitorInfos;
-	stackWalkState.userData3 = (void *)monitorCount;
-
-	vmFuncs->haltThreadForInspection(currentThread, walkThread);
-	vm->walkStackFrames(currentThread, &stackWalkState);
-	vmFuncs->resumeThreadForInspection(currentThread, walkThread);
-
-	bufferWriter->writeFormattedString("\n");
-}
-
-U_8 *
-VM_JFRChunkWriter::writeThreadDumpEvent()
-{
-	/* reserve size field */
-	U_8 *dataStart = reserveEventSize();
-
-	_bufferWriter->writeLEB128(ThreadDumpID);
-
-	/* write start time */
-	_bufferWriter->writeLEB128(j9time_nano_time());
-
-	const U_64 bufferSize = THREAD_DUMP_EVENT_SIZE_PER_THREAD * _vm->peakThreadCount;
-	U_8 *resultBuffer = (U_8 *)j9mem_allocate_memory(sizeof(U_8) * bufferSize, J9MEM_CATEGORY_JFR);
-
-	if (NULL != resultBuffer) {
-		VM_BufferWriter resultWriter(privatePortLibrary, resultBuffer, bufferSize);
-		J9VMThread *walkThread = J9_LINKED_LIST_START_DO(_vm->mainThread);
-		UDATA numThreads = 0;
-		J9InternalVMFunctions *vmFuncs = _vm->internalVMFunctions;
-
-		Assert_VM_mustHaveVMAccess(_currentThread);
-		vmFuncs->acquireExclusiveVMAccess(_currentThread);
-
-		while (NULL != walkThread) {
-			writeThreadInfo(_currentThread, walkThread, &resultWriter);
-			writeStacktrace(_currentThread, walkThread, &resultWriter);
-
-			walkThread = J9_LINKED_LIST_NEXT_DO(_vm->mainThread, walkThread);
-			numThreads += 1;
-		}
-		resultWriter.writeFormattedString("Number of threads: %zd", numThreads);
-
-		vmFuncs->releaseExclusiveVMAccess(_currentThread);
-
-		writeUTF8String(resultWriter.getBufferStart(), resultWriter.getSize());
-		j9mem_free_memory(resultBuffer);
-	} else {
-		_buildResult = OutOfMemory;
-	}
-
-	/* write size */
-	writeEventSize(dataStart);
-
-	return dataStart;
+	bufferWriter->writeData(eventData->data, eventData->size);
 }
 
 void
@@ -1446,7 +1604,7 @@ VM_JFRChunkWriter::writeSystemProcessEvent(void *anElement, void *userData)
 	U_8 *dataStart = writer->reserveEventSize(bufferWriter);
 
 	/* Write event type. */
-	bufferWriter->writeLEB128(SystemProcessID);
+	bufferWriter->writeLEB128(writer->events->SystemProcessID);
 
 	/* Write start time. */
 	bufferWriter->writeLEB128(entry->ticks);
@@ -1471,13 +1629,14 @@ void
 VM_JFRChunkWriter::writeSystemGCEvent(void *anElement, void *userData)
 {
 	SystemGCEntry *entry = (SystemGCEntry *)anElement;
-	VM_BufferWriter *bufferWriter = (VM_BufferWriter *)userData;
+	VM_JFRChunkWriter *writer = (VM_JFRChunkWriter *)userData;
+	VM_BufferWriter *bufferWriter = writer->_bufferWriter;
 
 	/* Reserve size field */
 	U_8 *dataStart = reserveEventSize(bufferWriter);
 
 	/* Write event type */
-	bufferWriter->writeLEB128(SystemGCID);
+	bufferWriter->writeLEB128(writer->events->SystemGCID);
 
 	/* Write start time */
 	bufferWriter->writeLEB128(entry->ticks);
@@ -1502,13 +1661,14 @@ void
 VM_JFRChunkWriter::writeOldGarbageCollectionEvent(void *anElement, void *userData)
 {
 	OldGarbageCollectionEntry *entry = (OldGarbageCollectionEntry *)anElement;
-	VM_BufferWriter *bufferWriter = (VM_BufferWriter *)userData;
+	VM_JFRChunkWriter *writer = (VM_JFRChunkWriter *)userData;
+	VM_BufferWriter *bufferWriter = writer->_bufferWriter;
 
 	/* Reserve size field */
 	U_8 *dataStart = reserveEventSize(bufferWriter);
 
 	/* Write event type */
-	bufferWriter->writeLEB128(OldGarbageCollectionID);
+	bufferWriter->writeLEB128(writer->events->OldGarbageCollectionID);
 
 	/* Write start time */
 	bufferWriter->writeLEB128(entry->ticks);
@@ -1527,13 +1687,14 @@ void
 VM_JFRChunkWriter::writeYoungGarbageCollectionEvent(void *anElement, void *userData)
 {
 	YoungGarbageCollectionEntry *entry = (YoungGarbageCollectionEntry *)anElement;
-	VM_BufferWriter *bufferWriter = (VM_BufferWriter *)userData;
+	VM_JFRChunkWriter *writer = (VM_JFRChunkWriter *)userData;
+	VM_BufferWriter *bufferWriter = writer->_bufferWriter;
 
 	/* Reserve size field */
 	U_8 *dataStart = reserveEventSize(bufferWriter);
 
 	/* Write event type */
-	bufferWriter->writeLEB128(YoungGarbageCollectionID);
+	bufferWriter->writeLEB128(writer->events->YoungGarbageCollectionID);
 
 	/* Write start time */
 	bufferWriter->writeLEB128(entry->ticks);
@@ -1555,13 +1716,14 @@ void
 VM_JFRChunkWriter::writeGarbageCollectionEvent(void *anElement, void *userData)
 {
 	GarbageCollectionEntry *entry = (GarbageCollectionEntry *)anElement;
-	VM_BufferWriter *bufferWriter = (VM_BufferWriter *)userData;
+	VM_JFRChunkWriter *writer = (VM_JFRChunkWriter *)userData;
+	VM_BufferWriter *bufferWriter = writer->_bufferWriter;
 
 	/* Reserve size field */
 	U_8 *dataStart = reserveEventSize(bufferWriter);
 
 	/* Write event type */
-	bufferWriter->writeLEB128(GarbageCollectionID);
+	bufferWriter->writeLEB128(writer->events->GarbageCollectionID);
 
 	/* Write start time */
 	bufferWriter->writeLEB128(entry->ticks);
@@ -1599,7 +1761,7 @@ VM_JFRChunkWriter::writeGCHeapSummaryEvent(void *anElement, void *userData)
 	U_8 *dataStart = reserveEventSize(bufferWriter);
 
 	/* Write event type */
-	bufferWriter->writeLEB128(GCHeapSummaryID);
+	bufferWriter->writeLEB128(writer->events->GCHeapSummaryID);
 
 	/* Write start time */
 	bufferWriter->writeLEB128(entry->ticks);
@@ -1608,7 +1770,7 @@ VM_JFRChunkWriter::writeGCHeapSummaryEvent(void *anElement, void *userData)
 	bufferWriter->writeLEB128(entry->gcID);
 
 	/* Write when summary is generated */
-	writer->writeStringLiteral(gcWhens[entry->gcWhenID]);
+	bufferWriter->writeLEB128(entry->gcWhenID);
 
 	/* Write heap space info */
 	bufferWriter->writeLEB128(entry->heapSpace.start);
@@ -1625,16 +1787,72 @@ VM_JFRChunkWriter::writeGCHeapSummaryEvent(void *anElement, void *userData)
 }
 
 void
+VM_JFRChunkWriter::writeNetworkUtilizationEvent(void *anElement, void *userData)
+{
+	NetworkUtilizationEntry *entry = (NetworkUtilizationEntry *)anElement;
+	VM_JFRChunkWriter *writer = (VM_JFRChunkWriter *)userData;
+	VM_BufferWriter *bufferWriter = writer->_bufferWriter;
+
+	/* Reserve size field. */
+	U_8 *dataStart = reserveEventSize(bufferWriter);
+
+	/* Write event type. */
+	bufferWriter->writeLEB128(writer->events->NetworkUtilizationID);
+
+	/* Write start time. */
+	bufferWriter->writeLEB128(entry->ticks);
+
+	/* Write network interface name index. */
+	bufferWriter->writeLEB128(entry->networkInterfaceIndex);
+
+	/* Write read rate. */
+	bufferWriter->writeLEB128(entry->readRate);
+
+	/* Write write rate. */
+	bufferWriter->writeLEB128(entry->writeRate);
+
+	/* Write size. */
+	writeEventSize(bufferWriter, dataStart);
+}
+
+void
+VM_JFRChunkWriter::writeDataLossEvent(void *anElement, void *userData)
+{
+	DataLossEntry *entry = (DataLossEntry *)anElement;
+	VM_JFRChunkWriter *writer = (VM_JFRChunkWriter *)userData;
+	VM_BufferWriter *_bufferWriter = writer->_bufferWriter;
+
+	/* Reserve size field. */
+	U_8 *dataStart = reserveEventSize(_bufferWriter);
+
+	/* Write event type. */
+	_bufferWriter->writeLEB128(writer->events->DataLossID);
+
+	/* Write start time. */
+	_bufferWriter->writeLEB128(entry->ticks);
+
+	/* Write amount lost. */
+	_bufferWriter->writeLEB128(entry->amount);
+
+	/* Write total lost for thread. */
+	_bufferWriter->writeLEB128(entry->total);
+
+	/* Write size. */
+	writeEventSize(_bufferWriter, dataStart);
+}
+
+void
 VM_JFRChunkWriter::writeModuleRequire(void *anElement, void *userData)
 {
 	ModuleRequireEntry *entry = (ModuleRequireEntry *)anElement;
-	VM_BufferWriter *bufferWriter = (VM_BufferWriter *)userData;
+	VM_JFRChunkWriter *writer = (VM_JFRChunkWriter *)userData;
+	VM_BufferWriter *bufferWriter = writer->_bufferWriter;
 
 	/* Reserve size field */
 	U_8 *dataStart = reserveEventSize(bufferWriter);
 
 	/* Write event type */
-	bufferWriter->writeLEB128(ModuleRequireID);
+	bufferWriter->writeLEB128(writer->events->ModuleRequireID);
 
 	/* Write start time */
 	bufferWriter->writeLEB128(entry->ticks);
@@ -1653,13 +1871,14 @@ void
 VM_JFRChunkWriter::writeModuleExport(void *anElement, void *userData)
 {
 	ModuleExportEntry *entry = (ModuleExportEntry *)anElement;
-	VM_BufferWriter *bufferWriter = (VM_BufferWriter *)userData;
+	VM_JFRChunkWriter *writer = (VM_JFRChunkWriter *)userData;
+	VM_BufferWriter *bufferWriter = writer->_bufferWriter;
 
 	/* Reserve size field. */
 	U_8 *dataStart = reserveEventSize(bufferWriter);
 
 	/* Write event type. */
-	bufferWriter->writeLEB128(ModuleExportID);
+	bufferWriter->writeLEB128(writer->events->ModuleExportID);
 
 	/* Write start time. */
 	bufferWriter->writeLEB128(entry->ticks);
@@ -1674,4 +1893,33 @@ VM_JFRChunkWriter::writeModuleExport(void *anElement, void *userData)
 	writeEventSize(bufferWriter, dataStart);
 }
 
+void
+VM_JFRChunkWriter::writeObjectAllocationSampleEvent(void *anElement, void *userData)
+{
+	ObjectAllocationSampleEntry *entry = (ObjectAllocationSampleEntry *)anElement;
+	VM_JFRChunkWriter *writer = (VM_JFRChunkWriter *)userData;
+	VM_BufferWriter *bufferWriter = writer->_bufferWriter;
+
+	/* Reserve size field. */
+	U_8 *dataStart = reserveEventSize(bufferWriter);
+
+	/* Write event type. */
+	bufferWriter->writeLEB128(writer->events->ObjectAllocationSampleID);
+
+	/* Write start time. */
+	bufferWriter->writeLEB128(entry->ticks);
+
+	bufferWriter->writeLEB128(entry->eventThreadIndex);
+
+	bufferWriter->writeLEB128(entry->stackTraceIndex);
+
+	/* Write objectClass constant-pool index. */
+	bufferWriter->writeLEB128(entry->objectClassIndex);
+
+	/* Write weight (bytes allocated since last sample). */
+	bufferWriter->writeLEB128(entry->weight);
+
+	/* Write event size. */
+	writeEventSize(bufferWriter, dataStart);
+}
 #endif /* defined(J9VM_OPT_JFR) */

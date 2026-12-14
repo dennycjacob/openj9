@@ -152,6 +152,8 @@ _X(JVM_RawMonitorDestroy,JNICALL,true,void,void *deadMonitor)
 _X(JVM_RawMonitorEnter,JNICALL,true,jint,void *monitor)
 _X(JVM_RawMonitorExit,JNICALL,true,void,void *monitor)
 _X(JVM_Read,JNICALL,true,jint,jint descriptor, char *buffer, jint bytesToRead)
+_IF([JAVA_SPEC_VERSION >= 17],
+	[_X(JVM_RecordLibrary,JNICALL,true,void,JNIEnv *env, jobject nativeLibImpl, const char *name)])
 _X(JVM_Recv,JNICALL,true,jint,jint descriptor, char *buffer, jint length, jint flags)
 _X(JVM_RecvFrom,JNICALL,true,jint,jint descriptor, char *buffer, jint length, jint flags, struct sockaddr *fromAddr, int *fromLength)
 _X(JVM_RegisterSignal,JNICALL,true,void *,jint sigNum, void *handler)
@@ -311,7 +313,6 @@ _IF([JAVA_SPEC_VERSION < 17],
 	[_X(JVM_DTraceIsSupported,JNICALL,true,jboolean,JNIEnv *env)])
 _X(JVM_DefineClass,JNICALL,true,jobject,jint arg0, jint arg1, jint arg2, jint arg3, jint arg4, jint arg5)
 _X(JVM_DefineClassWithSourceCond,JNICALL,true,jobject,jint arg0, jint arg1, jint arg2, jint arg3, jint arg4, jint arg5, jint arg6, jint arg7)
-_X(JVM_EnqueueOperation,JNICALL,true,jobject,jint arg0, jint arg1, jint arg2, jint arg3, jint arg4)
 _X(JVM_GetCPFieldNameUTF,JNICALL,true,jobject,jint arg0, jint arg1, jint arg2)
 _X(JVM_GetClassConstructor,JNICALL,true,jobject,jint arg0, jint arg1, jint arg2, jint arg3)
 _X(JVM_GetClassConstructors,JNICALL,true,jobject,jint arg0, jint arg1, jint arg2)
@@ -471,8 +472,6 @@ _IF([defined(J9VM_OPT_VALHALLA_VALUE_TYPES)],
 	[_X(JVM_IsFlatArray, JNICALL, false, jboolean, JNIEnv *env, jarray obj)])
 _IF([defined(J9VM_OPT_VALHALLA_VALUE_TYPES)],
 	[_X(JVM_IsNullRestrictedArray, JNICALL, false, jboolean, JNIEnv *env, jarray obj)])
-_IF([defined(J9VM_OPT_VALHALLA_VALUE_TYPES)],
-	[_X(JVM_IsValhallaEnabled, JNICALL, false, jboolean, void)])
 _IF([defined(J9VM_OPT_VALHALLA_VALUE_TYPES)],
 	[_X(JVM_NewNullableAtomicArray, JNICALL, false, jarray, JNIEnv *env, jclass cls, jint length)])
 _IF([defined(J9VM_OPT_VALHALLA_VALUE_TYPES)],

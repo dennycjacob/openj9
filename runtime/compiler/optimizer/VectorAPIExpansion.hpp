@@ -25,6 +25,7 @@
 #include <stdint.h>
 #include "optimizer/Optimization.hpp"
 #include "optimizer/OptimizationManager.hpp"
+#include "optimizer/UseDefInfo.hpp"
 #include "codegen/CodeGenerator.hpp"
 #include "codegen/RecognizedMethods.hpp"
 #include "env/VerboseLog.hpp"
@@ -44,7 +45,8 @@ class Block;
  *  -# peform a quick pass through the treetops to see if there are any Vector API calls in the method,
  *     return if there are no any to avoid unnecessary analysis
  *  -# use the following data structures:
- *      - \c _aliasTable: alias table, indexed by symbol reference number. It is used for aliasing and class validation
+ *      - \c _aliasTable: alias table, indexed by symbol reference number or by global node index.
+ *        It is used for aliasing and class validation
  *      - \c _nodeTable: node table, indexed by global node index. It is used for mapping original nodes to their scalar
  * equivalents
  *      - \c _methodTable: table of method handlers indexed by the recognized method id
@@ -92,7 +94,7 @@ private:
     static int32_t const _maxNumberOperands = 5;
 
 public:
-    // Start of opcodes from VectorSupport.java (have to be kept up-to-date)
+    // Start of constants from VectorSupport.java (have to be kept up-to-date)
 
     // Unary
     static int32_t const VECTOR_OP_ABS = 0;
@@ -190,7 +192,10 @@ public:
     static int32_t const MODE_BROADCAST = 0;
     static int32_t const MODE_BITS_COERCED_LONG_TO_MASK = 1;
 
-    // End of opcodes from VectorSupport.java
+    static int32_t const LT_FLOAT = 0, LT_DOUBLE = 1, LT_BYTE = 2, LT_SHORT = 3, LT_INT = 4, LT_LONG = 5;
+    static int32_t const LT_FLOAT16 = 6; // Float16 is in VectorSupport in jdk27+ but not supported by openj9 yet
+
+    // End of opcodes and constants from VectorSupport.java
 
     // Position of the parameters in the intrinsics.
     static int32_t const BROADCAST_TYPE_CHILD = 4;
@@ -212,7 +217,7 @@ public:
      *
      */
     enum vapiObjType {
-        Unknown = 0,
+        NotSet = 0,
         Vector,
         Mask,
         Shuffle,
@@ -220,7 +225,7 @@ public:
         ElementType,
         NumLanes,
         Scalar,
-        Invalid
+        Unknown
     };
 
     static const char *vapiObjTypeNames[];
@@ -244,7 +249,6 @@ public:
     };
 
     static const char *vapiOpCodeTypeNames[];
-    static const char *vapiElementTypeNames[];
 
     /** \brief
      *  Entry of the method handlers table
@@ -267,7 +271,107 @@ public:
 
     static const vec_sz_t vec_len_unknown = -1;
     static const vec_sz_t vec_len_default = 0;
-    static const vec_sz_t vec_len_boxed_unknown = 1;
+
+    /** \brief
+     *     Encapsulates common vectorization information shared by multiple table elements
+     */
+    class vectorInfo {
+    public:
+        TR_ALLOC(TR_Memory::Inliner); // TODO: add new type
+
+        // all default values should be zeros since TR_Array does not call
+        // the default constructor -- only zeros memory out
+        vectorInfo()
+            : _vecLen(vec_len_default)
+            , _elementType(TR::NoType)
+            , _objectType(NotSet)
+            , _classMax(false)
+        {}
+
+        vectorInfo(vec_sz_t vecLen, TR::DataType elementType, vapiObjType objectType, bool classMax)
+            : _vecLen(vecLen)
+            , _elementType(elementType)
+            , _objectType(objectType)
+            , _classMax(classMax)
+        {}
+
+        bool operator==(const vectorInfo &other) const
+        {
+            return _vecLen == other._vecLen && _elementType.getDataType() == other._elementType.getDataType()
+                && _objectType == other._objectType && _classMax == other._classMax;
+        }
+
+        bool operator!=(const vectorInfo &other) const { return !(*this == other); }
+
+        bool isSet()
+        {
+            // _classMax is set iff _objectType is set
+            return _vecLen != vec_len_default && _elementType.getDataType() != TR::NoType && _objectType != NotSet;
+        }
+
+        void setIsUnknown()
+        {
+            _vecLen = vec_len_unknown;
+            _elementType = TR::Address;
+            _objectType = Unknown;
+        }
+
+        bool isUnknown()
+        {
+            return _vecLen == vec_len_unknown || _elementType.getDataType() == TR::Address || _objectType == Unknown;
+        }
+
+        /** \brief
+         *     Print vectorization info for tracing/debugging
+         *
+         *   \param trace
+         *      trace or not
+         *
+         *   \param log
+         *      Logger
+         */
+        void print(bool trace, OMR::Logger *log) const;
+
+        /** \brief
+         *   Total vector length in bits
+         */
+        vec_sz_t _vecLen;
+
+        /** \brief
+         *  Vector element type
+         */
+        TR::DataType _elementType;
+
+        /** \brief
+         *   Resulting object type
+         */
+        vapiObjType _objectType;
+
+        /** \brief
+         *   Comes from class like IntMaxVector
+         */
+        bool _classMax;
+    };
+
+    /** \brief
+     *     Element of the symRef table.
+     *
+     */
+    class symRefTableElement {
+    public:
+        TR_ALLOC(TR_Memory::Inliner); // TODO: add new type
+
+        symRefTableElement()
+            : _vecSymRefs(NULL)
+            , _scalarSymRefs(NULL)
+        {}
+
+        // List of vectorized symRefs with different types (linear search by type)
+        TR_Array<TR::SymbolReference *> *_vecSymRefs;
+
+        // For scalarization: array of scalar symRefs (one per lane)
+        TR_Array<TR::SymbolReference *> *_scalarSymRefs;
+    };
 
     /** \brief
      *     Element of the alias table.
@@ -291,36 +395,20 @@ public:
         TR_ALLOC(TR_Memory::Inliner); // TODO: add new type
 
         vectorAliasTableElement()
-            : _symRef(NULL)
-            , _vecSymRef(NULL)
-            , _vecLen(vec_len_default)
-            , _elementType(TR::NoType)
+            : _vinfo()
             , _aliases(NULL)
             , _classId(0)
             , _cantVectorize(false)
             , _cantScalarize(false)
-            , _objectType(Unknown)
             , _tempAliases(NULL)
             , _tempClassId(0)
         {}
 
-        TR::SymbolReference *_symRef;
-
-        union {
-            TR::SymbolReference *_vecSymRef;
-            TR_Array<TR::SymbolReference *> *_scalarSymRefs;
-        };
-
-        /** \brief
-         *   Total vector length in bits
-         */
-        vec_sz_t _vecLen;
-        TR::DataType _elementType;
+        vectorInfo _vinfo;
         TR_BitVector *_aliases;
         int32_t _classId;
         bool _cantVectorize;
         bool _cantScalarize;
-        vapiObjType _objectType; // resulting object type
 
         TR_BitVector *_tempAliases;
         int32_t _tempClassId;
@@ -335,16 +423,12 @@ public:
         TR_ALLOC(TR_Memory::Inliner); // TODO: add new type
 
         nodeTableElement()
-            : _vecLen(vec_len_default)
-            , _elementType(TR::NoType)
-            , _objectType(Unknown)
+            : _vinfo()
             , _origSymRef(NULL)
             , _scalarNodes(NULL)
         {}
 
-        vec_sz_t _vecLen;
-        TR::DataType _elementType;
-        vapiObjType _objectType; // resulting object type
+        vectorInfo _vinfo;
         bool _canVectorize;
         bool _canScalarize;
 
@@ -352,7 +436,56 @@ public:
         TR_Array<TR::Node *> *_scalarNodes;
     };
 
+    TR_Array<symRefTableElement> _symRefTable;
+
     TR_Array<vectorAliasTableElement> _aliasTable;
+
+    uint32_t _aliasTableSize;
+    TR_UseDefInfo *_useDefInfo;
+
+    /** \brief
+     *     Returns node's alias id that is used in alias webs
+     *
+     *  \param node
+     *     Node
+     */
+    uint32_t nodeAliasId(TR::Node *node)
+    {
+        return _useDefBasedAliasing ? node->getUseDefIndex() : node->getSymbolReference()->getReferenceNumber();
+    }
+
+    /** \brief
+     *     Returns alias table size
+     *
+     */
+    uint32_t getAliasTableSize()
+    {
+        return _useDefBasedAliasing ? _useDefInfo->getTotalNodes() : comp()->getSymRefTab()->getNumSymRefs();
+    }
+
+    /** \brief
+     *     Returns symbol reference for alias id
+     *
+     *  \param id
+     *     Alias id
+     *
+     */
+    TR::SymbolReference *getSymRefFromAliasId(uint32_t id)
+    {
+        TR::SymbolReference *symRef = NULL;
+
+        if (_useDefBasedAliasing) {
+            TR::Node *node = _useDefInfo->getNode(id);
+
+            if (node && node->getOpCode().hasSymbolReference())
+                symRef = node->getSymbolReference();
+        } else {
+            symRef = comp()->getSymRefTab()->getSymRef(id);
+        }
+
+        return symRef;
+    }
+
     TR_Array<nodeTableElement> _nodeTable;
     TR_Array<TR_Array<TR_Array<TR_OpaqueClassBlock *> *> *> _boxingClasses;
 
@@ -362,6 +495,7 @@ public:
     TR_BitVector _visitedNodes;
     TR_BitVector _seenClasses;
     bool _boxingAllowed;
+    bool _useDefBasedAliasing;
 
     /** \brief
      *     Checks if vector is supported on current platform
@@ -383,15 +517,16 @@ public:
         if (!comp->target().cpu.isPower() && !(comp->target().cpu.isZ() && comp->cg()->getSupportsVectorRegisters())
             && !comp->target().cpu.isARM64() && !comp->target().cpu.isX86()) {
             length = TR::NoVectorLength;
-        } else if (vectorLength == 64
-            || (vectorLength != 128
-                && !(comp->target().cpu.isX86() && comp->getOption(TR_EnableExtendedVectorLengths)))) {
-            length = TR::NoVectorLength;
-        } else {
+        } else if (vectorLength == 128) {
+            length = TR::VectorLength128;
+        } else if ((vectorLength == 256 || vectorLength == 512) && comp->target().cpu.isX86()
+            && comp->getOption(TR_EnableExtendedVectorLengths)) {
             length = OMR::DataType::bitsToVectorLength(vectorLength);
-
+            // safety check if the length is within the range.
             TR_ASSERT_FATAL(length > TR::NoVectorLength && length <= TR::NumVectorLengths,
-                "VectorAPIExpansion requested invalid vector length %d\n", length);
+                "VectorAPIExpansion got invalid TR::VectorLength %d for %d-bit vector\n", length, vectorLength);
+        } else {
+            length = TR::NoVectorLength;
         }
 
         if (length == TR::NoVectorLength && TR::Options::getVerboseOption(TR_VerboseVectorAPI)) {
@@ -459,14 +594,8 @@ public:
      *  \param node
      *     Node
      *
-     *  \param elementType
-     *     Element type
-     *
-     *  \param bitsLength
-     *     Vector length in bits
-     *
-     *  \param objectType
-     *     Object type
+     *  \param vInfo
+     *     Vector info
      *
      *  \param scalarized
      *     True iff node was scalarized
@@ -475,8 +604,7 @@ public:
      *     Find source type
      *
      */
-    bool isVectorizedOrScalarizedNode(TR::Node *node, TR::DataType &elementType, vec_sz_t &bitsLength,
-        vapiObjType &objectType, bool &scalarized, bool sourceType = false);
+    bool isVectorizedOrScalarizedNode(TR::Node *node, vectorInfo &vInfo, bool &scalarized, bool sourceType = false);
 
     /** \brief
      *     Finds original Vector or Mask class for a node
@@ -493,11 +621,14 @@ public:
      *  \param objectType
      *     Object type
      *
+     *  \param classMax
+     *     class is MaxVector
+     *
      *  \return
      *     Class block
      */
     TR_OpaqueClassBlock *getClassForBoxing(TR::Node *node, TR::DataType methodElementType, vec_sz_t bitsLength,
-        vapiObjType objectType);
+        vapiObjType objectType, bool classMax);
 
     /** \brief
      *     Depending on the checkBoxing parameter checks if boxing of node supported
@@ -527,8 +658,12 @@ public:
     /** \brief
      *     The method either checks if all boxing is supported
      *     or perfroms final IL transformation
+     *
+     *  \return
+     *     \c true if the check was successful
+     *     \c false if the check was not successful
      */
-    void transformIL(bool checkBoxing);
+    bool transformIL(bool checkBoxing);
 
     /** \brief
      *     Method called by transfomIL for each node recursively
@@ -545,8 +680,12 @@ public:
      *   \param checkBoxing
      *     true if in checkBoxing mode and false in transformation mode
      *
+     *  \return
+     *     \c true if the check was successful
+     *     \c false if the check was not successful
+     *
      */
-    void visitNodeToTransformIL(TR::TreeTop *treeTop, TR::Node *node, TR::Node *parent, bool checkBoxing);
+    bool visitNodeToTransformIL(TR::TreeTop *treeTop, TR::Node *node, TR::Node *parent, bool checkBoxing);
 
     /** \brief
      *     The method performs analysis and transformation
@@ -645,10 +784,13 @@ public:
      *  \param methodSymbol
      *     Method symbol
      *
+     *  \param objectType
+     *     Object type
+     *
      *  \return
      *     Index of a child node that contains first operand
      */
-    int32_t getFirstOperandIndex(TR::MethodSymbol *methodSymbol);
+    int32_t getFirstOperandIndex(TR::MethodSymbol *methodSymbol, vapiObjType objectType);
 
     /** \brief
      *     Returns number of operands
@@ -656,10 +798,13 @@ public:
      *  \param methodSymbol
      *     Method symbol
      *
+     *  \param objectType
+     *     Object type
+     *
      *  \return
      *     Number of operands
      */
-    int32_t getNumOperands(TR::MethodSymbol *methodSymbol);
+    int32_t getNumOperands(TR::MethodSymbol *methodSymbol, vapiObjType objectType);
 
     /** \brief
      *     Returns index of a child node that contains mask
@@ -741,27 +886,24 @@ public:
      *  \param i
      *     Reference id
      *
-     *  \param classLength
-     *     Number of lanes in theclass
-     *
-     *  \param classType
-     *     Element type of the class
+     *  \param classVectorInfo
+     *     class vectorization info
      *
      *  \param classField
      *     Pointer to the struct member that contains class
      *
      */
-    bool validateSymRef(int32_t classId, int32_t i, vec_sz_t &classLength, TR::DataType &classType,
+    bool validateSymRef(int32_t classId, int32_t i, vectorInfo &classVectorInfo,
         int32_t vectorAliasTableElement::*classField);
 
     /** \brief
-     *     Sets \c _classId of a symbol reference to -1 to indicate it's invalid
+     *     Sets \c _classId of a node to -1 to indicate it's invalid
      *
-     *   \param symRef
-     *     Symbol reference
+     *   \param node
+     *     Node
      *
      */
-    void invalidateSymRef(TR::SymbolReference *symRef);
+    void invalidateNode(TR::Node *node);
 
     /** \brief
      *     Adds symbol references of two nodes to each other alias sets
@@ -776,6 +918,16 @@ public:
      *     true if aliasing is caused by storing one temp into another
      */
     void alias(TR::Node *node1, TR::Node *node2, bool aliasTemps = false);
+    /** \brief
+     *     Aliases a definition node with all its uses using use-def chains
+     *
+     *  \param defNode
+     *     Definition node (astore) to be aliased with its uses
+     *
+     *  \param rhsHasKnownType
+     *     RHS has known type
+     */
+    void aliasDefNode(TR::Node *defNode, bool rhsHasKnownType);
 
     /** \brief
      *     Finds vector length from SPECIES node if it's a known object
@@ -804,8 +956,11 @@ public:
      *
      *  \param classNode
      *     Node that loads \c java/lang/Class
+     *
+     *  \param classMax
+     *     One of MaxVector classes
      */
-    vapiObjType getObjectTypeFromClassNode(TR::Compilation *comp, TR::Node *classNode);
+    vapiObjType getObjectTypeFromClassNode(TR::Compilation *comp, TR::Node *classNode, bool &classMax);
 
     /** \brief
      *     Maps object of type \c java/lang/Class (e.g., \c java/lang/Float.TYPE)
@@ -814,10 +969,10 @@ public:
      *  \param comp
      *     Compilation
      *
-     *  \param classNode
-     *     Node that loads SPECIES object
+     *  \param elementTypeNode
+     *     Class object before JDK27, iconst after
      */
-    static TR::DataType getDataTypeFromClassNode(TR::Compilation *comp, TR::Node *classNode);
+    static TR::DataType getDataTypeFromNode(TR::Compilation *comp, TR::Node *elementTypeNode);
 
     /** \brief
      *     Anchors all node's children before transforming it into a new node

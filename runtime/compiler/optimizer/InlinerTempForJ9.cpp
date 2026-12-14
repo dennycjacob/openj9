@@ -18,6 +18,7 @@
  * [2] https://openjdk.org/legal/assembly-exception.html
  *
  * SPDX-License-Identifier: EPL-2.0 OR Apache-2.0 OR GPL-2.0-only WITH Classpath-exception-2.0 OR GPL-2.0-only WITH OpenJDK-assembly-exception-1.0
+ * Assisted-by: IBM Bob
  *******************************************************************************/
 #include <algorithm>
 #include "j9cfg.h"
@@ -30,7 +31,7 @@
 #include "compile/InlineBlock.hpp"
 #include "compile/Method.hpp"
 #include "compile/OSRData.hpp"
-#include "compile/ResolvedMethod.hpp"
+#include "compile/TRResolvedMethod.hpp"
 #include "env/CompilerEnv.hpp"
 #include "env/CHTable.hpp"
 #include "env/J9ConstProvenanceGraph.hpp"
@@ -343,6 +344,13 @@ bool TR_J9InlinerPolicy::alwaysWorthInlining(TR_ResolvedMethod *calleeMethod, TR
 
         // AbstractMemorySegmentImpl.reinterpret methods call Reflection.getCallerClass
         case TR::jdk_internal_foreign_AbstractMemorySegmentImpl_reinterpret:
+
+        // Trivial segment accessors on the hot path of every FFM VarHandle access. They sit
+        // below inlined LambdaForm frames whose unreliable block frequencies would otherwise
+        // let the frequency-scaled size threshold reject them
+        case TR::jdk_internal_foreign_MemorySegmentImpl_unsafeGetBase:
+        case TR::jdk_internal_foreign_MemorySegmentImpl_unsafeGetOffset:
+        case TR::jdk_internal_foreign_MemorySegmentImpl_maxAlignMask:
 
         // we rely on inlining compareAndSwap so we see the inner native call and can special case it
         case TR::com_ibm_jit_JITHelpers_compareAndSwapIntInObject:
@@ -3115,7 +3123,106 @@ bool TR_J9InlinerPolicy::callMustBeInlined(TR_CallTarget *calltarget)
         return true;
 #endif
 
+    if (isVectorAPIWrapper(method)) {
+        logprintf(comp()->trace(OMR::inlining), comp()->log(),
+            "Vector API wrapper %s must be inlined, in callMustBeInlined\n", method->signature(comp()->trMemory()));
+        return true;
+    }
+
     return callMustBeInlinedInCold(method);
+}
+
+/*
+ * Returns true if the simple (package-less) class name denotes a public Vector API object type:
+ * Vector, <Lane>Vector (e.g. FloatVector), VectorMask or VectorShuffle.
+ * VectorSpecies, VectorShape and VectorOperators are intentionally not matched.
+ */
+static bool isVectorAPIObjectClassName(const char *name, int32_t length)
+{
+    static const char vector[] = "Vector";
+    static const char vectorMask[] = "VectorMask";
+    static const char vectorShuffle[] = "VectorShuffle";
+
+    if (length >= (int32_t)(sizeof(vector) - 1)
+        && !strncmp(name + length - (sizeof(vector) - 1), vector, sizeof(vector) - 1))
+        return true;
+
+    if (length == (int32_t)(sizeof(vectorMask) - 1) && !strncmp(name, vectorMask, length))
+        return true;
+
+    return length == (int32_t)(sizeof(vectorShuffle) - 1) && !strncmp(name, vectorShuffle, length);
+}
+
+bool TR_J9InlinerPolicy::isVectorAPIWrapper(TR_ResolvedMethod *method)
+{
+    static const bool disabled = feGetEnv("TR_DisableVectorWrapperInlining") != NULL;
+    static const char vectorPackage[] = "jdk/incubator/vector/";
+    static const int32_t vectorPackageLength = sizeof(vectorPackage) - 1;
+    static const char internalVectorPackage[] = "jdk/internal/vm/vector/";
+    static const int32_t internalVectorPackageLength = sizeof(internalVectorPackage) - 1;
+
+    if (disabled)
+        return false;
+
+    // Methods in the Vector API itself are handled by the @ForceInline logic.
+    // Methods in jdk/internal/vm/vector are handled the same way.
+    int32_t classNameLength = method->classNameLength();
+    const char *className = method->classNameChars();
+    if ((classNameLength >= vectorPackageLength && !strncmp(className, vectorPackage, vectorPackageLength))
+        || (classNameLength >= internalVectorPackageLength
+            && !strncmp(className, internalVectorPackage, internalVectorPackageLength)))
+        return false;
+
+    int32_t length = method->signatureLength();
+    const char *signature = method->signatureChars();
+
+    // Walk the descriptor of the form "(<param-types>)<return-type>".
+    // A JVM method descriptor encodes each parameter type followed by the return type after ')'.
+    // We scan for reference types ("Lfully/qualified/Name;") and check whether they are Vector API
+    // object types in jdk/incubator/vector. Array types ("[L...;") are skipped because the Vector
+    // API does not use array-of-Vector arguments; matching them would be a false positive.
+    for (int32_t i = 0; i < length;) {
+        // Skip leading '[' characters that mark an array type, e.g. "[LFoo;" -> isArray = true.
+        bool isArray = false;
+        while (i < length && signature[i] == '[') {
+            isArray = true;
+            i++;
+        }
+
+        if (i >= length)
+            break;
+
+        if (signature[i] != 'L') {
+            // '(' opens the parameter list, ')' closes it, primitive types (B C D F I J S Z V)
+            // and '[' (already consumed above) are all single characters we can skip.
+            i++;
+            continue;
+        }
+
+        // We are at 'L': the reference type starts at the next character and ends at ';'.
+        // e.g. for "Ljdk/incubator/vector/FloatVector;" at position i:
+        //   type     -> "jdk/incubator/vector/FloatVector;"  (points past 'L')
+        //   remaining -> number of characters from type to end of signature
+        //   end      -> pointer to the ';' terminator
+        //   typeLength -> length of "jdk/incubator/vector/FloatVector" (without 'L' and ';')
+        const char *type = signature + i + 1;
+        int32_t remaining = length - i - 1;
+        const char *end = (const char *)memchr(type, ';', remaining);
+        if (!end)
+            break;
+
+        int32_t typeLength = (int32_t)(end - type);
+        // Check: non-array, long enough to contain the package prefix, starts with vectorPackage,
+        // and the simple class name (after the package) is a Vector API object type.
+        if (!isArray && typeLength > vectorPackageLength && !strncmp(type, vectorPackage, vectorPackageLength)
+            && isVectorAPIObjectClassName(type + vectorPackageLength, typeLength - vectorPackageLength))
+            return true;
+
+        // Advance past 'L', the class name, and ';' to the next type in the descriptor.
+        i += 1 + typeLength + 1;
+    }
+
+    return false;
 }
 
 void TR_J9InlinerUtil::adjustCallerWeightLimit(TR::ResolvedMethodSymbol *callerSymbol, int &callerWeightLimit)
@@ -3535,6 +3642,29 @@ bool TR_MultipleCallTargetInliner::eliminateTailRecursion(TR::ResolvedMethodSymb
     return true;
 }
 
+/* Returns the index of the first Java argument child of a call node.
+ * For most calls this equals callNode->getFirstArgumentIndex(). During ILGen,
+ * processJNICall() prepends an addressOfJavaLangClassReference child at
+ * index 0 for static native calls prepared for direct JNI dispatch, shifting
+ * all Java arguments up by one. getFirstArgumentIndex() is unaware of this
+ * extra child, so prex arg-info arrays built from the call node end up one
+ * entry larger than arrays built from the callee's parameter list, causing an
+ * assertion failure in TR_PrexArgInfo::enhance(). This helper skips the extra
+ * child when it is present.
+ */
+static int32_t getFirstJavaArgumentIndex(TR::Node *callNode)
+{
+    int32_t firstArgIndex = callNode->getFirstArgumentIndex();
+    if (callNode->isPreparedForDirectJNI()) {
+        TR::MethodSymbol *methodSymbol = callNode->getSymbol()->castToMethodSymbol();
+        if (methodSymbol->isStatic()
+            && (callNode->getNumChildren() - firstArgIndex)
+                > (int32_t)methodSymbol->getMethod()->numberOfExplicitParameters())
+            firstArgIndex += 1;
+    }
+    return firstArgIndex;
+}
+
 void TR_MultipleCallTargetInliner::assignArgumentsToParameters(TR::ResolvedMethodSymbol *calleeSymbol,
     TR::TreeTop *prevTreeTop, TR::Node *callNode)
 {
@@ -3944,12 +4074,254 @@ bool TR_MultipleCallTargetInliner::canSkipCountingNodes(TR_CallTarget *callTarge
     return false;
 }
 
+static int32_t getCallNodeFrequency(TR::Compilation *comp, TR::TreeTop *callNodeTreeTop, TR_RandomGenerator *randomGen)
+{
+    int32_t frequency = 0;
+
+    TR::Block *block = callNodeTreeTop->getEnclosingBlock();
+    frequency = comp->convertNonDeterministicInput(block->getFrequency(), MAX_BLOCK_COUNT + MAX_COLD_BLOCK_COUNT,
+        randomGen, 0);
+
+    // If the enclosing block doesn't have a valid frequency, walk backwards
+    // and check the preceding blocks.
+    TR::TreeTop *tt = callNodeTreeTop;
+    while (tt && (frequency == -1)) {
+        while (tt->getNode()->getOpCodeValue() != TR::BBStart)
+            tt = tt->getPrevTreeTop();
+
+        TR::Block *block = NULL;
+        if (tt)
+            block = tt->getNode()->getBlock();
+        if (block && tt->getNode()->getInlinedSiteIndex() < 0) {
+            frequency = comp->convertNonDeterministicInput(block->getFrequency(),
+                MAX_BLOCK_COUNT + MAX_COLD_BLOCK_COUNT, randomGen, 0);
+        }
+
+        tt = tt->getPrevTreeTop();
+    }
+
+    return frequency;
+}
+
+bool TR_MultipleCallTargetInliner::callTargetIsGeneratedReflectionMethod(TR_CallTarget *calltarget)
+{
+    if (!calltarget->_calleeSymbol)
+        return false;
+    TR_ResolvedMethod *targetResolvedMethod = calltarget->_calleeSymbol->getResolvedMethod();
+    if (!targetResolvedMethod)
+        return false;
+    return comp()->isGeneratedReflectionMethod(targetResolvedMethod);
+}
+
+int32_t TR_MultipleCallTargetInliner::estimateCallTargetSize(TR_CallTarget *calltarget, TR_CallStack *callStack,
+    TR::Node *callNode, TR::TreeTop *callNodeTreeTop, TR_EstimateCodeSize *ecs, bool currentBlockHasExceptionSuccessors,
+    bool &inlineit)
+{
+    int32_t size = 0;
+
+    // Check for recognized methods that get a fixed size
+    TR::RecognizedMethod rm = calltarget->_calleeSymbol->getRecognizedMethod();
+    if (rm == TR::java_lang_Class_newInstance || rm == TR::java_util_Arrays_fill || rm == TR::java_util_Arrays_equals
+        || rm == TR::java_lang_String_equals || rm == TR::sun_io_ByteToCharSingleByte_convert
+        || rm == TR::sun_io_ByteToCharDBCS_EBCDIC_convert || rm == TR::sun_io_CharToByteSingleByte_convert
+        || rm == TR::sun_io_ByteToCharSingleByte_JITintrinsicConvert
+        || rm == TR::java_math_BigDecimal_subMulAddAddMulSetScale) {
+        vcount_t origVisitCount = comp()->getVisitCount();
+        ecs->calculateCodeSize(calltarget, callStack);
+        comp()->setVisitCount(origVisitCount);
+
+        heuristicTrace(tracer(), "Setting size to 10 for recognized call target at node %p", callNode);
+        size = 10;
+        inlineit = true;
+    } else {
+        // Regular size estimation
+        if (currentBlockHasExceptionSuccessors && ecs->aggressivelyInlineThrows()) {
+            _maxRecursiveCallByteCodeSizeEstimate <<= 3;
+            heuristicTrace(tracer(),
+                "Setting _maxRecursiveCallByteCodeSizeEstimate to %d because current block has exception "
+                "successors and want to aggressively inline throws 1.",
+                _maxRecursiveCallByteCodeSizeEstimate);
+        }
+
+        if (ecs->aggressivelyInlineThrows())
+            _EDODisableInlinedProfilingInfo = true;
+
+        vcount_t origVisitCount = comp()->getVisitCount();
+        inlineit = ecs->calculateCodeSize(calltarget, callStack);
+        comp()->setVisitCount(origVisitCount);
+
+        debugTrace(tracer(),
+            " Original ecs size = %d, _maxRecursiveCallByteCodeSizeEstimate = %d ecs _realSize = %d optimisticSize "
+            "= %d inlineit = %d error = %s ecs.sizeThreshold = %d",
+            size, _maxRecursiveCallByteCodeSizeEstimate, ecs->getSize(), ecs->getOptimisticSize(), inlineit,
+            ecs->getError(), ecs->getSizeThreshold());
+
+        size = ecs->getSize();
+
+        heuristicTrace(tracer(), "WeighCallSite: For Target %p node %p signature %s, estimation returned a size of %d",
+            calltarget, callNode, tracer()->traceSignature(calltarget), size);
+
+        // Adjust size for exception successors
+        if (currentBlockHasExceptionSuccessors && ecs->aggressivelyInlineThrows()) {
+            _maxRecursiveCallByteCodeSizeEstimate >>= 3;
+
+            if (size > 0) {
+                size >>= 3;
+                size = std::max<uint32_t>(1, size);
+                heuristicTrace(tracer(),
+                    "Setting size to %d because current block has exception successors and want to aggressively inline "
+                    "throws 2",
+                    size);
+            }
+        }
+    }
+
+    return size;
+}
+
+int32_t TR_MultipleCallTargetInliner::applySizeAdjustmentHeuristics(TR_CallTarget *calltarget, int32_t size,
+    bool &wouldBenefitFromInlining)
+{
+    if (size <= 0)
+        return size;
+
+    // Synchronized methods benefit from inlining (helps GVP and escape analysis)
+    if (calltarget->_calleeSymbol->isSynchronised()) {
+        size >>= 1;
+        heuristicTrace(tracer(), "Setting size to %d because call is Synchronized", size);
+
+        if (comp()->getMethodHotness() >= hot) {
+            size >>= 1;
+            heuristicTrace(tracer(), "Setting size to %d because call is Synchronized and also hot", size);
+        }
+        wouldBenefitFromInlining = true;
+    }
+
+    // BigDecimal.add special case
+    if (strstr(calltarget->_calleeSymbol->signature(trMemory()), "BigDecimal.add(")) {
+        size >>= 2;
+        heuristicTrace(tracer(), "Setting size to %d because call is BigDecimal.add", size);
+    }
+
+    // Hot compilation adjustments
+    if (isHot(comp())) {
+        TR_ResolvedMethod *m = calltarget->_calleeSymbol->getResolvedMethod();
+        const char *sig = "toString";
+        if (strncmp(m->nameChars(), sig, strlen(sig)) == 0) {
+            size >>= 1;
+            heuristicTrace(tracer(), "Setting size to %d because call is toString and compile is hot", size);
+        } else {
+            sig = "multiLeafArrayCopy";
+            if (strncmp(m->nameChars(), sig, strlen(sig)) == 0) {
+                size >>= 1;
+                heuristicTrace(tracer(), "Setting size to %d because call is multiLeafArrayCopy and compile is hot",
+                    size);
+            }
+        }
+
+        if (calltarget->_calleeSymbol->getRecognizedMethod() == TR::java_math_BigDecimal_valueOf) {
+            size >>= 2;
+            heuristicTrace(tracer(), "Setting size to %d because call is BigDecimal_valueOf and compile is hot", size);
+        }
+    }
+
+    return size;
+}
+
+void TR_MultipleCallTargetInliner::getFrequencyThresholds(TR_ResolvedMethod *calleeMethod, int32_t &borderFrequency,
+    int32_t &coldBorderFrequency, int32_t &veryColdBorderFrequency)
+{
+    borderFrequency = 9000;
+    coldBorderFrequency = 5000;
+    veryColdBorderFrequency = 1500;
+
+    if (comp()->isServerInlining()) {
+        if (comp()->getOption(TR_DisableConservativeInlining) || (comp()->getOptLevel() >= hot)
+            || getJ9InitialBytecodeSize(calleeMethod, 0, comp())
+                < comp()->getOptions()->getAlwaysWorthInliningThreshold()) {
+            borderFrequency = 1000;
+            coldBorderFrequency = 0;
+            veryColdBorderFrequency = 0;
+        }
+    } else {
+        borderFrequency = 10000;
+        if (comp()->getOptLevel() >= hot) {
+            coldBorderFrequency = 0;
+            veryColdBorderFrequency = 0;
+        }
+    }
+
+    // User-specified overrides
+    if (comp()->getOptions()->getInlinerCGBorderFrequency() >= 0)
+        borderFrequency = comp()->getOptions()->getInlinerCGBorderFrequency();
+    if (comp()->getOptions()->getInlinerCGColdBorderFrequency() >= 0)
+        coldBorderFrequency = comp()->getOptions()->getInlinerCGColdBorderFrequency();
+    if (comp()->getOptions()->getInlinerCGVeryColdBorderFrequency() >= 0)
+        veryColdBorderFrequency = comp()->getOptions()->getInlinerCGVeryColdBorderFrequency();
+}
+
+int32_t TR_MultipleCallTargetInliner::scaleBasedOnFrequency(TR_ResolvedMethod *calleeMethod, TR::Node *callNode,
+    TR_EstimateCodeSize *ecs, int32_t size, int32_t frequency)
+{
+    if (size <= 0)
+        return size;
+
+    int32_t origSize = size;
+    int32_t maxFrequency = MAX_BLOCK_COUNT + MAX_COLD_BLOCK_COUNT;
+
+    // Get frequency thresholds
+    int32_t borderFrequency, coldBorderFrequency, veryColdBorderFrequency;
+    getFrequencyThresholds(calleeMethod, borderFrequency, coldBorderFrequency, veryColdBorderFrequency);
+
+    if (frequency > borderFrequency) {
+        float normalizedFrequency = frequency / (float)maxFrequency;
+        float callFactor = logf(1 + ecs->getNumOfEstimatedCalls());
+        float scalingFactor = 1.0f / (1.0f + normalizedFrequency * (1.0f + callFactor));
+        size = (int)(size * scalingFactor);
+
+        if (comp()->trace(OMR::inlining))
+            heuristicTrace(tracer(), "WeighCallSite: Adjusted call-graph size for call node %p, from %d to %d\n",
+                callNode, origSize, size);
+    } else if ((frequency > 0) && (frequency < veryColdBorderFrequency)) {
+        // Luke-warm block: increase size to discourage inlining
+        float factor = (float)frequency / (float)maxFrequency;
+        float scaledSize = (float)size / (factor * factor);
+        size = (scaledSize >= (float)0x7fffffff) ? 0x7fffffff : ((int32_t)scaledSize);
+
+        if (comp()->trace(OMR::inlining))
+            heuristicTrace(tracer(), "WeighCallSite: Adjusted call-graph size for call node %p, from %d to %d\n",
+                callNode, origSize, size);
+    } else if ((frequency >= 0) && (frequency < coldBorderFrequency)) {
+        // Very cold block: significantly increase size to discourage inlining
+        int adjFrequency = frequency ? frequency : 1;
+        float factor = (float)adjFrequency / (float)maxFrequency;
+        float scaledSize = (float)size / factor;
+        size = (scaledSize >= (float)0x7fffffff) ? 0x7fffffff : ((int32_t)scaledSize);
+
+        if (comp()->trace(OMR::inlining))
+            heuristicTrace(tracer(), "WeighCallSite: Adjusted call-graph size for call node %p, from %d to %d\n",
+                callNode, origSize, size);
+    } else {
+        if (comp()->trace(OMR::inlining))
+            heuristicTrace(tracer(), "WeighCallSite: Not adjusted call-graph size for call node %p, size %d\n",
+                callNode, origSize);
+    }
+
+    return size;
+}
+
 void TR_MultipleCallTargetInliner::weighCallSite(TR_CallStack *callStack, TR_CallSite *callsite,
     bool currentBlockHasExceptionSuccessors, bool dontAddCalls)
 {
     OMR::Logger *log = comp()->log();
     TR_J9InlinerPolicy *j9inlinerPolicy = (TR_J9InlinerPolicy *)getPolicy();
     TR_InlinerDelimiter delimiter(tracer(), "weighCallSite");
+    TR::TreeTop *callNodeTreeTop = callsite->_callNodeTreeTop;
+    TR::Node *callNode = callsite->_callNode;
+    bool currentMethodIsGeneratedReflectionMethod = comp()->isGeneratedReflectionMethod(comp()->getCurrentMethod());
+
+    TR_ASSERT_FATAL(callNodeTreeTop && callNode, "Expecting callNodeTreeTop (%p) and callNode (%p) to be non-null",
+        callNodeTreeTop, callNode);
 
     for (int32_t k = 0; k < callsite->numTargets(); k++) {
         int32_t size = 0;
@@ -3963,338 +4335,118 @@ void TR_MultipleCallTargetInliner::weighCallSite(TR_CallStack *callStack, TR_Cal
         TR_CallTarget *calltarget = callsite->getTarget(k);
 
         // for partial inlining:
-        calltarget->_originatingBlock = callsite->_callNodeTreeTop->getEnclosingBlock();
+        calltarget->_originatingBlock = callNodeTreeTop->getEnclosingBlock();
 
-        heuristicTrace(tracer(), "222 Weighing Call Target %p (node = %p)", calltarget, callsite->_callNode);
+        heuristicTrace(tracer(), "222 Weighing Call Target %p (node = %p)", calltarget, callNode);
 
-        if (calltarget->_calleeSymbol && calltarget->_calleeSymbol->getResolvedMethod()
-            && comp()->isGeneratedReflectionMethod(calltarget->_calleeSymbol->getResolvedMethod())
-            && !comp()->isGeneratedReflectionMethod(comp()->getCurrentMethod()))
+        if (!currentMethodIsGeneratedReflectionMethod && callTargetIsGeneratedReflectionMethod(calltarget))
             return;
 
-        if (calltarget->_calleeSymbol->getRecognizedMethod() == TR::java_lang_Class_newInstance
-            || calltarget->_calleeSymbol->getRecognizedMethod() == TR::java_util_Arrays_fill
-            || calltarget->_calleeSymbol->getRecognizedMethod() == TR::java_util_Arrays_equals
-            || calltarget->_calleeSymbol->getRecognizedMethod() == TR::java_lang_String_equals
-            || calltarget->_calleeSymbol->getRecognizedMethod() == TR::sun_io_ByteToCharSingleByte_convert
-            || calltarget->_calleeSymbol->getRecognizedMethod() == TR::sun_io_ByteToCharDBCS_EBCDIC_convert
-            || calltarget->_calleeSymbol->getRecognizedMethod() == TR::sun_io_CharToByteSingleByte_convert
-            || calltarget->_calleeSymbol->getRecognizedMethod() == TR::sun_io_ByteToCharSingleByte_JITintrinsicConvert
-            || calltarget->_calleeSymbol->getRecognizedMethod() == TR::java_math_BigDecimal_subMulAddAddMulSetScale) {
-            // This resetting of visit count is safe to do because all nodes and blocks in  Estimate Code Size die once
-            // ecs returns
-            vcount_t origVisitCount = comp()->getVisitCount();
+        // Estimate the size of the call target
+        bool inlineit = false;
+        size = estimateCallTargetSize(calltarget, callStack, callNode, callNodeTreeTop, ecs,
+            currentBlockHasExceptionSuccessors, inlineit);
 
-            ecs->calculateCodeSize(calltarget, callStack);
-            // This resetting of visit count is safe to do because all nodes and blocks in  Estimate Code Size die once
-            // ecs returns
-            comp()->setVisitCount(origVisitCount);
-
-            if (calltarget->_isPartialInliningCandidate && calltarget->_partialInline)
-                calltarget->_partialInline->setCallNodeTreeTop(callsite->_callNodeTreeTop);
-            heuristicTrace(tracer(), "Setting size to 10 for recognized call target at node %p",
-                calltarget->_myCallSite->_callNode);
-            size = 10;
-        } else {
-            if (currentBlockHasExceptionSuccessors && ecs->aggressivelyInlineThrows()) {
-                _maxRecursiveCallByteCodeSizeEstimate <<= 3;
-                heuristicTrace(tracer(),
-                    "Setting  _maxRecursiveCallByteCodeSizeEstimate to %d because current block has exception "
-                    "successors and want to aggressively inline throws 1.",
-                    _maxRecursiveCallByteCodeSizeEstimate);
-            }
-            if (ecs->aggressivelyInlineThrows())
-                _EDODisableInlinedProfilingInfo = true;
-
-            // This resetting of visit count is safe to do because all nodes and blocks in  Estimate Code Size die once
-            // ecs returns
-            vcount_t origVisitCount = comp()->getVisitCount();
-
-            bool inlineit = ecs->calculateCodeSize(calltarget, callStack);
-            // This resetting of visit count is safe to do because all nodes and blocks in  Estimate Code Size die once
-            // ecs returns
-            comp()->setVisitCount(origVisitCount);
-
-            debugTrace(tracer(),
-                " Original ecs size = %d, _maxRecursiveCallByteCodeSizeEstimate = %d ecs _realSize = %d optimisticSize "
-                "= %d inlineit = %d error = %s ecs.sizeThreshold = %d",
-                size, _maxRecursiveCallByteCodeSizeEstimate, ecs->getSize(), ecs->getOptimisticSize(), inlineit,
-                ecs->getError(), ecs->getSizeThreshold());
-
-            size = ecs->getSize();
-
-            if (!inlineit) {
-                if (isWarm(comp())) {
-                    if (comp()->isServerInlining()) {
-                        if (callsite->_callNode->getInlinedSiteIndex()
-                            < 0) // Ensures setWarmCallGraphTooBig is only called for methods with inline index -1
-                                 // (indexes >=0 can happen when inliner is called after inlining has already occured
-                            comp()->getCurrentMethod()->setWarmCallGraphTooBig(
-                                callsite->_callNode->getByteCodeInfo().getByteCodeIndex(), comp());
-                        else
-                            heuristicTrace(tracer(),
-                                "Not calling setWarmCallGraphTooBig on callNode %p because it is not from method being "
-                                "compiled bc index %d inlinedsiteindex %d",
-                                callsite->_callNode, callsite->_callNode->getByteCodeInfo().getByteCodeIndex(),
-                                callsite->_callNode->getInlinedSiteIndex());
-                        if (comp()->trace(OMR::inlining))
-                            heuristicTrace(tracer(), "inliner: Marked call as warm callee too big: %d > %d: %s\n", size,
-                                ecs->getSizeThreshold(), tracer()->traceSignature(calltarget->_calleeSymbol));
-                    }
-                }
-                tracer()->insertCounter(ECS_Failed, calltarget->_myCallSite->_callNodeTreeTop);
-                heuristicTrace(tracer(), "Not Adding Call Target %p to list of targets to be inlined");
-
-                logprintf(comp()->cg()->traceBCDCodeGen(), log,
-                    "q^q : failing to inline %s into %s (callNode %p on line_no=%d) due to code size\n",
-                    tracer()->traceSignature(calltarget->_calleeSymbol),
-                    tracer()->traceSignature(callStack->_methodSymbol), callsite->_callNode,
-                    comp()->getLineNumber(callsite->_callNode));
-
-                continue;
-            }
-
-            if (calltarget->_isPartialInliningCandidate && calltarget->_partialInline)
-                calltarget->_partialInline->setCallNodeTreeTop(callsite->_callNodeTreeTop);
-
-            heuristicTrace(tracer(),
-                "WeighCallSite: For Target %p node %p signature %s, estimation returned a size of %d", calltarget,
-                calltarget->_myCallSite->_callNode, tracer()->traceSignature(calltarget), size);
-
-            if (currentBlockHasExceptionSuccessors && ecs->aggressivelyInlineThrows() && size > 0) {
-                _maxRecursiveCallByteCodeSizeEstimate >>= 3;
-                size >>= 3;
-                size = std::max<uint32_t>(1, size);
-
-                heuristicTrace(tracer(),
-                    "Setting size to %d because current block has exception successors and want to aggressively inline "
-                    "throws 2",
-                    size);
-            }
-
-            wouldBenefitFromInlining = false;
-            possiblyVeryHotLargeCallee = false;
-            if ((((comp()->getMethodHotness() == veryHot) && comp()->isProfilingCompilation())
-                    || (comp()->getMethodHotness() == scorching))
-                && (size > _maxRecursiveCallByteCodeSizeEstimate / 2))
-                possiblyVeryHotLargeCallee = true;
-
-            if (calltarget->_calleeSymbol->isSynchronised() && size > 0) {
-                size >>= 1; // could help gvp
-                heuristicTrace(tracer(), "Setting size to %d because call is Synchronized", size);
-                if (comp()->getMethodHotness() >= hot) {
-                    size >>= 1; // could help escape analysis as well
-                    heuristicTrace(tracer(), "Setting size to %d because call is Synchronized and also hot", size);
-                }
-                wouldBenefitFromInlining = true;
-            }
-
-            if (strstr(calltarget->_calleeSymbol->signature(trMemory()), "BigDecimal.add(") && size > 0) {
-                size >>= 2;
-                heuristicTrace(tracer(), "Setting size to %d because call is BigDecimal.add", size);
-            }
-
-            if (isHot(comp()) && size > 0) {
-                TR_ResolvedMethod *m = calltarget->_calleeSymbol->getResolvedMethod();
-                const char *sig = "toString";
-                if (strncmp(m->nameChars(), sig, strlen(sig)) == 0) {
-                    size >>= 1;
-                    heuristicTrace(tracer(), "Setting size to %d because call is toString and compile is hot", size);
-                } else {
-                    sig = "multiLeafArrayCopy";
-                    if (strncmp(m->nameChars(), sig, strlen(sig)) == 0) {
-                        size >>= 1;
+        // Check if initial size estimation failed
+        if (!inlineit) {
+            if (isWarm(comp())) {
+                if (comp()->isServerInlining()) {
+                    if (callNode->getInlinedSiteIndex()
+                        < 0) // Ensures setWarmCallGraphTooBig is only called for methods with inline index -1
+                             // (indexes >=0 can happen when inliner is called after inlining has already occured
+                        comp()->getCurrentMethod()->setWarmCallGraphTooBig(
+                            callNode->getByteCodeInfo().getByteCodeIndex(), comp());
+                    else
                         heuristicTrace(tracer(),
-                            "Setting size to %d because call is multiLeafArrayCopy and compile is hot", size);
-                    }
-                }
-
-                if (calltarget->_calleeSymbol->getRecognizedMethod() == TR::java_math_BigDecimal_valueOf) {
-                    size >>= 2;
-                    heuristicTrace(tracer(), "Setting size to %d because call is BigDecimal_valueOf and compile is hot",
-                        size);
-                }
-            }
-
-            int32_t frequency2 = 0;
-            int32_t origSize = size;
-            bool isCold;
-            TR::TreeTop *callNodeTreeTop = calltarget->_myCallSite->_callNodeTreeTop;
-            if (callNodeTreeTop) {
-                // HACK: Get frequency from both sources, and use both.  You're
-                // only cold if you're cold according to both.
-
-                TR::Block *block = callNodeTreeTop->getEnclosingBlock();
-                frequency2 = comp()->convertNonDeterministicInput(block->getFrequency(),
-                    MAX_BLOCK_COUNT + MAX_COLD_BLOCK_COUNT, randomGenerator(), 0);
-
-                TR::TreeTop *tt = callNodeTreeTop;
-                while (tt && (frequency2 == -1)) {
-                    while (tt->getNode()->getOpCodeValue() != TR::BBStart)
-                        tt = tt->getPrevTreeTop();
-
-                    TR::Block *block = NULL;
-                    if (tt)
-                        block = tt->getNode()->getBlock();
-                    if (block && tt->getNode()->getInlinedSiteIndex() < 0) {
-                        frequency2 = comp()->convertNonDeterministicInput(block->getFrequency(),
-                            MAX_BLOCK_COUNT + MAX_COLD_BLOCK_COUNT, randomGenerator(), 0);
-                    }
-
-                    tt = tt->getPrevTreeTop();
-                }
-
-                if ((0 <= frequency2) && (frequency2 <= MAX_COLD_BLOCK_COUNT)) {
-                    isCold = true;
-                }
-                // For optServer in hot/scorching I want the old thresholds 1000 0 0 (high degree of inlining)
-                // For optSever in warm I want the new thresholds 9000 5000 1500
-                // For noServer I want no change for high frequency but inhibit inlining in cold blocks ==> 10000 5000
-                // 1500
-                if (TR::isJ9() && !comp()->getMethodSymbol()->doJSR292PerfTweaks() && calltarget->_calleeMethod
-                    && !alwaysWorthInlining(calltarget->_calleeMethod, callsite->_callNode)) {
-                    int32_t maxFrequency = MAX_BLOCK_COUNT + MAX_COLD_BLOCK_COUNT;
-                    int32_t borderFrequency = 9000;
-                    int32_t coldBorderFrequency = 5000;
-                    int32_t veryColdBorderFrequency = 1500;
-                    if (comp()->isServerInlining()) {
-                        if (comp()->getOption(TR_DisableConservativeInlining) || (comp()->getOptLevel() >= hot)
-                            || getJ9InitialBytecodeSize(calltarget->_calleeMethod, 0, comp())
-                                < comp()->getOptions()->getAlwaysWorthInliningThreshold()) // use old thresholds
-                        {
-                            borderFrequency = 1000;
-                            coldBorderFrequency = 0;
-                            veryColdBorderFrequency = 0;
-                        }
-                    } else {
-                        borderFrequency = 10000;
-                        if (comp()->getOptLevel() >= hot) {
-                            coldBorderFrequency = 0;
-                            veryColdBorderFrequency = 0;
-                        }
-                    }
-
-                    // Did the user specify specific values? If so, use those
-                    if (comp()->getOptions()->getInlinerCGBorderFrequency() >= 0)
-                        borderFrequency = comp()->getOptions()->getInlinerCGBorderFrequency();
-                    if (comp()->getOptions()->getInlinerCGColdBorderFrequency() >= 0)
-                        coldBorderFrequency = comp()->getOptions()->getInlinerCGColdBorderFrequency();
-                    if (comp()->getOptions()->getInlinerCGVeryColdBorderFrequency() >= 0)
-                        veryColdBorderFrequency = comp()->getOptions()->getInlinerCGVeryColdBorderFrequency();
-
+                            "Not calling setWarmCallGraphTooBig on callNode %p because it is not from method being "
+                            "compiled bc index %d inlinedsiteindex %d",
+                            callNode, callNode->getByteCodeInfo().getByteCodeIndex(), callNode->getInlinedSiteIndex());
                     if (comp()->trace(OMR::inlining))
-                        heuristicTrace(tracer(), "WeighCallSite: Considering shrinking call %p with frequency %d\n",
-                            callsite->_callNode, frequency2);
-
-                    if (size > 0) {
-                        int32_t exemptionFreqCutoff = comp()->getOptions()->getLargeCompiledMethodExemptionFreqCutoff();
-                        int32_t veryLargeCompiledMethodThreshold
-                            = comp()->getOptions()->getInlinerVeryLargeCompiledMethodThreshold();
-                        int32_t veryLargeCompiledMethodFaninThreshold
-                            = comp()->getOptions()->getInlinerVeryLargeCompiledMethodFaninThreshold();
-
-                        static const char *cmt = feGetEnv("TR_CompiledMethodCallGraphThreshold");
-                        if (cmt) {
-                            static const int32_t callGraphSizeBasedThreshold = atoi(cmt);
-                            veryLargeCompiledMethodThreshold = callGraphSizeBasedThreshold;
-                        }
-
-                        bool largeCompiledCallee = !comp()->getOption(TR_InlineVeryLargeCompiledMethods)
-                            && isLargeCompiledMethod(calltarget->_calleeMethod, size, frequency2, exemptionFreqCutoff,
-                                veryLargeCompiledMethodThreshold, veryLargeCompiledMethodFaninThreshold);
-                        if (largeCompiledCallee) {
-                            size = size * TR::Options::_inlinerVeryLargeCompiledMethodAdjustFactor;
-                        } else if (frequency2 > borderFrequency) {
-                            float factor = (float)(maxFrequency - frequency2) / (float)maxFrequency;
-                            factor = std::max(factor, 0.4f);
-
-                            float avgMethodSize = (float)size / (float)ecs->getNumOfEstimatedCalls();
-                            float numCallsFactor = (float)(avgMethodSize) / 110.0f;
-
-                            numCallsFactor = std::max(factor, 0.1f);
-
-                            if (size > 100) {
-                                size = (int)((float)size * factor * numCallsFactor);
-                                if (size < 100)
-                                    size = 100;
-                            } else {
-                                size = (int)((float)size * factor * numCallsFactor);
-                            }
-                            if (comp()->trace(OMR::inlining))
-                                heuristicTrace(tracer(),
-                                    "WeighCallSite: Adjusted call-graph size for call node %p, from %d to %d\n",
-                                    callsite->_callNode, origSize, size);
-                        } else if ((frequency2 > 0) && (frequency2 < veryColdBorderFrequency)) // luke-warm block
-                        {
-                            float factor = (float)frequency2 / (float)maxFrequency;
-                            // factor = std::max(factor, 0.1f);
-                            size = (int)((float)size / (factor * factor)); // make the size look bigger to inline less
-                            if (comp()->trace(OMR::inlining))
-                                heuristicTrace(tracer(),
-                                    "WeighCallSite: Adjusted call-graph size for call node %p, from %d to %d\n",
-                                    callsite->_callNode, origSize, size);
-                        } else if ((frequency2 >= 0) && (frequency2 < coldBorderFrequency)) // very cold block
-                        {
-                            // to avoid division by zero crash. Semantically  freqs of 0 and 1 should be pretty close
-                            // given maxFrequency of 10K
-                            int adjFrequency2 = frequency2 ? frequency2 : 1;
-                            float factor = (float)adjFrequency2 / (float)maxFrequency;
-                            // factor = std::max(factor, 0.1f);
-                            size = (int)((float)size / factor);
-
-                            if (comp()->trace(OMR::inlining))
-                                heuristicTrace(tracer(),
-                                    "WeighCallSite: Adjusted call-graph size for call node %p, from %d to %d\n",
-                                    callsite->_callNode, origSize, size);
-                        } else {
-                            if (comp()->trace(OMR::inlining))
-                                heuristicTrace(tracer(),
-                                    "WeighCallSite: Not adjusted call-graph size for call node %p, size %d\n",
-                                    callsite->_callNode, origSize);
-                        }
-                    } else {
-                        if (comp()->trace(OMR::inlining))
-                            heuristicTrace(tracer(),
-                                "WeighCallSite: Not adjusted call-graph size for call node %p, size %d\n",
-                                callsite->_callNode, origSize);
-                    }
+                        heuristicTrace(tracer(), "inliner: Marked call as warm callee too big: %d > %d: %s\n", size,
+                            ecs->getSizeThreshold(), tracer()->traceSignature(calltarget->_calleeSymbol));
                 }
             }
+            tracer()->insertCounter(ECS_Failed, callNodeTreeTop);
+            heuristicTrace(tracer(), "Not Adding Call Target %p to list of targets to be inlined", calltarget);
 
-            bool toInline = getPolicy()->tryToInline(calltarget, callStack, true);
-            heuristicTrace(tracer(), "WeighCallSite: For Target %p node %p, size after size mangling %d", calltarget,
-                calltarget->_myCallSite->_callNode, size);
+            logprintf(comp()->cg()->traceBCDCodeGen(), log,
+                "q^q : failing to inline %s into %s (callNode %p on line_no=%d) due to code size\n",
+                tracer()->traceSignature(calltarget->_calleeSymbol), tracer()->traceSignature(callStack->_methodSymbol),
+                callNode, comp()->getLineNumber(callNode));
 
-            if (!toInline && !forceInline(calltarget)
-                && (size > _maxRecursiveCallByteCodeSizeEstimate || ecs->recursedTooDeep() == true)) {
-                if (isWarm(comp())) {
-                    if (comp()->isServerInlining()) {
-                        if (callsite->_callNode->getInlinedSiteIndex()
-                            < 0) // Ensures setWarmCallGraphTooBig is only called for methods with inline index -1
-                                 // (indexes >=0 can happen when inliner is called after inlining has already occured
-                            comp()->getCurrentMethod()->setWarmCallGraphTooBig(
-                                callsite->_callNode->getByteCodeInfo().getByteCodeIndex(), comp());
-                        else
-                            heuristicTrace(tracer(),
-                                "Not calling setWarmCallGraphTooBig on callNode %p because it is not from method being "
-                                "compiled bc index %d inlinedsiteindex %d",
-                                callsite->_callNode, callsite->_callNode->getByteCodeInfo().getByteCodeIndex(),
-                                callsite->_callNode->getInlinedSiteIndex());
-                        if (comp()->trace(OMR::inlining))
-                            heuristicTrace(tracer(), "inliner: Marked call as warm callee too big: %d > %d: %s\n", size,
-                                ecs->getSizeThreshold(), tracer()->traceSignature(calltarget->_calleeSymbol));
-                    }
-                }
-                tracer()->insertCounter(Callee_Too_Many_Bytecodes, calltarget->_myCallSite->_callNodeTreeTop);
-                TR::Options::INLINE_calleeToDeep++;
-                logprintf(comp()->trace(OMR::inlining), log,
-                    "inliner: size exceeds call graph size threshold: %d > %d: %s\n", size,
-                    _maxRecursiveCallByteCodeSizeEstimate, tracer()->traceSignature(calltarget->_calleeSymbol));
+            continue;
+        }
 
-                callsite->removecalltarget(k, tracer(), Exceeds_Size_Threshold);
-                k--;
-                continue;
+        if (calltarget->_isPartialInliningCandidate && calltarget->_partialInline)
+            calltarget->_partialInline->setCallNodeTreeTop(callNodeTreeTop);
+
+        // Check for possibly very hot large callee
+        possiblyVeryHotLargeCallee = false;
+        if ((((comp()->getMethodHotness() == veryHot) && comp()->isProfilingCompilation())
+                || (comp()->getMethodHotness() == scorching))
+            && (size > _maxRecursiveCallByteCodeSizeEstimate / 2))
+            possiblyVeryHotLargeCallee = true;
+
+        // Apply size adjustment heuristics
+        size = applySizeAdjustmentHeuristics(calltarget, size, wouldBenefitFromInlining);
+
+        // Apply frequency-based size scaling
+        int32_t frequency = getCallNodeFrequency(comp(), callNodeTreeTop, randomGenerator());
+
+        if (TR::isJ9() && !comp()->getMethodSymbol()->doJSR292PerfTweaks() && calltarget->_calleeMethod
+            && !alwaysWorthInlining(calltarget->_calleeMethod, callNode)) {
+            // Check for large compiled method and apply adjustment if needed
+            bool largeCompiledCallee = !comp()->getOption(TR_InlineVeryLargeCompiledMethods)
+                && isLargeCompiledMethod(calltarget->_calleeMethod, size, frequency);
+
+            if (largeCompiledCallee) {
+                int32_t origSize = size;
+                size = size * TR::Options::_inlinerVeryLargeCompiledMethodAdjustFactor;
+                if (comp()->trace(OMR::inlining))
+                    heuristicTrace(tracer(), "WeighCallSite: Adjusted size for large compiled method from %d to %d\n",
+                        origSize, size);
+            } else {
+                if (comp()->trace(OMR::inlining))
+                    heuristicTrace(tracer(), "WeighCallSite: Considering shrinking call %p with frequency %d\n",
+                        callNode, frequency);
+
+                // Apply frequency-based scaling
+                size = scaleBasedOnFrequency(calltarget->_calleeMethod, callNode, ecs, size, frequency);
             }
+        }
+
+        bool toInline = getPolicy()->tryToInline(calltarget, callStack, true);
+        heuristicTrace(tracer(), "WeighCallSite: For Target %p node %p, size after size mangling %d", calltarget,
+            callNode, size);
+
+        if (!toInline && !forceInline(calltarget)
+            && (size > _maxRecursiveCallByteCodeSizeEstimate || ecs->recursedTooDeep() == true)) {
+            if (isWarm(comp())) {
+                if (comp()->isServerInlining()) {
+                    if (callNode->getInlinedSiteIndex()
+                        < 0) // Ensures setWarmCallGraphTooBig is only called for methods with inline index -1
+                             // (indexes >=0 can happen when inliner is called after inlining has already occured
+                        comp()->getCurrentMethod()->setWarmCallGraphTooBig(
+                            callNode->getByteCodeInfo().getByteCodeIndex(), comp());
+                    else
+                        heuristicTrace(tracer(),
+                            "Not calling setWarmCallGraphTooBig on callNode %p because it is not from method being "
+                            "compiled bc index %d inlinedsiteindex %d",
+                            callNode, callNode->getByteCodeInfo().getByteCodeIndex(), callNode->getInlinedSiteIndex());
+                    if (comp()->trace(OMR::inlining))
+                        heuristicTrace(tracer(), "inliner: Marked call as warm callee too big: %d > %d: %s\n", size,
+                            ecs->getSizeThreshold(), tracer()->traceSignature(calltarget->_calleeSymbol));
+                }
+            }
+            tracer()->insertCounter(Callee_Too_Many_Bytecodes, callNodeTreeTop);
+            TR::Options::INLINE_calleeToDeep++;
+            logprintf(comp()->trace(OMR::inlining), log,
+                "inliner: size exceeds call graph size threshold: %d > %d: %s\n", size,
+                _maxRecursiveCallByteCodeSizeEstimate, tracer()->traceSignature(calltarget->_calleeSymbol));
+
+            callsite->removecalltarget(k, tracer(), Exceeds_Size_Threshold);
+            k--;
+            continue;
         }
 
         if (comp()->getOption(TR_DisableNewInliningInfrastructure))
@@ -4308,7 +4460,7 @@ void TR_MultipleCallTargetInliner::weighCallSite(TR_CallStack *callStack, TR_Cal
         if (!comp()->getOption(TR_DisableInlinerFanIn)) {
             j9inlinerPolicy->adjustFanInSizeInWeighCallSite(weight, size,
                 calltarget->_calleeSymbol->getResolvedMethod(), callsite->_callerResolvedMethod,
-                callsite->_callNode->getByteCodeIndex());
+                callNode->getByteCodeIndex());
         }
 
         if (callStack->_inALoop) {
@@ -4316,26 +4468,6 @@ void TR_MultipleCallTargetInliner::weighCallSite(TR_CallStack *callStack, TR_Cal
             if (getPolicy()->aggressiveSmallAppOpts())
                 weight >>= 3;
             heuristicTrace(tracer(), "Setting weight to %d because call is in a loop.", weight);
-        } else if (!callStack->_alwaysCalled) {
-            if (getPolicy()->aggressiveSmallAppOpts()
-                && comp()->getMethodSymbol()->getRecognizedMethod() == TR::java_util_GregorianCalendar_computeFields) {
-                TR::TreeTop *callNodeTreeTop = calltarget->_myCallSite->_callNodeTreeTop;
-                int32_t adjustment = 5;
-                if (callNodeTreeTop) {
-                    TR::Block *block = callNodeTreeTop->getEnclosingBlock();
-                    int32_t frequency = block->getFrequency();
-                    if (frequency > 1000)
-                        adjustment = 10;
-                    else
-                        adjustment = (frequency * 10) / 10000;
-                }
-
-                adjustment = std::max(5, adjustment);
-                if (adjustment == 0)
-                    adjustment = 5;
-                weight = (weight * 10) / adjustment;
-            }
-            heuristicTrace(tracer(), "Setting weight to %d because call is not always called.", weight);
         }
 
         int32_t weightBeforeLookingForBenefits = weight;
@@ -4370,7 +4502,7 @@ void TR_MultipleCallTargetInliner::weighCallSite(TR_CallStack *callStack, TR_Cal
             calltarget->_calleeSymbol->getRecognizedMethod() == TR::com_ibm_simt_SPMDKernel_kernel) {
             weight = 1;
             logprintf(comp()->trace(OMR::inlining), log, "Setting SIMD kernel methods weights to minimum(%d) node %p.",
-                weight, callsite->_callNode);
+                weight, callNode);
         }
 #endif
 
@@ -4387,26 +4519,7 @@ void TR_MultipleCallTargetInliner::weighCallSite(TR_CallStack *callStack, TR_Cal
             // Important in _228_jack since we do not want to inline the Move method into getNextTokenFromStream
             //
 
-            if (getPolicy()->aggressiveSmallAppOpts()
-                && comp()->getMethodSymbol()->getRecognizedMethod() == TR::java_util_GregorianCalendar_computeFields) {
-                TR::TreeTop *callNodeTreeTop = calltarget->_myCallSite->_callNodeTreeTop;
-                int32_t adjustment = 5;
-                if (callNodeTreeTop) {
-                    TR::Block *block = callNodeTreeTop->getEnclosingBlock();
-                    int32_t frequency = block->getFrequency();
-                    if (frequency > 1000)
-                        adjustment = 10;
-                    else
-                        adjustment = (frequency * 10) / 10000;
-                }
-
-                adjustment = std::max(5, adjustment);
-                if (adjustment == 0)
-                    adjustment = 5;
-                weight = (weight * 10) / adjustment;
-
-            } else
-                weight <<= 1;
+            weight <<= 1;
             heuristicTrace(tracer(), "Setting weight to %d because method is possibly a very hot and large callee",
                 weight);
         }
@@ -4429,8 +4542,7 @@ void TR_MultipleCallTargetInliner::weighCallSite(TR_CallStack *callStack, TR_Cal
         bool callGraphEnabled = profileManager->isCallGraphProfilingEnabled(comp()) && !_EDODisableInlinedProfilingInfo;
 
         if (callGraphEnabled)
-            callGraphAdjustedWeight
-                = profileManager->getAdjustedInliningWeight(calltarget->_myCallSite->_callNode, weight, comp());
+            callGraphAdjustedWeight = profileManager->getAdjustedInliningWeight(callNode, weight, comp());
 
         // There's (almost) no way to get out of adding the call site to the list of call sites.
         // Exceptions:  1) you blow your budget
@@ -4446,8 +4558,8 @@ void TR_MultipleCallTargetInliner::weighCallSite(TR_CallStack *callStack, TR_Cal
             "WeighCallSite:  Adding call target %p node %p with calleeSymbol = %p to list of call sites with guard %p "
             "kind = %d"
             "type = %d weight = %d (adjusted by frequencyAdjustment of %d) callGraphAdjustedWeight = %d",
-            calltarget, calltarget->_myCallSite->_callNode, calltarget->_calleeSymbol, calltarget->_guard,
-            calltarget->_guard->_kind, calltarget->_guard->_type, calltarget->_weight, calltarget->_frequencyAdjustment,
+            calltarget, callNode, calltarget->_calleeSymbol, calltarget->_guard, calltarget->_guard->_kind,
+            calltarget->_guard->_type, calltarget->_weight, calltarget->_frequencyAdjustment,
             calltarget->_callGraphAdjustedWeight);
 
         TR_CallTarget *calltargetiterator = _callTargets.getFirst(), *prevTarget = 0;
@@ -4552,20 +4664,8 @@ int32_t TR_MultipleCallTargetInliner::scaleSizeBasedOnBlockFrequency(int32_t byt
 {
     int32_t maxFrequency = MAX_BLOCK_COUNT + MAX_COLD_BLOCK_COUNT;
 
-    int32_t exemptionFreqCutoff = comp()->getOptions()->getLargeCompiledMethodExemptionFreqCutoff();
-    int32_t veryLargeCompiledMethodThreshold = comp()->getOptions()->getInlinerVeryLargeCompiledMethodThreshold();
-    int32_t veryLargeCompiledMethodFaninThreshold
-        = comp()->getOptions()->getInlinerVeryLargeCompiledMethodFaninThreshold();
-
-    static const char *bcmt = feGetEnv("TR_CompiledMethodByteCodeThreshold");
-    if (bcmt) {
-        static const int32_t byteCodeSizeBasedThreshold = atoi(bcmt);
-        veryLargeCompiledMethodThreshold = byteCodeSizeBasedThreshold;
-    }
-
     bool largeCompiledCallee = !comp()->getOption(TR_InlineVeryLargeCompiledMethods)
-        && isLargeCompiledMethod(calleeResolvedMethod, bytecodeSize, frequency, exemptionFreqCutoff,
-            veryLargeCompiledMethodThreshold, veryLargeCompiledMethodFaninThreshold);
+        && isLargeCompiledMethod(calleeResolvedMethod, bytecodeSize, frequency);
     if (largeCompiledCallee) {
         bytecodeSize = bytecodeSize * TR::Options::_inlinerVeryLargeCompiledMethodAdjustFactor;
     } else if (frequency > borderFrequency) {
@@ -4601,9 +4701,12 @@ int32_t TR_MultipleCallTargetInliner::scaleSizeBasedOnBlockFrequency(int32_t byt
 }
 
 bool TR_MultipleCallTargetInliner::isLargeCompiledMethod(TR_ResolvedMethod *calleeResolvedMethod, int32_t bytecodeSize,
-    int32_t callerBlockFrequency, int32_t exemptionFreqCutoff, int32_t veryLargeCompiledMethodThreshold,
-    int32_t veryLargeCompiledMethodFaninThreshold)
+    int32_t callerBlockFrequency)
 {
+    int32_t exemptionFreqCutoff = comp()->getOptions()->getLargeCompiledMethodExemptionFreqCutoff();
+    int32_t veryLargeCompiledMethodThreshold = comp()->getOptions()->getInlinerVeryLargeCompiledMethodThreshold();
+    int32_t veryLargeCompiledMethodFaninThreshold
+        = comp()->getOptions()->getInlinerVeryLargeCompiledMethodFaninThreshold();
     TR_OpaqueMethodBlock *methodCallee = calleeResolvedMethod->getPersistentIdentifier();
     if (!calleeResolvedMethod->isInterpreted()) {
         TR_PersistentJittedBodyInfo *bodyInfo
@@ -4967,7 +5070,7 @@ void TR_J9InlinerUtil::refineInlineGuard(TR::Node *callNode, TR::Block *&block1,
         if (comp()->usesPreexistence()) // Mark the preexistent arguments (maybe redundant if VP has already done that
                                         // and provided the info in argInfo)
         {
-            int32_t firstArgIndex = callNode->getFirstArgumentIndex();
+            int32_t firstArgIndex = getFirstJavaArgumentIndex(callNode);
             for (int32_t c = callNode->getNumChildren() - 1; c >= firstArgIndex; c--) {
                 TR::Node *argument = callNode->getChild(c);
                 TR_PrexArgument *p = argInfo->get(c - firstArgIndex);
@@ -5147,12 +5250,7 @@ bool TR_J9InlinerPolicy::validateArguments(TR_CallTarget *calltarget, TR_LinkHea
     int32_t numParms = calltarget->_calleeSymbol->getParameterList().getSize();
     int32_t numArgs = (int32_t)(calltarget->_myCallSite->_callNode->getNumChildren());
 
-    numArgs = numArgs - calltarget->_myCallSite->_callNode->getFirstArgumentIndex();
-
-    if (calltarget->_calleeSymbol->getResolvedMethod()->isJNINative()
-        && calltarget->_calleeSymbol->getResolvedMethod()->isStatic()
-        && calltarget->_myCallSite->_callNode->isPreparedForDirectJNI())
-        numArgs--;
+    numArgs = numArgs - getFirstJavaArgumentIndex(calltarget->_myCallSite->_callNode);
 
     if (numArgs != numParms) {
         heuristicTrace(tracer(),
@@ -5169,11 +5267,7 @@ bool TR_J9InlinerPolicy::validateArguments(TR_CallTarget *calltarget, TR_LinkHea
     inliner()->createParmMap(calltarget->_calleeSymbol, map);
 
     TR_ParameterMapping *parm = map.getFirst();
-    int32_t argNodeIndex = calltarget->_myCallSite->_callNode->getFirstArgumentIndex();
-    if (argNodeIndex == 0 && calltarget->_calleeSymbol->getResolvedMethod()->isJNINative()
-        && calltarget->_calleeSymbol->getResolvedMethod()->isStatic()
-        && calltarget->_myCallSite->_callNode->isPreparedForDirectJNI())
-        argNodeIndex++;
+    int32_t argNodeIndex = getFirstJavaArgumentIndex(calltarget->_myCallSite->_callNode);
 
     for (; parm; parm = parm->getNext(), ++argNodeIndex) {
         TR::Node *arg = calltarget->_myCallSite->_callNode->getChild(argNodeIndex);
@@ -5459,12 +5553,28 @@ bool TR_J9InlinerPolicy::suppressInliningRecognizedInitialCallee(TR_CallSite *ca
             }
             break;
         }
+        case TR::java_lang_StringLatin1_compareTo_BBII:
+            if (cg->getSupportsArrayCmpLen()) {
+                return true;
+            }
+            break;
         case TR::java_lang_StringLatin1_inflate_BICII:
             if (cg->getSupportsInlineStringLatin1Inflate()) {
                 return true;
             }
+            break;
         case TR::java_lang_StringLatin1_inflate_BIBII:
-            if (cg->getSupportsArrayTranslateTROTNoBreak() && !comp->target().cpu.isPower()) {
+            if ((!comp->target().cpu.isPower())
+                && (cg->getSupportsArrayTranslateTROTNoBreak() || cg->getSupportsInlineStringLatin1Inflate())) {
+                return true;
+            }
+            break;
+#if JAVA_SPEC_VERSION < 27
+        case TR::java_lang_StringUTF16_compress_CIBII:
+#else
+        case TR::java_lang_StringUTF16_compress0_CIBII:
+#endif
+            if (cg->getSupportsInlineStringUTF16Compress()) {
                 return true;
             }
             break;
@@ -5500,6 +5610,14 @@ bool TR_J9InlinerPolicy::suppressInliningRecognizedInitialCallee(TR_CallSite *ca
                 return true;
             }
             break;
+        case TR::java_lang_Integer_compareUnsigned:
+            if (cg->getSupportsInlineIntegerCompareUnsigned()) {
+                return true;
+            }
+        case TR::java_lang_Long_compareUnsigned:
+            if (cg->getSupportsInlineLongCompareUnsigned()) {
+                return true;
+            }
         default:
             break;
     }
@@ -5730,6 +5848,8 @@ TR_InlinerFailureReason TR_J9InlinerPolicy::checkIfTargetInlineable(TR_CallTarge
         case TR::java_lang_StringUTF16_toBytes:
         case TR::java_lang_invoke_MethodHandle_asType:
         case TR::java_lang_invoke_Invokers_checkVarHandleGenericType:
+        case TR::java_lang_invoke_Invokers_checkGenericType:
+        case TR::java_lang_invoke_MethodHandleImpl_isCompileConstant:
             return DontInline_Callee;
         default:
             break;
@@ -6039,9 +6159,9 @@ TR_PrexArgInfo *TR_PrexArgInfo::argInfoFromCaller(TR::Node *callNode, TR_PrexArg
     TR::Compilation *compilation = TR::comp();
     bool tracePrex = compilation->trace(OMR::inlining) || compilation->trace(OMR::invariantArgumentPreexistence);
 
-    int32_t firstArgIndex = callNode->getFirstArgumentIndex();
-    int32_t numArgs = callNode->getNumArguments();
+    int32_t firstArgIndex = getFirstJavaArgumentIndex(callNode);
     int32_t numChildren = callNode->getNumChildren();
+    int32_t numArgs = numChildren - firstArgIndex;
 
     TR_PrexArgInfo *argInfo = new (compilation->trHeapMemory()) TR_PrexArgInfo(numArgs, compilation->trMemory());
 
@@ -6185,7 +6305,7 @@ TR_PrexArgInfo *TR_J9InlinerUtil::computePrexInfo(TR_InlinerBase *inliner, TR_Ca
         callNode->getOpCode().getName(),
         callNode->getSymbol()->castToMethodSymbol()->getMethod()->signature(inliner->trMemory(), stackAlloc));
 
-    int32_t firstArgIndex = callNode->getFirstArgumentIndex();
+    int32_t firstArgIndex = getFirstJavaArgumentIndex(callNode);
     for (int32_t c = callNode->getNumChildren() - 1; c >= firstArgIndex; c--) {
         int32_t argOrdinal = c - firstArgIndex;
 
@@ -6203,7 +6323,7 @@ TR_PrexArgInfo *TR_J9InlinerUtil::computePrexInfo(TR_InlinerBase *inliner, TR_Ca
 
         TR_PrexArgument *prexArg = NULL;
 
-        if (c == callNode->getFirstArgumentIndex() && callee && callee->convertToMethod()->isArchetypeSpecimen()
+        if (c == firstArgIndex && callee && callee->convertToMethod()->isArchetypeSpecimen()
             && callee->getMethodHandleLocation() && comp->getOrCreateKnownObjectTable()) {
             // Here's a situation where inliner is taking it upon itself to draw
             // conclusions about known objects.  VP won't get a chance to figure this
@@ -6299,8 +6419,8 @@ TR_PrexArgInfo *TR_J9InlinerUtil::computePrexInfo(TR_InlinerBase *inliner, TR_Ca
 
         if (prexArg) {
             if (!prexArgInfo)
-                prexArgInfo
-                    = new (inliner->trHeapMemory()) TR_PrexArgInfo(callNode->getNumArguments(), inliner->trMemory());
+                prexArgInfo = new (inliner->trHeapMemory())
+                    TR_PrexArgInfo(callNode->getNumChildren() - firstArgIndex, inliner->trMemory());
             prexArgInfo->set(argOrdinal, prexArg);
         }
     }
@@ -6376,7 +6496,7 @@ void TR_J9InlinerUtil::checkForConstClass(TR_CallTarget *target, TR_LogTracer *t
         callNode->getSymbol()->castToMethodSymbol()->getMethod()->signature(comp->trMemory(), stackAlloc));
 
     // loop over args
-    int32_t firstArgIndex = callNode->getFirstArgumentIndex();
+    int32_t firstArgIndex = getFirstJavaArgumentIndex(callNode);
     for (int32_t c = callNode->getNumChildren() - 1; c >= firstArgIndex; c--) {
         int32_t argOrdinal = c - firstArgIndex;
 
@@ -6656,13 +6776,14 @@ void TR_PrexArgInfo::propagateReceiverInfoIfAvailable(TR::ResolvedMethodSymbol *
     if (!callNode || comp->getOption(TR_DisableInlinerArgsPropagation))
         return;
 
-    uint32_t numOfArgs = callNode->getNumChildren() - callNode->getFirstArgumentIndex();
+    int32_t firstArgIndex = getFirstJavaArgumentIndex(callNode);
+    uint32_t numOfArgs = callNode->getNumChildren() - firstArgIndex;
 
     if (numOfArgs < 1)
         return;
     // TR_ASSERT(numOfArgs > 0, "argsinfo index out of bounds");
 
-    TR::Node *child = callNode->getChild(callNode->getFirstArgumentIndex());
+    TR::Node *child = callNode->getChild(firstArgIndex);
 
     if (TR_PrexArgInfo::hasArgInfoForChild(child, argInfo)) {
         heuristicTrace(tracer, "ARGS PROPAGATION: the receiver for callsite %p is also one of the caller's args",
@@ -6768,8 +6889,9 @@ void TR_PrexArgInfo::propagateArgsFromCaller(TR::ResolvedMethodSymbol *methodSym
     // In such case, propagating argInfo->get(0) any longer might be incorrect.
 
     TR_PrexArgument *receiverPrexArg = NULL;
-    TR::Node *receiverChild = callNode->getChild(callNode->getFirstArgumentIndex());
-    if (callsite->_ecsPrexArgInfo) {
+    int32_t firstArgIndex = getFirstJavaArgumentIndex(callNode);
+    TR::Node *receiverChild = firstArgIndex < callNode->getNumChildren() ? callNode->getChild(firstArgIndex) : NULL;
+    if (receiverChild && callsite->_ecsPrexArgInfo) {
         if (TR_PrexArgInfo::hasArgInfoForChild(receiverChild, argInfo)) {
             receiverPrexArg = TR_PrexArgInfo::getArgForChild(receiverChild, argInfo);
             argInfo->set(receiverChild->getSymbolReference()->getSymbol()->getParmSymbol()->getOrdinal(),
@@ -6782,7 +6904,7 @@ void TR_PrexArgInfo::propagateArgsFromCaller(TR::ResolvedMethodSymbol *methodSym
         if (tracer->heuristicLevel())
             callsite->getTarget(i)->_ecsPrexArgInfo->dumpTrace();
 
-    for (int i = callNode->getFirstArgumentIndex(); i < callNode->getNumChildren(); i++) {
+    for (int i = firstArgIndex; i < callNode->getNumChildren(); i++) {
         TR::Node *child = callNode->getChild(i);
         if (TR_PrexArgInfo::hasArgInfoForChild(child, argInfo)) {
             heuristicTrace(tracer, "ARGS PROPAGATION: arg %d at callsite %p matches caller's arg %d", i, callsite,
@@ -6794,12 +6916,11 @@ void TR_PrexArgInfo::propagateArgsFromCaller(TR::ResolvedMethodSymbol *methodSym
 
                 TR_PrexArgInfo *targetArgInfo = callsite->getTarget(j)->_ecsPrexArgInfo;
 
-                if (i - callNode->getFirstArgumentIndex() >= targetArgInfo->getNumArgs())
+                if (i - firstArgIndex >= targetArgInfo->getNumArgs())
                     continue;
 
-                if (!targetArgInfo->get(i - callNode->getFirstArgumentIndex()))
-                    targetArgInfo->set(i - callNode->getFirstArgumentIndex(),
-                        TR_PrexArgInfo::getArgForChild(child, argInfo));
+                if (!targetArgInfo->get(i - firstArgIndex))
+                    targetArgInfo->set(i - firstArgIndex, TR_PrexArgInfo::getArgForChild(child, argInfo));
             }
         }
     }

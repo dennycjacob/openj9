@@ -32,7 +32,6 @@ typedef CodeCacheManager CodeCacheManagerConnector;
 } // namespace J9
 #endif
 
-#include "control/Options.hpp"
 #include "env/jittypes.h"
 // #include "runtime/CodeCacheMemorySegment.hpp"
 // #include "runtime/CodeCache.hpp"
@@ -55,13 +54,7 @@ class OMR_EXTENSIBLE CodeCacheManager : public OMR::CodeCacheManagerConnector {
     TR::CodeCacheManager *self();
 
 public:
-    CodeCacheManager(TR_FrontEnd *fe, TR::RawAllocator rawAllocator)
-        : OMR::CodeCacheManagerConnector(rawAllocator)
-        , _fe(fe)
-    {
-        _codeCacheManager = reinterpret_cast<TR::CodeCacheManager *>(this);
-        _disclaimEnabled = TR::Options::getCmdLineOptions()->getOption(TR_EnableCodeCacheDisclaiming);
-    }
+    CodeCacheManager(TR_FrontEnd *fe, TR::RawAllocator rawAllocator);
 
     void *operator new(size_t s, TR::CodeCacheManager *m) { return m; }
 
@@ -77,6 +70,8 @@ public:
     TR_J9VMBase *fej9();
 
     TR::CodeCache *initialize(bool useConsolidatedCache, uint32_t numberOfCodeCachesToCreateAtStartup);
+
+    void destroy() {} // must override OMR::CodeCacheManager::destroy()
 
     bool isSufficientPhysicalMemoryAvailableForAllocation(size_t requestedCodeCacheSize);
     void addCodeCache(TR::CodeCache *codeCache);
@@ -163,7 +158,12 @@ public:
 
     void setDisclaimEnabled(bool value) { _disclaimEnabled = value; }
 
+    bool isAOTDisclaimEnabled() const { return _aotDisclaimEnabled; }
+
+    void setAOTDisclaimEnabled(bool v) { _aotDisclaimEnabled = v; }
+
     int32_t disclaimAllCodeCaches();
+    int32_t disclaimAOTCodeCaches();
 
 private:
     TR_FrontEnd *_fe;
@@ -171,6 +171,7 @@ private:
     static J9JITConfig *_jitConfig;
     static J9JavaVM *_javaVM;
     bool _disclaimEnabled; // If true, code cache can be disclaimed to a file or swap
+    bool _aotDisclaimEnabled;
 };
 
 } // namespace J9

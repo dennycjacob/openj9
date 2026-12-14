@@ -216,7 +216,7 @@ TR::FILE *fileOpen(TR::Options *options, J9JITConfig *jitConfig, char *name, cha
 
 TR::CompilationInfo *getCompilationInfo(J9JITConfig *jitConfig);
 
-class TR_J9VMBase : public TR_FrontEnd {
+class TR_J9VMBase : public TR::FrontEnd {
 public:
     void *operator new(size_t, void *placement) { return placement; }
 
@@ -361,7 +361,7 @@ public:
     // Not implemented
     virtual TR_ResolvedMethod *getObjectNewInstanceImplMethod(TR_Memory *) { return 0; }
 
-    virtual bool stackWalkerMaySkipFrames(TR_OpaqueMethodBlock *method, TR_OpaqueClassBlock *methodClass) = 0;
+    virtual TR_YesNoMaybe stackWalkerMaySkipFrames(TR_OpaqueMethodBlock *method, TR_OpaqueClassBlock *methodClass) = 0;
 
     virtual bool supportsEmbeddedHeapBounds() { return true; }
 
@@ -445,14 +445,64 @@ protected:
     bool isAotResolvedDirectDispatchGuaranteed(TR::Compilation *comp);
     bool isAotResolvedVirtualDispatchGuaranteed(TR::Compilation *comp);
 
+    /**
+     * @brief Helper to test if a ram method has a specific name/signature
+     *
+     * A helper method to determine if the method passed in has the same name
+     * and signature as the methodName/signature parameters passed in.
+     *
+     * Should be called with VMAccess.
+     *
+     * @param method The method to compare
+     * @param romMethod The J9ROMMethod of the method
+     * @param classPointer The J9Class of the method
+     * @param methodIndex The method's index into the classPointer's array of
+     *                    J9Methods
+     * @param methodName The method name to compare
+     * @param nameLength The length of methodName
+     * @param signature The signature to compare
+     * @param sigLength The length of signature
+     * @param ignoreSig Flag to control whether the signature should be ignored
+     *                  when comparing against the method
+     *
+     * @return true if method's name/signature matches methodName/signature;
+     *         false otherwise.
+     */
+    bool matchedMethod(TR_OpaqueMethodBlock *method, J9ROMMethod *romMethod, TR_OpaqueClassBlock *classPointer,
+        uint32_t methodIndex, const char *methodName, size_t nameLength, const char *signature, size_t sigLength,
+        bool ignoreSig = false);
+
+    /**
+     * @brief Finds a method in a class with a specific name/signature
+     *
+     * Should be called with VMAccess.
+     *
+     * @param classPointer The class used to find the method
+     * @param methodName The name of the method
+     * @param signature The signature of the method
+     */
+    TR_OpaqueMethodBlock *getMatchingMethodFromNameAndSignature(TR_OpaqueClassBlock *classPointer,
+        const char *methodName, const char *signature);
+
 public:
     virtual TR_OpaqueMethodBlock *getMethodFromClass(TR_OpaqueClassBlock *, const char *, const char *,
         TR_OpaqueClassBlock * = NULL);
 
-    TR_OpaqueMethodBlock *getMatchingMethodFromNameAndSignature(TR_OpaqueClassBlock *classPointer,
-        const char *methodName, const char *signature, bool validate = true);
-
-    virtual void getResolvedMethods(TR_Memory *, TR_OpaqueClassBlock *, List<TR_ResolvedMethod> *);
+    /**
+     * @brief Gets resolved methods in a class
+     *
+     * If methodName is NULL, then this returns all resolved methods in the
+     * class. Otherwise, this returns only the methods that match methodName
+     * (regardless of signature).
+     *
+     * @param trMemory The TR_Memory instance to allocate memory from
+     * @param classPointer The class whose methods should be found
+     * @param resolvedMethodsInClass A List<TR_ResolvedMethod> containing the
+     *                               list of TR_ResolvedMethods
+     * @param methodName Optional, the method name that the methods must match
+     */
+    virtual void getResolvedMethods(TR_Memory *trMemory, TR_OpaqueClassBlock *classPointer,
+        List<TR_ResolvedMethod> *resolvedMethodsInClass, const char *methodName = NULL);
     /**
      * @brief Create a TR_ResolvedMethod given a class, method name and signature
      *
@@ -467,6 +517,52 @@ public:
      */
     virtual TR_ResolvedMethod *getResolvedMethodForNameAndSignature(TR_Memory *trMemory,
         TR_OpaqueClassBlock *classPointer, const char *methodName, const char *signature);
+
+    /**
+     * @brief A specialized version of getResolvedMethodForNameAndSignature for constructors
+     *
+     * @param trMemory     Pointer to TR_Memory object used for memory allocation
+     * @param classPointer The j9class that is searched for method name/signature
+     * @param signature    Null terminated string denoting the signature of the method we want
+     *
+     * @return             A pointer to a TR_ResolvedMethod for the indicated j9method, or null if not found
+     */
+    virtual TR_ResolvedMethod *getResolvedMethodForConstructorWithSig(TR_Memory *trMemory,
+        TR_OpaqueClassBlock *classPointer, const char *signature);
+
+    /**
+     * @brief Checks if a class has any native methods
+     *
+     * Acquires VMAccess internally.
+     *
+     * @param classPointer The class to check
+     * @return true if the class has any native methods, false otherwise
+     */
+    virtual bool classHasNativeMethods(TR_OpaqueClassBlock *classPointer);
+
+    /**
+     * @brief Checks if a class has any synchronized methods
+     *
+     * Acquires VMAccess internally.
+     *
+     * @param classPointer The class to check
+     * @return true if the class has any synchronized methods, false otherwise
+     */
+    virtual bool classHasSynchronizedMethods(TR_OpaqueClassBlock *classPointer);
+
+#if defined(J9ZOS390)
+    static bool supportsFastJNI()
+#else
+    static constexpr bool supportsFastJNI()
+#endif
+    {
+#if defined(TR_TARGET_S390) || defined(TR_TARGET_X86) || defined(TR_TARGET_POWER) || defined(TR_TARGET_ARM64)
+        return true;
+#else
+        return false;
+#endif
+    }
+
     virtual TR_OpaqueMethodBlock *getResolvedVirtualMethod(TR_OpaqueClassBlock *classObject, int32_t cpIndex,
         bool ignoreReResolve = true);
     virtual TR_OpaqueMethodBlock *getResolvedInterfaceMethod(TR_OpaqueMethodBlock *ownerMethod,
@@ -526,6 +622,43 @@ public:
         TR::KnownObjectTable::Index layoutIndex);
 
     /**
+     * @brief Classification of a ValueLayout's byte order vs the host's native byte order.
+     */
+    enum class LayoutByteOrder {
+        NATIVE,
+        REVERSED,
+        UNKNOWN
+    };
+
+    /**
+     * @brief Determine whether a known ValueLayout's byte order matches the host's native byte order.
+     *
+     * The layout's order field (final, populated at construction time) holds a reference
+     * to either ByteOrder.LITTLE_ENDIAN or ByteOrder.BIG_ENDIAN. We read the field and
+     * compare to the LITTLE_ENDIAN static. The result lets the direct-lowering transform
+     * decide whether to emit a byte-swap on the loaded value.
+     *
+     * @param comp the compilation
+     * @param layoutIndex the ValueLayout$AbstractValueLayout known object index
+     * @return NATIVE if layout.order == native byte order, REVERSED if it disagrees,
+     *         UNKNOWN if the layout object or required helper classes aren't loaded.
+     */
+    virtual LayoutByteOrder getLayoutByteOrder(TR::Compilation *comp, TR::KnownObjectTable::Index layoutIndex);
+
+    /**
+     * @brief Determine a known ValueLayout's alignment constraint.
+     *
+     * The layout's byteAlignment field (final, a power of two >= 1 enforced at
+     * construction time) decides whether an access through the layout has to be
+     * alignment-checked.
+     *
+     * @param comp the compilation
+     * @param layoutIndex the ValueLayout$AbstractValueLayout known object index
+     * @return the byteAlignment value, or 0 if it cannot be determined.
+     */
+    virtual int64_t getLayoutByteAlignment(TR::Compilation *comp, TR::KnownObjectTable::Index layoutIndex);
+
+    /**
      * @brief Get the MethodAccessor Index of a java/lang/reflect/Method object, if the MethodAccessor has been set.
      * When the Method object is known, and its methodAccessor field is populated, we can evaluate the result of
      * java/lang/reflect/Method.acquireMethodAccessor()Ljdk/internal/reflect/MethodAccessor; at compile time.
@@ -537,6 +670,19 @@ public:
      */
     virtual TR::KnownObjectTable::Index getMethodAccessorIndex(TR::Compilation *comp,
         TR::KnownObjectTable::Index methodIndex);
+
+    /**
+     * @brief Get the FieldAccessor Index of a java/lang/reflect/Field object, if the fieldAccessor field
+     * has been set. When the Field object is known and its fieldAccessor field is populated,
+     * the result of java/lang/reflect/Field.getFieldAccessor() can be evaluated at compile time.
+     *
+     * @param comp the compilation
+     * @param fieldIndex the java/lang/reflect/Field known object index
+     * @return TR::KnownObjectTable::Index the known object index of the FieldAccessor object if valid,
+     * TR::KnownObjectTable::UNKNOWN otherwise
+     */
+    virtual TR::KnownObjectTable::Index getFieldAccessorIndex(TR::Compilation *comp,
+        TR::KnownObjectTable::Index fieldIndex);
 
     virtual TR::Method *createMethod(TR_Memory *, TR_OpaqueClassBlock *, int32_t);
     virtual TR_ResolvedMethod *createResolvedMethod(TR_Memory *, TR_OpaqueMethodBlock *, TR_ResolvedMethod * = 0,
@@ -1151,6 +1297,18 @@ public:
     virtual bool isMethodHandleExpectedType(TR::Compilation *comp, TR::KnownObjectTable::Index mhIndex,
         TR::KnownObjectTable::Index expectedTypeIndex);
 
+    /**
+     * \brief
+     *   Gets the KOI of the adapted MethodHandle
+     *
+     * \param comp the compilation object
+     * \param mhIndex known object index of the java/lang/invoke/MethodHandle object
+     * \param desiredTypeIndex known object index of  java/lang/invoke/MethodType object
+     * \return the KOI index of the adapted method handle, which will be UNKNOWN if the MethodTypes do not match
+     */
+    virtual OMR::KnownObjectTable::Index getConvertedMethodHandle(TR::Compilation *comp,
+        TR::KnownObjectTable::Index mhIndex, TR::KnownObjectTable::Index desiredTypeIndex);
+
     /*
      * \brief
      *    tell whether it's possible to dereference a field given the field symbol reference at compile time
@@ -1729,6 +1887,10 @@ protected:
     // A flag notifying this thread that the JITServer AOT deserializer was reset.
     bool _deserializerWasReset;
 #endif // defined(J9VM_OPT_JITSERVER)
+
+private:
+    TR::SymbolReference *createMethodSymRefForResolvedMethod(TR::Compilation *comp,
+        TR::ResolvedMethodSymbol *owningMethodSym, TR_ResolvedMethod *method, TR_OpaqueClassBlock *c);
 };
 
 class TR_J9VM : public TR_J9VMBase {
@@ -1748,7 +1910,7 @@ public:
      *         - otherwise, \c callNode is returned.
      */
     virtual TR::Node *inlineNativeCall(TR::Compilation *comp, TR::TreeTop *callNodeTreeTop, TR::Node *callNode);
-    virtual bool transformJlrMethodInvoke(J9Method *callerMethod, J9Class *callerClass);
+    virtual TR_YesNoMaybe transformJlrMethodInvoke(J9Method *callerMethod, J9Class *callerClass);
     virtual TR_OpaqueClassBlock *getClassOfMethod(TR_OpaqueMethodBlock *method);
     virtual int32_t getObjectAlignmentInBytes();
 
@@ -1794,7 +1956,7 @@ public:
     virtual TR_YesNoMaybe isInstanceOf(TR_OpaqueClassBlock *instanceClass, TR_OpaqueClassBlock *castClass,
         bool instanceIsFixed, bool castIsFixed = true, bool optimizeForAOT = false);
 
-    virtual bool stackWalkerMaySkipFrames(TR_OpaqueMethodBlock *method, TR_OpaqueClassBlock *methodClass);
+    virtual TR_YesNoMaybe stackWalkerMaySkipFrames(TR_OpaqueMethodBlock *method, TR_OpaqueClassBlock *methodClass);
 
     virtual TR_OpaqueClassBlock *getSuperClass(TR_OpaqueClassBlock *classPointer);
     virtual bool isSameOrSuperClass(J9Class *superClass, J9Class *subClass);
@@ -1900,7 +2062,7 @@ public:
 
     virtual bool isClassLibraryMethod(TR_OpaqueMethodBlock *method, bool vettedForAOT = false);
 
-    virtual bool stackWalkerMaySkipFrames(TR_OpaqueMethodBlock *method, TR_OpaqueClassBlock *methodClass);
+    virtual TR_YesNoMaybe stackWalkerMaySkipFrames(TR_OpaqueMethodBlock *method, TR_OpaqueClassBlock *methodClass);
 
     virtual bool isMethodTracingEnabled(TR_OpaqueMethodBlock *method);
     virtual bool traceableMethodsCanBeInlined();
@@ -1909,7 +2071,8 @@ public:
     virtual bool canMethodExitEventBeHooked();
     virtual bool methodsCanBeInlinedEvenIfEventHooksEnabled(TR::Compilation *comp);
     virtual TR_OpaqueClassBlock *getClassOfMethod(TR_OpaqueMethodBlock *method);
-    virtual void getResolvedMethods(TR_Memory *, TR_OpaqueClassBlock *, List<TR_ResolvedMethod> *);
+    virtual void getResolvedMethods(TR_Memory *, TR_OpaqueClassBlock *, List<TR_ResolvedMethod> *,
+        const char *methodName = NULL);
     virtual TR_ResolvedMethod *getResolvedMethodForNameAndSignature(TR_Memory *trMemory,
         TR_OpaqueClassBlock *classPointer, const char *methodName, const char *signature);
     virtual uint32_t getInstanceFieldOffset(TR_OpaqueClassBlock *classPointer, const char *fieldName, uint32_t fieldLen,

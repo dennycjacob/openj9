@@ -34,6 +34,8 @@
 
 CLimits.USHRT_MAX = 0xFFFF
 
+J9BuildFlags.J9VM_OPT_VALHALLA_COMPACT_LAYOUTS = 0
+
 J9CfrClassFile.CFR_METHOD_EXT_HAS_SCOPED_ANNOTATION = 0
 J9CfrClassFile.CFR_METHOD_EXT_NOT_CHECKPOINT_SAFE_ANNOTATION = 0
 
@@ -82,7 +84,9 @@ J9JavaAccessFlags.J9StaticFieldRefTypeShort = 0
 J9JavaClassFlags.J9ClassIsFlattened = 0
 J9JavaClassFlags.J9ClassIsValueType = 0
 J9JavaClassFlags.J9ClassLargestAlignmentConstraintDouble = 0
+J9JavaClassFlags.J9ClassLargestAlignmentConstraintInteger = 0
 J9JavaClassFlags.J9ClassLargestAlignmentConstraintReference = 0
+J9JavaClassFlags.J9ClassLargestAlignmentConstraintShort = 0
 J9JavaClassFlags.J9ClassRequiresPrePadding = 0
 
 J9NonbuilderConstants.J9_ROMCLASS_OPTINFO_INJECTED_INTERFACE_INFO = 0

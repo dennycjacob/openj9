@@ -21,6 +21,7 @@
  *******************************************************************************/
 
 #include "optimizer/TransformUtil.hpp"
+#include "AtomicSupport.hpp"
 #include "compile/Compilation.hpp"
 #include "compile/SymbolReferenceTable.hpp"
 #if defined(J9VM_OPT_JITSERVER)
@@ -66,6 +67,92 @@ int32_t J9::TransformUtil::getLoopNestingDepth(TR::Compilation *comp, TR::Block 
         region = region->getParent();
     }
     return nestingDepth;
+}
+
+/**
+ * @brief Inserts a cold-path recompilation counter decrement and trigger into
+ *  the given block, splitting it so that recompilation fires once the counter
+ *  reaches zero.
+ *
+ * @details
+ *  Transforms the passed block from:
+ *
+ *    BBStart <block_x>
+ *    ... // original code
+ *    BBEnd <block_x>
+ *
+ *  into the following three-block structure:
+ *
+ *    BBStart <block_x>           // counter decrement + branch
+ *        istore <jittedBodyInfo->_coldPathRecompTriggerCount>
+ *            iadd
+ *                iload <jittedBodyInfo->_coldPathRecompTriggerCount>
+ *                iconst -1
+ *        ificmpne => goto <block_z>  // skip recompile if count != 0
+ *            => iadd
+ *            iconst 0
+ *    BBEnd <block_x>
+ *    BBStart <block_y>           // recompile path (count reached zero)
+ *        call translateCallerWithPrep (RecompDueToPhaseChange)
+ *        ...
+ *    BBEnd <block_y>
+ *    BBStart <block_z>           // fall-through: original code continues here
+ *    ... // original code
+ *    BBEnd <block_z>
+ *
+ * @warning The passed @p block is structurally modified by this function.
+ *  After the call, @p block no longer contains its original trees which
+ *  now have been moved into the returned block_z. Caller must ensure that
+ *  it has added the passed @p block to CFG and created the necessary edges
+ *  before calling this routine.
+ *
+ * @param comp  The current compilation object.
+ * @param block The block into which the counter decrement and recompile call
+ *              will be inserted. Its original content becomes block_z.
+ * @return      The block containing the original code (block_z above).
+ *              If the persistent JITed body info does not exist, it returns original
+ *              block without inserting any code.
+ */
+TR::Block *J9::TransformUtil::insertColdPathCounterRecompilation(TR::Compilation *comp, TR::Block *block)
+{
+    TR_ASSERT_FATAL(!comp->getOptimizationPlan()->getDoNotInsertPhaseChangeRecomp(),
+        "Recompilation due to phase change call can not be inserted if optimization plan has set flag to not insert "
+        "it");
+    TR_ASSERT_FATAL(comp->getRecompilationInfo() != NULL,
+        "Recompilation due to phase change call can not be inserted in the method which can not be recompiled.");
+    TR_PersistentJittedBodyInfo *bodyInfo = comp->getRecompilationInfo()->getJittedBodyInfo();
+    if (bodyInfo == NULL) {
+        // We do not have persistent jitted body info yet - return without
+        // emitting the trigger to recompile.
+        // Codegenerators are signalled through the flag set in the persistent
+        // Jittedbody info so that it can generate necessary pre-prologue
+        // for patching the method if it gets recompiled due to phase change.
+        return block;
+    }
+
+    bodyInfo->setCanRecompileDueToPhaseChange();
+
+    TR::CFG *cfg = comp->getFlowGraph();
+    TR::Node *node = block->getEntry()->getNode();
+    TR::TreeTop *iter = TR::TreeTop::createIncTree(comp, node,
+        comp->getRecompilationInfo()->getColdPathRecompTriggerCounterSymRef(), -1, block->getEntry());
+    TR::Node *bumpNode
+        = iter->getNode()->getNumChildren() > 1 ? iter->getNode()->getSecondChild() : iter->getNode()->getFirstChild();
+    TR::Node *cmpCountNode = TR::Node::createif(TR::ificmpne, bumpNode, TR::Node::create(TR::iconst, 0, 0));
+    iter = TR::TreeTop::create(comp, iter, cmpCountNode);
+    const char *dc1 = TR::DebugCounter::debugCounterName(comp, "phase-change-recomptest/(%s)/%s", comp->signature(),
+        comp->getHotnessName(comp->getMethodHotness()));
+    TR::DebugCounter::prependDebugCounter(comp, dc1, iter);
+    TR::Block *iterBlock = block->split(iter->getNextTreeTop(), cfg);
+    iter = generateRetranslateCallerWithPrepTrees(node, TR_PersistentMethodInfo::RecompDueToPhaseChange, comp);
+    iterBlock->prepend(iter);
+    const char *debugCounter = TR::DebugCounter::debugCounterName(comp, "phase-change-recompcall/(%s)/%s",
+        comp->signature(), comp->getHotnessName(comp->getMethodHotness()));
+    TR::DebugCounter::prependDebugCounter(comp, debugCounter, iter);
+    iterBlock = iterBlock->split(iter->getNextTreeTop(), cfg, true, true);
+    cmpCountNode->setBranchDestination(iterBlock->getEntry());
+    cfg->addEdge(block, iterBlock);
+    return iterBlock;
 }
 
 /*
@@ -275,14 +362,50 @@ bool J9::TransformUtil::avoidFoldingInstanceField(uintptr_t object, TR::Symbol *
         // from MCS instances can be rejected unconditionally here without
         // affecting the non-LambdaForm implementation.
         //
+        // In an instance of ConstantCallSite, target is constant only once the
+        // instance has been fully constructed. The CCS constructor that takes a
+        // createTargetHook passes the partially constructed instance to the
+        // hook, and until the hook returns, target is the placeholder set by
+        // CallSite(MethodType), which throws IllegalStateException when invoked.
+        // Once the hook returns the bound target, CallSite sets this.target and
+        // issues an UNSAFE.storeStoreFence(). The CCS constructor then sets
+        // isFrozen = true.
+        //
+        // Therefore, we check isFrozen before allowing CallSite.target to be
+        // folded. If isFrozen is false (or not found), we return true to avoid
+        // folding. If isFrozen is true, we issue a VM_AtomicSupport::readBarrier()
+        // before returning false to ensure the compilation thread's subsequent
+        // read of CallSite.target is ordered after the read of isFrozen == true
+        // and is guaranteed to observe the fully initialized target.
+        //
         case TR::Symbol::Java_lang_invoke_CallSite_target: {
             TR_OpaqueClassBlock *objectClass = fej9->getObjectClass((uintptr_t)object);
 
             const char * const mcsName = "java/lang/invoke/MutableCallSite";
             TR_OpaqueClassBlock *mcsClass = fej9->getSystemClassFromClassName(mcsName, strlen(mcsName));
 
-            // If MCS isn't loaded, then object isn't an instance of it.
-            return mcsClass != NULL && fej9->isInstanceOf(objectClass, mcsClass, true) != TR_no;
+            // Never fold the target of a MutableCallSite. If MCS isn't loaded,
+            // then object can't be an instance of it.
+            if (mcsClass != NULL && fej9->isInstanceOf(objectClass, mcsClass, true) != TR_no)
+                return true;
+
+            const char * const ccsName = "java/lang/invoke/ConstantCallSite";
+            TR_OpaqueClassBlock *ccsClass = fej9->getSystemClassFromClassName(ccsName, strlen(ccsName));
+
+            // If CCS isn't loaded, then object isn't an instance of it.
+            if (ccsClass == NULL || fej9->isInstanceOf(objectClass, ccsClass, true) == TR_no)
+                return false;
+
+            uint32_t isFrozenOffset = fej9->getInstanceFieldOffset(ccsClass, "isFrozen", "Z");
+            if (isFrozenOffset == ~(uint32_t)0)
+                return true;
+
+            if (fej9->getInt32FieldAt(object, isFrozenOffset) == 0)
+                return true;
+
+            // must ensure order of load of isFrozen followed by the target is maintained
+            VM_AtomicSupport::readBarrier();
+            return false;
         }
 
         // MethodHandle.form can change even though it's declared final, so don't
@@ -1207,9 +1330,6 @@ static TR_YesNoMaybe safeToAddFearPointAt(TR::Optimization *opt, TR::TreeTop *tt
         return TR_yes;
     }
 
-    TR_ASSERT_FATAL(!comp->isFearPointPlacementUnrestricted(),
-        "unrestricted fear point placement should have prevented prohibition");
-
     // Look for an OSR point dominating tt in block
     TR::Block *block = tt->getEnclosingBlock();
     TR::TreeTop *firstTT = block->getEntry();
@@ -1290,6 +1410,16 @@ bool J9::TransformUtil::attemptGenericStaticFinalFieldFolding(TR::Optimization *
 bool J9::TransformUtil::canDoGuardedStaticFinalFieldFolding(TR::Compilation *comp)
 {
     return !comp->getOption(TR_DisableGuardedStaticFinalFieldFolding) && comp->canAddOSRAssumptions();
+}
+
+bool J9::TransformUtil::enableEarlyGuardedStaticFinalFieldFolding()
+{
+#if defined(J9VM_OPT_OPENJDK_METHODHANDLE)
+    static const bool enable = feGetEnv("TR_enableEarlyGuardedSFFF") != NULL;
+    return enable;
+#else
+    return false;
+#endif
 }
 
 /** \brief
@@ -2044,7 +2174,20 @@ bool J9::TransformUtil::transformIndirectLoadChainImpl(TR::Compilation *comp, TR
                         // class won't be unloaded while this body is still valid, so
                         // the keepalive is redundant but harmless.
                         //
-                        comp->addKeepaliveClass(clazz);
+                        // This must be skipped for peeking ILGen, as the peeking IL
+                        // is always discared, with no guarantees that the peeked method
+                        // would eventually be inlined. In such cases, a keepalive class
+                        // would be registered for an entire compilation simply through
+                        // peeking during ECS, and there is no mechanism to un-register
+                        // the keepalive class. This would not be a problem if the peeked
+                        // method registering the keepalive class got inlined eventually,
+                        // but if not, then the registered class lives in a class loader
+                        // that has no lifetime relationship with the final compiled body,
+                        // resulting in keepalive constrefs not having a reachable owning
+                        // class in the const provenance graph.
+                        if (!comp->isPeekingMethod()) {
+                            comp->addKeepaliveClass(clazz);
+                        }
                     } else {
                         return false;
                     }
@@ -2470,6 +2613,13 @@ void J9::TransformUtil::createTempsForCall(TR::Optimization *opt, TR::TreeTop *c
         TR::DataType dataType = child->getDataType();
         TR::SymbolReference *newSymbolReference
             = comp->getSymRefTab()->createTemporary(comp->getMethodSymbol(), dataType);
+
+        // An address type child is not necessarily a collected reference. The vft load
+        // child of an indirect call is one example. Storing such a value in a collected
+        // temp would have the GC treat the slot's contents as a regular object pointer,
+        // so mark the temp as not collected when the child is not a collected reference
+        if (dataType == TR::Address && child->isNotCollected())
+            newSymbolReference->getSymbol()->setNotCollected();
 
         TR::Node *storeNode = TR::Node::createStore(callNode, newSymbolReference, child);
         TR::TreeTop *storeTree = TR::TreeTop::create(comp, storeNode);

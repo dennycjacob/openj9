@@ -46,6 +46,7 @@
 #endif
 #include "runtime/CodeRuntime.hpp"
 #include "runtime/CRRuntime.hpp"
+#include "runtime/CodeCacheManager.hpp"
 
 #define FIND_AND_CONSUME_RESTORE_ARG(match, optionName, optionValue) \
     FIND_AND_CONSUME_ARG(vm->checkpointState.restoreArgsList, match, optionName, optionValue)
@@ -94,6 +95,7 @@ J9::OptionsPostRestore::OptionsPostRestore(J9VMThread *vmThread, J9JITConfig *ji
         = J9::Options::_xrsSync || options->getOption(TR_NoResumableTrapHandler) || options->getOption(TR_DisableTraps);
 
     _enableCodeCacheDisclaimingPreCheckpoint = options->getOption(TR_EnableCodeCacheDisclaiming);
+    _segregateAOTCodeCachePreCheckpoint = !options->getOption(TR_DisableAOTCodeCacheDisclaiming);
 }
 
 void J9::OptionsPostRestore::iterateOverExternalOptions()
@@ -113,7 +115,9 @@ void J9::OptionsPostRestore::iterateOverExternalOptions()
             case J9::ExternalOptions::Xaotcolon:
             case J9::ExternalOptions::Xnoaot:
             case J9::ExternalOptions::XXplusMergeCompilerOptions:
-            case J9::ExternalOptions::XXminusMergeCompilerOptions: {
+            case J9::ExternalOptions::XXminusMergeCompilerOptions:
+            case J9::ExternalOptions::XXminusMemoryDisclaim:
+            case J9::ExternalOptions::XXplusMemoryDisclaim: {
                 // These will have already been consumed
             } break;
 
@@ -601,6 +605,21 @@ void J9::OptionsPostRestore::preProcessInternalCompilerOptions()
         J9::Options::getExternalOptionString(J9::ExternalOptions::XXplusMergeCompilerOptions), 0);
     _argIndexMergeOptionsDisabled = FIND_AND_CONSUME_RESTORE_ARG(EXACT_MATCH,
         J9::Options::getExternalOptionString(J9::ExternalOptions::XXminusMergeCompilerOptions), 0);
+
+    uint32_t argIndexDisableMemoryDisclaim = FIND_AND_CONSUME_RESTORE_ARG(EXACT_MATCH,
+        J9::Options::getExternalOptionString(J9::ExternalOptions::XXminusMemoryDisclaim), 0);
+
+    uint32_t argIndexMemoryDisclaim = FIND_AND_CONSUME_RESTORE_ARG(EXACT_MATCH,
+        J9::Options::getExternalOptionString(J9::ExternalOptions::XXplusMemoryDisclaim), 0);
+
+    if (argIndexDisableMemoryDisclaim > argIndexMemoryDisclaim) {
+        TR::Options::getCmdLineOptions()->setOption(TR_DisableDataCacheDisclaiming);
+        TR::Options::getCmdLineOptions()->setOption(TR_DisableIProfilerDataDisclaiming);
+        TR::Options::getCmdLineOptions()->setOption(TR_DisableRuntimeAssumptionDataDisclaiming);
+        TR::Options::getCmdLineOptions()->setOption(TR_EnableCodeCacheDisclaiming, false);
+        TR::Options::getCmdLineOptions()->setOption(TR_DisableAOTCodeCacheDisclaiming);
+        TR::Options::getCmdLineOptions()->setOption(TR_EnableSharedCacheDisclaiming, false);
+    }
 }
 
 void J9::OptionsPostRestore::postProcessInternalCompilerOptions()
@@ -727,13 +746,27 @@ J9:
         && TR::Options::getCmdLineOptions()->getOption(TR_EnableCodeCacheDisclaiming)) {
         TR::Options::getCmdLineOptions()->setOption(TR_EnableCodeCacheDisclaiming, false);
 
+        TR::CodeCacheManager::instance()->setDisclaimEnabled(false);
+
         if (TR::Options::getCmdLineOptions()->getVerboseOption(TR_VerbosePerformance))
             TR_VerboseLog::writeLineLocked(TR_Vlog_PERF,
                 "WARNING: Code Cache disclaiming disabled since it was disabled before checkpoint");
     }
 
+    if (!_segregateAOTCodeCachePreCheckpoint
+        && !TR::Options::getCmdLineOptions()->getOption(TR_DisableAOTCodeCacheDisclaiming)) {
+        TR::Options::getCmdLineOptions()->setOption(TR_DisableAOTCodeCacheDisclaiming);
+
+        TR::CodeCacheManager::instance()->setAOTDisclaimEnabled(false);
+
+        if (TR::Options::getCmdLineOptions()->getVerboseOption(TR_VerbosePerformance))
+            TR_VerboseLog::writeLineLocked(TR_Vlog_PERF,
+                "WARNING: AOT Code Cache disclaiming and segregation disabled since it was disabled before checkpoint");
+    }
+
     if (!TR::Options::getCmdLineOptions()->getOption(TR_DisableDataCacheDisclaiming)
         || !TR::Options::getCmdLineOptions()->getOption(TR_DisableIProfilerDataDisclaiming)
+        || !TR::Options::getCmdLineOptions()->getOption(TR_DisableRuntimeAssumptionDataDisclaiming)
         || TR::Options::getCmdLineOptions()->getOption(TR_EnableCodeCacheDisclaiming)
         || TR::Options::getCmdLineOptions()->getOption(TR_EnableSharedCacheDisclaiming)) {
         TR::Options::disableMemoryDisclaimIfNeeded(_jitConfig);

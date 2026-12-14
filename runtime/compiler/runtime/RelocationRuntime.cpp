@@ -73,7 +73,7 @@
 #include "control/RecompilationInfo.hpp"
 
 #include "codegen/CodeGenerator.hpp"
-#include "compile/ResolvedMethod.hpp"
+#include "compile/TRResolvedMethod.hpp"
 #include "control/CompilationRuntime.hpp"
 #if defined(J9VM_OPT_JITSERVER)
 #include "control/CompilationThread.hpp"
@@ -153,24 +153,55 @@ const char *TR_RelocationRuntime::_reloErrorCodeNames[] = {
 };
 
 TR_RelocationRuntime::TR_RelocationRuntime(J9JITConfig *jitCfg)
+    : _relocationStatus(RelocationNoError)
+    , _reloErrorCode(TR_RelocationError::relocationOK)
+    , _jitConfig(jitCfg)
+    , _javaVM(jitCfg->javaVM)
+    , _fe(NULL)
+    , _trMemory(NULL)
+    , _compInfo(TR::CompilationInfo::get(jitCfg))
+    , _reloTarget(NULL)
+    , _reloLogger(NULL)
+    , _aotStats(((TR_JitPrivateConfig *)jitCfg->privateConfig)->aotStats)
+    , _exceptionTable(NULL)
+    , _newExceptionTableStart(NULL)
+    , _newPersistentInfo(NULL)
+    , _dataCacheDelta(0)
+    , _codeCacheDelta(0)
+    , _aotHeader(NULL)
+    , _classReloAmount(0)
+    , _codeCache(NULL)
+    , _dataCache(NULL)
+    , _useCompiledCopy(false)
+    , _metaDataAllocSize(0)
+    , _aotMethodHeaderEntry(NULL)
+    , _exceptionTableCacheEntry(NULL)
+    , _currentThread(NULL)
+    , _method(NULL)
+    , _ramCP(NULL)
+    , _newMethodCodeStart(NULL)
+    , _haveReservedCodeCache(false)
+    , _reloStartTime(0)
+    , _reloEndTime(0)
+    , _returnCode(0)
+    , _options(TR::Options::getAOTCmdLineOptions())
+    , _comp(NULL)
+    , _currentResolvedMethod(NULL)
+    , _isLoading(false)
+    , _isRelocating(false)
+    , _numValidations(0)
+    , _numFailedValidations(0)
+    , _numInlinedMethodRelos(0)
+    , _numFailedInlinedMethodRelos(0)
+    , _numInlinedAllocRelos(0)
+    , _numFailedInlinedAllocRelos(0)
 {
-    _method = NULL;
-    _ramCP = NULL;
-
-    _jitConfig = jitCfg;
-    _javaVM = jitCfg->javaVM;
-    _trMemory = NULL;
-    _options = TR::Options::getAOTCmdLineOptions();
-    _compInfo = TR::CompilationInfo::get(_jitConfig);
-
     PORT_ACCESS_FROM_JAVAVM(javaVM());
     _reloLogger = new (PERSISTENT_NEW) TR_RelocationRuntimeLogger(this);
     if (_reloLogger == NULL) {
         // TODO: need error condition here
         return;
     }
-
-    _aotStats = ((TR_JitPrivateConfig *)jitConfig()->privateConfig)->aotStats;
 
 #if defined(TR_HOST_X86)
 #if defined(TR_HOST_64BIT)
@@ -216,18 +247,6 @@ TR_RelocationRuntime::TR_RelocationRuntime(J9JITConfig *jitCfg)
             (uintptr_t) & (javaVM()->hookInterface.flags[J9HOOK_VM_METHOD_RETURN]));
         _globalValuesInitialized = true;
     }
-
-    _isLoading = false;
-    _isRelocating = false;
-
-#if defined(DEBUG) || defined(PROD_WITH_ASSUMES)
-    _numValidations = 0;
-    _numFailedValidations = 0;
-    _numInlinedMethodRelos = 0;
-    _numFailedInlinedMethodRelos = 0;
-    _numInlinedAllocRelos = 0;
-    _numFailedInlinedAllocRelos = 0;
-#endif
 }
 
 // Prepare to relocate an AOT method from either a JXE or shared cache
@@ -384,7 +403,12 @@ J9JITExceptionTable *TR_RelocationRuntime::prepareRelocateAOTCodeAndData(J9VMThr
                 // assumption be created.
                 // Another alternative is to create a sentinel entry right away to avoid
                 // having to allocate one at runtime and possibly running out of memory
-                OMR::RuntimeAssumption *raList = new (PERSISTENT_NEW) TR::SentinelRuntimeAssumption();
+                void *mem
+                    = TR_RuntimeAssumptionTable::allocateRAPersistentMemory(sizeof(TR::SentinelRuntimeAssumption));
+                if (mem == NULL)
+                    return NULL; // fail
+                OMR::RuntimeAssumption *raList = ::new (mem) TR::SentinelRuntimeAssumption();
+
                 comp->setMetadataAssumptionList(
                     raList); // copy this list to the compilation object as well (same view as for a JIT compilation)
                 static_cast<TR::SentinelRuntimeAssumption *>(*comp->getMetadataAssumptionList())
@@ -880,6 +904,10 @@ void TR_RelocationRuntime::fillAOTHeader(J9JavaVM *vm, TR_FrontEnd *fe, TR_AOTHe
         vm->internalVMFunctions->currentVMThread(vm));
     aotHeader->processorDescription = TR::Compiler->relocatableTarget.cpu.getProcessorDescription();
 
+#if JAVA_SPEC_VERSION >= 28
+    aotHeader->valueTypesFlatteningThreshold = TR::Compiler->om.valueTypesFlatteningThreshold();
+#endif /* JAVA_SPEC_VERSION >= 28 */
+
     // Set up other feature flags
     aotHeader->featureFlags = generateFeatureFlags(fe);
 
@@ -971,6 +999,24 @@ uintptr_t TR_RelocationRuntime::generateFeatureFlags(TR_FrontEnd *fe)
     if (!TR::Options::getAOTCmdLineOptions()->getOption(TR_DisableCHOpts) && cht && cht->isActive()) {
         featureFlags |= TR_FeatureFlag_CHTableEnabled;
     }
+
+#if JAVA_SPEC_VERSION >= 28
+    if (TR::Compiler->om.areValueTypesEnabled()) {
+        featureFlags |= TR_FeatureFlag_ValueTypesEnabled;
+
+        if (TR::Compiler->om.areFlattenableValueTypesEnabled()) {
+            featureFlags |= TR_FeatureFlag_FlattenableValueTypesEnabled;
+
+            if (TR::Compiler->om.isValueTypeFlatteningEnabled()) {
+                featureFlags |= TR_FeatureFlag_ValueTypesFlatteningEnabled;
+            }
+
+            if (TR::Compiler->om.isValueTypeArrayFlatteningEnabled()) {
+                featureFlags |= TR_FeatureFlag_ValueTypesArrayFlatteningEnabled;
+            }
+        }
+    }
+#endif /* JAVA_SPEC_VERSION >= 28 */
 
     return featureFlags;
 }
@@ -1217,6 +1263,29 @@ void TR_SharedCacheRelocationRuntime::checkAOTHeaderFlags(const TR_AOTHeader *hd
         defaultMessage = generateError(J9NLS_RELOCATABLE_CODE_HEADER_END_SANITY_BIT_MANGLED,
             "AOT header validation failed: Trailing sanity bit mismatch.");
 
+#if JAVA_SPEC_VERSION >= 28
+    if ((featureFlags & TR_FeatureFlag_ValueTypesEnabled)
+        != (hdrInCache->featureFlags & TR_FeatureFlag_ValueTypesEnabled)) {
+        defaultMessage = generateError(J9NLS_RELOCATABLE_CODE_HEADER_VALUE_TYPES_ENABLED_MISMATCH,
+            "AOT header validation failed: Value types feature mismatch.");
+    }
+    if ((featureFlags & TR_FeatureFlag_FlattenableValueTypesEnabled)
+        != (hdrInCache->featureFlags & TR_FeatureFlag_FlattenableValueTypesEnabled)) {
+        defaultMessage = generateError(J9NLS_RELOCATABLE_CODE_HEADER_FLATTENABLE_VALUE_TYPES_ENABLED_MISMATCH,
+            "AOT header validation failed: Null-restricted types feature mismatch.");
+    }
+    if ((featureFlags & TR_FeatureFlag_ValueTypesFlatteningEnabled)
+        != (hdrInCache->featureFlags & TR_FeatureFlag_ValueTypesFlatteningEnabled)) {
+        defaultMessage = generateError(J9NLS_RELOCATABLE_CODE_HEADER_VALUE_TYPES_FLATTENING_ENABLED_MISMATCH,
+            "AOT header validation failed: Null-restricted flattening feature mismatch.");
+    }
+    if ((featureFlags & TR_FeatureFlag_ValueTypesArrayFlatteningEnabled)
+        != (hdrInCache->featureFlags & TR_FeatureFlag_ValueTypesArrayFlatteningEnabled)) {
+        defaultMessage = generateError(J9NLS_RELOCATABLE_CODE_HEADER_VALUE_TYPES_ARRAY_FLATTENING_ENABLED_MISMATCH,
+            "AOT header validation failed: Null-restricted array element flattening feature mismatch.");
+    }
+#endif /* JAVA_SPEC_VERSION >= 28 */
+
     if (defaultMessage)
         generateError(J9NLS_RELOCATABLE_CODE_UNKNOWN_PROBLEM,
             "AOT header validation failed: Unkown problem with processor features.");
@@ -1310,6 +1379,13 @@ bool TR_SharedCacheRelocationRuntime::validateAOTHeader(TR_FrontEnd *fe, J9VMThr
         } else if (hdrInCache->compressedPointerShift != TR::Compiler->om.compressedReferenceShift()) {
             incompatibleCache(J9NLS_RELOCATABLE_CODE_CMPRS_REF_SHIFT_MISMATCH,
                 "AOT header validation failed: incompatible compressed pointer shift");
+#if JAVA_SPEC_VERSION >= 28
+        } else if (TR::Compiler->om.areValueTypesEnabled() && TR::Compiler->om.areFlattenableValueTypesEnabled()
+            && TR::Compiler->om.isValueTypeFlatteningEnabled()
+            && (hdrInCache->valueTypesFlatteningThreshold != TR::Compiler->om.valueTypesFlatteningThreshold())) {
+            incompatibleCache(J9NLS_RELOCATABLE_CODE_HEADER_VALUE_TYPES_FLATTENING_THRESHOLD_MISMATCH,
+                "AOT header validation failed: incompatible null-restricted type flattening threshold amounts");
+#endif /* JAVA_SPEC_VERSION >= 28 */
         } else {
             static_cast<TR_JitPrivateConfig *>(jitConfig()->privateConfig)->aotValidHeader = TR_yes;
             return true;

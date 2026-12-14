@@ -1792,6 +1792,19 @@ loadSuperClassAndInterfaces(J9VMThread *vmThread, J9ClassLoader *classLoader, J9
 				return FALSE;
 			}
 
+#if defined(J9VM_OPT_VALHALLA_VALUE_TYPES)
+			/* A value class may only extend java.lang.Object or a value class. */
+			if (J9ROMCLASS_IS_VALUE(romClass)
+				&& !J9_IS_J9CLASS_VALUETYPE(superclass)
+				&& !J9UTF8_LITERAL_EQUALS(J9UTF8_DATA(superclassName), J9UTF8_LENGTH(superclassName), "java/lang/Object")
+			) {
+				setCurrentExceptionNLSWithArgs(vmThread, J9NLS_VM_VALUETYPE_HAS_WRONG_SUPERCLASS,
+						J9VMCONSTANTPOOL_JAVALANGINCOMPATIBLECLASSCHANGEERROR, J9UTF8_LENGTH(className),
+						J9UTF8_DATA(className), J9UTF8_LENGTH(superclassName), J9UTF8_DATA(superclassName));
+				return FALSE;
+			}
+#endif /* defined(J9VM_OPT_VALHALLA_VALUE_TYPES) */
+
 			/* JEP 360 sealed classes: if superclass is sealed it must contain the romClass's name in its PermittedSubclasses attribute */
 			if (! isClassPermittedBySealedSuper(superclass->romClass, J9UTF8_DATA(className), J9UTF8_LENGTH(className))) {
 				Trc_VM_CreateRAMClassFromROMClass_classIsNotPermittedBySealedSuperclass(vmThread, superclass, J9UTF8_LENGTH(className), J9UTF8_DATA(className));
@@ -1983,10 +1996,11 @@ checkSuperClassAndInterfaces(J9VMThread *vmThread, J9ClassLoader *classLoader, J
  * static fields in the flattenedClassCache.
  *
  * 3. Sets the J9ClassLargestAlignmentConstraintDouble flag if any
- * of the fields are double-aligned. Similarily, it sets the
+ * of the fields are double-aligned. Similarly, it sets the
  * J9ClassLargestAlignmentConstraintReference flag given there is at least one
- * reference field. For single-aligned fields, nothing else is done. Eventually,
- * only the highest prioritized flag (Double > Reference > Single) will be used.
+ * reference field, J9ClassLargestAlignmentConstraintInteger for 4-byte aligned fields,
+ * and J9ClassLargestAlignmentConstraintShort for 2-byte aligned fields. Eventually,
+ * only the highest prioritized flag (Double > Reference > Integer > Short) will be used.
  *
  * 4. Sets the J9ClassCanSupportFastSubstitutability flag in
  * valuetypeFlags given that the class does not contain any field of
@@ -2028,10 +2042,19 @@ loadFlattenableFieldClasses(J9VMThread *currentThread, J9ClassLoader *classLoade
 			UDATA signatureLength = J9UTF8_LENGTH(signature);
 			switch (signatureChars[0]) {
 			case 'D':
-				/* Fall through */
 			case 'J':
 				*valueTypeFlags |= J9ClassLargestAlignmentConstraintDouble;
 				break;
+#if defined(J9VM_OPT_VALHALLA_COMPACT_LAYOUTS)
+			case 'I':
+			case 'F':
+				*valueTypeFlags |= J9ClassLargestAlignmentConstraintInteger;
+				break;
+			case 'S':
+			case 'C':
+				*valueTypeFlags |= J9ClassLargestAlignmentConstraintShort;
+				break;
+#endif /* defined(J9VM_OPT_VALHALLA_COMPACT_LAYOUTS) */
 			case 'L':
 			{
 				if (J9_ARE_ALL_BITS_SET(modifiers, J9FieldFlagIsNullRestricted)) {
@@ -2063,7 +2086,11 @@ loadFlattenableFieldClasses(J9VMThread *currentThread, J9ClassLoader *classLoade
 						entry->offset = UDATA_MAX;
 						numberOfCacheEntries += 1;
 					}
-					*valueTypeFlags |= (valueClass->classFlags & (J9ClassLargestAlignmentConstraintDouble | J9ClassLargestAlignmentConstraintReference | J9ClassHasReferences));
+					*valueTypeFlags |= (valueClass->classFlags & (J9ClassLargestAlignmentConstraintDouble | J9ClassLargestAlignmentConstraintReference
+#if defined(J9VM_OPT_VALHALLA_COMPACT_LAYOUTS)
+						| J9ClassLargestAlignmentConstraintShort | J9ClassLargestAlignmentConstraintInteger
+#endif /* defined(J9VM_OPT_VALHALLA_COMPACT_LAYOUTS) */
+						| J9ClassHasReferences));
 				} else {
 					*valueTypeFlags |= (J9ClassLargestAlignmentConstraintReference | J9ClassHasReferences);
 					eligibleForFastSubstitutability = false;
@@ -2074,9 +2101,13 @@ loadFlattenableFieldClasses(J9VMThread *currentThread, J9ClassLoader *classLoade
 				*valueTypeFlags |= (J9ClassLargestAlignmentConstraintReference | J9ClassHasReferences);
 				break;
 			default:
+#if defined(J9VM_OPT_VALHALLA_COMPACT_LAYOUTS)
+				/* byte and boolean aligned fields are not marked with a flag. */
+#else /* defined(J9VM_OPT_VALHALLA_COMPACT_LAYOUTS) */
 				/* Do nothing for now. If we eventually decide to pack fields smaller than 32 bits we'll
 				 * need to modify this code.
 				 */
+#endif /* defined(J9VM_OPT_VALHALLA_COMPACT_LAYOUTS) */
 				break;
 			}
 #endif /* defined(J9VM_OPT_VALHALLA_FLATTENABLE_VALUE_TYPES) */
@@ -2257,6 +2288,7 @@ internalCreateRAMClassDone(
 			classLoader->loadedClassCount += 1;
 		}
 		javaVM->loadedClassCount += 1;
+		state->ramClass->classID = javaVM->loadedClassCount;
 #endif /* defined(J9VM_OPT_JFR) */
 
 		/* Create all the method IDs if class load is hooked */
@@ -2418,20 +2450,13 @@ nativeOOM:
 
 		if (J9ROMCLASS_IS_VALUE(romClass)) {
 			classFlags |= J9ClassIsValueType;
-#if defined(J9VM_OPT_VALHALLA_VALUE_TYPES)
-			/* superclass can be NULL if primitive classes are changed to value typess in the future. */
-			if ((NULL != superclass) && J9_IS_J9CLASS_IDENTITY(superclass)) {
-				J9UTF8 *superclassName = J9ROMCLASS_SUPERCLASSNAME(romClass);
-				if (!J9UTF8_LITERAL_EQUALS(J9UTF8_DATA(superclassName), J9UTF8_LENGTH(superclassName), "java/lang/Object")) {
-					J9UTF8* className = J9ROMCLASS_CLASSNAME(romClass);
-					setCurrentExceptionNLSWithArgs(vmThread, J9NLS_VM_VALUETYPE_HAS_WRONG_SUPERCLASS,
-							J9VMCONSTANTPOOL_JAVALANGINCOMPATIBLECLASSCHANGEERROR, J9UTF8_LENGTH(className),
-							J9UTF8_DATA(className), J9UTF8_LENGTH(superclassName), J9UTF8_DATA(superclassName));
-				}
-			}
 #if defined(J9VM_OPT_VALHALLA_FLATTENABLE_VALUE_TYPES)
-			if ((state->ramClass->totalInstanceSize <= javaVM->valueFlatteningThreshold)
-					&& !J9ROMCLASS_IS_CONTENDED(romClass)
+			/* totalInstanceSize reflects the unflattened value size. Use this to be consistent
+			 * with the information given to the user through Unsafe.getObjectSize().
+			 */
+			if (J9_ARE_ALL_BITS_SET(javaVM->extendedRuntimeFlags3, J9_EXTENDED_RUNTIME3_ENABLE_VT_FLATTENING)
+				&& (state->ramClass->totalInstanceSize <= javaVM->valueFlatteningThreshold)
+				&& !J9ROMCLASS_IS_CONTENDED(romClass)
 			) {
 				Trc_VM_CreateRAMClassFromROMClass_valueTypeIsFlattened(vmThread, J9UTF8_LENGTH(className), J9UTF8_DATA(className), state->ramClass);
 				classFlags |= J9ClassIsFlattened;
@@ -2443,29 +2468,27 @@ nativeOOM:
 				classFlags |= J9ClassLargestAlignmentConstraintDouble;
 			} else if (J9_ARE_ALL_BITS_SET(state->valueTypeFlags, J9ClassLargestAlignmentConstraintReference)) {
 				classFlags |= J9ClassLargestAlignmentConstraintReference;
+#if defined(J9VM_OPT_VALHALLA_COMPACT_LAYOUTS)
+			} else if (J9_ARE_ALL_BITS_SET(state->valueTypeFlags, J9ClassLargestAlignmentConstraintInteger)) {
+				classFlags |= J9ClassLargestAlignmentConstraintInteger;
+			} else if (J9_ARE_ALL_BITS_SET(state->valueTypeFlags, J9ClassLargestAlignmentConstraintShort)) {
+				classFlags |= J9ClassLargestAlignmentConstraintShort;
+#endif /* defined(J9VM_OPT_VALHALLA_COMPACT_LAYOUTS) */
 			}
 			if (J9_ARE_ALL_BITS_SET(state->valueTypeFlags, J9ClassRequiresPrePadding)) {
 				classFlags |= J9ClassRequiresPrePadding;
 			}
 #endif /* defined(J9VM_OPT_VALHALLA_FLATTENABLE_VALUE_TYPES) */
-#endif /* defined(J9VM_OPT_VALHALLA_VALUE_TYPES) */
-		} else if (!J9ROMCLASS_IS_VALUE(romClass) && !J9ROMCLASS_IS_INTERFACE(romClass)) {
-			/* All classes which are not value classes and are not interfaces are identity. */
+		} else if (!J9ROMCLASS_IS_VALUE(romClass) && !J9ROMCLASS_IS_INTERFACE(romClass)
+				&& !J9ROMCLASS_IS_PRIMITIVE_TYPE(romClass)) {
+			/* All classes which are not value classes,interfaces or classes of primitive types are identity types. */
 			classFlags |= J9ClassHasIdentity;
 		}
 #if defined(J9VM_OPT_VALHALLA_FLATTENABLE_VALUE_TYPES)
 		if (J9_ARE_ALL_BITS_SET(state->valueTypeFlags, J9ClassHasReferences)) {
 			classFlags |= J9ClassHasReferences;
-
 		}
 #endif /* defined(J9VM_OPT_VALHALLA_FLATTENABLE_VALUE_TYPES) */
-
-#if defined(J9VM_OPT_SNAPSHOTS)
-		if (IS_RESTORE_RUN(javaVM)) {
-			/* This flag is needed to ensure class hooks are run only once. */
-			classFlags |= J9ClassIsLoadedFromSnapshot;
-		}
-#endif /* defined(J9VM_OPT_SNAPSHOTS) */
 
 		state->ramClass->classFlags = classFlags;
 
@@ -3299,6 +3322,9 @@ fail:
 					ramClass->backfillOffset = classBeingRedefined->backfillOffset;
 					ramClass->finalizeLinkOffset = classBeingRedefined->finalizeLinkOffset;
 					ramClass->lockOffset = classBeingRedefined->lockOffset;
+#if defined(J9VM_OPT_VALHALLA_COMPACT_LAYOUTS) && defined(J9VM_OPT_VALHALLA_FLATTENABLE_VALUE_TYPES)
+					ramClass->flatFieldSize = classBeingRedefined->flatFieldSize;
+#endif /* defined(J9VM_OPT_VALHALLA_COMPACT_LAYOUTS) && defined(J9VM_OPT_VALHALLA_FLATTENABLE_VALUE_TYPES) */
 				} else {
 					instanceDescription = allocationRequests[RAM_INSTANCE_DESCRIPTION_FRAGMENT].address;
 					iTable = allocationRequests[RAM_ITABLE_FRAGMENT].address;
@@ -3368,8 +3394,9 @@ fail:
 			ramClass->reservedCounter = 0;
 			ramClass->cancelCounter = 0;
 
-			/* hostClass is exclusively defined only in Unsafe.defineAnonymousClass.
-			 * For all other cases, clazz->hostClass points to itself (clazz).
+			/* hostClass is only set for anonymous classes (Unsafe.defineAnonymousClass) and hidden
+			 * classes (Lookup.defineHiddenClass). For all other cases, clazz->hostClass points to
+			 * itself (clazz).
 			 */
 			if (NULL != hostClass) {
 				ramClass->hostClass = hostClass;
@@ -3479,7 +3506,7 @@ fail:
 			 *
 			 *                        + J9ClassLargestAlignmentConstraintDouble
 			 *                       + J9ClassIsExemptFromValidation (inherited)
-			 *                      + Unused
+			 *                      + J9ClassLargestAlignmentConstraintInteger
 			 *                     + J9ClassCanSupportFastSubstitutability
 			 *
 			 *                   + J9ClassHasReferences
@@ -3490,7 +3517,7 @@ fail:
 			 *              + J9ClassEnsureHashed (inherited)
 			 *             + J9ClassHasOffloadAllowSubtasksNatives
 			 *            + J9ClassIsPrimitiveValueType
-			 *           + Unused
+			 *           + J9ClassLargestAlignmentConstraintShort
 			 *
 			 *         + J9ClassNeedToPruneMemberNames
 			 *        + J9ClassArrayIsNullRestricted
@@ -3739,9 +3766,14 @@ fail:
 					 * properties from the leafComponentType. A 2D array is an array of references so it can never be flattened, however, its
 					 * elements may be flattened arrays.
 					 */
-					U_32 arrayFlags = J9ClassLargestAlignmentConstraintReference | J9ClassLargestAlignmentConstraintDouble;
+					U_32 arrayFlags = J9ClassLargestAlignmentConstraintReference | J9ClassLargestAlignmentConstraintDouble
+#if defined(J9VM_OPT_VALHALLA_COMPACT_LAYOUTS)
+						| J9ClassLargestAlignmentConstraintShort | J9ClassLargestAlignmentConstraintInteger
+#endif /* defined(J9VM_OPT_VALHALLA_COMPACT_LAYOUTS) */
+						;
 					if (J9_ARE_ALL_BITS_SET(options, J9_FINDCLASS_FLAG_CLASS_OPTION_NULL_RESTRICTED_ARRAY)) {
 						if (J9_ARE_ALL_BITS_SET(javaVM->extendedRuntimeFlags2, J9_EXTENDED_RUNTIME2_ENABLE_VT_ARRAY_FLATTENING)) {
+							Assert_VM_true(J9_ARE_ALL_BITS_SET(javaVM->extendedRuntimeFlags3, J9_EXTENDED_RUNTIME3_ENABLE_VT_FLATTENING));
 							arrayFlags |= J9ClassIsFlattened;
 						}
 						ramArrayClass->classFlags |= J9ClassArrayIsNullRestricted;
@@ -3769,7 +3801,16 @@ fail:
 						J9ARRAYCLASS_SET_STRIDE(ramClass, ROUND_UP_TO_POWEROF2(J9_VALUETYPE_FLATTENED_SIZE(elementClass), sizeof(U_64)));
 					} else if (J9_ARE_ALL_BITS_SET(elementClass->classFlags, J9ClassLargestAlignmentConstraintReference)) {
 						J9ARRAYCLASS_SET_STRIDE(ramClass, ROUND_UP_TO_POWEROF2(J9_VALUETYPE_FLATTENED_SIZE(elementClass), referenceSize));
-					} else { /* VT only contains singles (int, short, etc) at this point */
+#if defined(J9VM_OPT_VALHALLA_COMPACT_LAYOUTS)
+					} else if (J9_ARE_ALL_BITS_SET(elementClass->classFlags, J9ClassLargestAlignmentConstraintInteger)) {
+						J9ARRAYCLASS_SET_STRIDE(ramClass, ROUND_UP_TO_POWEROF2(J9_VALUETYPE_FLATTENED_SIZE(elementClass), sizeof(U_32)));
+					} else if (J9_ARE_ALL_BITS_SET(elementClass->classFlags, J9ClassLargestAlignmentConstraintShort)) {
+						J9ARRAYCLASS_SET_STRIDE(ramClass, ROUND_UP_TO_POWEROF2(J9_VALUETYPE_FLATTENED_SIZE(elementClass), sizeof(U_16)));
+#endif /* defined(J9VM_OPT_VALHALLA_COMPACT_LAYOUTS) */
+					} else {
+						/* VT only contains singles (int, short, etc.) at this point.
+						 * If compact layouts are enabled this case covers byte aligned objects.
+						 */
 						J9ARRAYCLASS_SET_STRIDE(ramClass, J9_VALUETYPE_FLATTENED_SIZE(elementClass));
 					}
 				} else {
@@ -3889,6 +3930,9 @@ retry:
 				 */
 				bool findModule = false;
 				J9ClassLoader *findModuleClassLoader = classLoader;
+				/* A normal (non-hidden) class defined by Lookup.defineClass() has the STRONG option. */
+				const bool isLookupDefinedClass = J9_ARE_ALL_BITS_SET(options, J9_FINDCLASS_FLAG_CLASS_OPTION_STRONG)
+						&& J9_ARE_NO_BITS_SET(options, J9_FINDCLASS_FLAG_ANON | J9_FINDCLASS_FLAG_HIDDEN);
 				if (J9_ARE_ANY_BITS_SET(options, J9_FINDCLASS_FLAG_ANON | J9_FINDCLASS_FLAG_HIDDEN)) {
 #if JAVA_SPEC_VERSION >= 22
 					/* In JDK22, MethodHandleProxies.asInterfaceInstance was reimplemented using a more
@@ -3909,8 +3953,12 @@ retry:
 					if (classLoader != javaVM->systemClassLoader) {
 						findModule = true;
 					} else if ((LOAD_LOCATION_PATCH_PATH == locationType)
-					|| (LOAD_LOCATION_MODULE == locationType)
+						|| (LOAD_LOCATION_MODULE == locationType)
+						|| isLookupDefinedClass
 					) {
+						/* A class defined by Lookup.defineClass() is in the same package as the lookup
+						 * class, and belongs to the module that owns that package.
+						 */
 						findModule = true;
 					} else {
 						J9UTF8 *superclassName = J9ROMCLASS_SUPERCLASSNAME(romClass);
@@ -3936,6 +3984,13 @@ retry:
 					omrthread_monitor_enter(classLoaderModuleAndLocationMutex);
 					module = findModuleForPackage(vmThread, findModuleClassLoader, J9UTF8_DATA(className), pkgNameLength);
 					omrthread_monitor_exit(classLoaderModuleAndLocationMutex);
+					if ((NULL == module)
+						&& isLookupDefinedClass
+						&& (classLoader == javaVM->systemClassLoader)
+					) {
+						/* The package is not in a named module of the bootloader. */
+						module = javaVM->unnamedModuleForSystemLoader;
+					}
 				} else {
 					Assert_VM_true((module == javaVM->unnamedModuleForSystemLoader) || (module == hostClass->module));
 				}

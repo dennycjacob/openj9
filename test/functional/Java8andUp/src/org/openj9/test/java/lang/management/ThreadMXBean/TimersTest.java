@@ -89,14 +89,14 @@ public class TimersTest extends ThreadMXBeanTestCase {
 			return;
 		}
 
-		String osName = System.getProperty("os.name").toLowerCase();
-		if (osName.contains("linux")) {
+		String osName = System.getProperty("os.name");
+		if (osName.equals("Linux")) {
 			String osVersion = System.getProperty("os.version");
-			String osArch = System.getProperty("os.arch").toLowerCase();
-			
+			String osArch = System.getProperty("os.arch");
+
 			logger.debug("Linux Info: " + osName + " " + osArch + " " + osVersion);
 
-			if (osArch.contains("x86") || osArch.contains("amd64")) {
+			if (osArch.equals("x86") || osArch.equals("amd64")) {
 				if (!isLinuxVersionPostRedhat5(osVersion)) {
 					logger.debug(osName + " " + osArch + " " + osVersion + " does not report correct CPU times.");
 					if (ignoreLinuxVersionCheck) {
@@ -108,7 +108,7 @@ public class TimersTest extends ThreadMXBeanTestCase {
 				}
 			}
 		}
-		if (osName.contains("win") || osName.contains("aix")) {
+		if (osName.equals("AIX") || osName.startsWith("Windows")) {
 			supportsUserTimes = true;
 		}
 		logger.debug("os.name: " + osName + " supportsUserTimes: "

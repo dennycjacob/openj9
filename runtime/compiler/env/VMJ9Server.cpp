@@ -62,6 +62,32 @@ void TR_J9ServerVM::getResolvedMethodsAndMethods(TR_Memory *trMemory, TR_OpaqueC
     }
 }
 
+void TR_J9ServerVM::getResolvedMethodsAndMethodsForName(TR_Memory *trMemory, TR_OpaqueClassBlock *classPointer,
+    List<TR_ResolvedMethod> *resolvedMethodsInClass, const char *methodName, bool relocatable)
+{
+    TR_MethodToBeCompiled *entry = _compInfoPT->getMethodBeingCompiled();
+    JITServer::ServerStream *stream = entry->_stream;
+    std::string methodNameString(methodName);
+    stream->write(JITServer::MessageType::VM_getResolvedMethodsForNameAndMirror, classPointer, methodNameString);
+    auto recv = stream->read<std::vector<J9Method *>, std::vector<TR_ResolvedJ9JITServerMethodInfo> >();
+    auto &methodsInClass = std::get<0>(recv);
+    auto &methodsInfo = std::get<1>(recv);
+
+    TR_ASSERT_FATAL(methodsInClass.size() == methodsInfo.size(),
+        "methodsInClass and methodsInfo do not have the same size\n");
+
+    for (int i = 0; i < methodsInfo.size(); ++i) {
+        // create resolved methods, using information from mirrors
+        auto resolvedMethod = relocatable
+            ? new (trMemory->trHeapMemory()) TR_ResolvedRelocatableJ9JITServerMethod(
+                  (TR_OpaqueMethodBlock *)methodsInClass[i], this, trMemory, methodsInfo[i], 0)
+            : new (trMemory->trHeapMemory()) TR_ResolvedJ9JITServerMethod((TR_OpaqueMethodBlock *)methodsInClass[i],
+                  this, trMemory, methodsInfo[i], 0);
+
+        resolvedMethodsInClass->add(resolvedMethod);
+    }
+}
+
 bool TR_J9ServerVM::isClassLibraryMethod(TR_OpaqueMethodBlock *method, bool vettedForAOT)
 {
     return isClassLibraryClass(getClassFromMethodBlock(method));
@@ -823,9 +849,13 @@ void *TR_J9ServerVM::getMethods(TR_OpaqueClassBlock *clazz)
 }
 
 void TR_J9ServerVM::getResolvedMethods(TR_Memory *trMemory, TR_OpaqueClassBlock *classPointer,
-    List<TR_ResolvedMethod> *resolvedMethodsInClass)
+    List<TR_ResolvedMethod> *resolvedMethodsInClass, const char *methodName)
 {
-    getResolvedMethodsAndMethods(trMemory, classPointer, resolvedMethodsInClass);
+    if (methodName) {
+        getResolvedMethodsAndMethodsForName(trMemory, classPointer, resolvedMethodsInClass, methodName);
+    } else {
+        getResolvedMethodsAndMethods(trMemory, classPointer, resolvedMethodsInClass);
+    }
 }
 
 bool TR_J9ServerVM::isPrimitiveArray(TR_OpaqueClassBlock *clazz)
@@ -890,10 +920,10 @@ TR::KnownObjectTable::ObjectInfo TR_J9ServerVM::getObjClassInfoFromKnotIndexNoCa
     return retrievedObjInfo;
 }
 
-bool TR_J9ServerVM::stackWalkerMaySkipFrames(TR_OpaqueMethodBlock *method, TR_OpaqueClassBlock *clazz)
+TR_YesNoMaybe TR_J9ServerVM::stackWalkerMaySkipFrames(TR_OpaqueMethodBlock *method, TR_OpaqueClassBlock *clazz)
 {
     if (!method) {
-        return false;
+        return TR_no;
     }
 
     JITServer::ServerStream *stream = _compInfoPT->getMethodBeingCompiled()->_stream;
@@ -909,15 +939,23 @@ bool TR_J9ServerVM::stackWalkerMaySkipFrames(TR_OpaqueMethodBlock *method, TR_Op
         vmInfo->_srConstructorAccessorClass = std::get<2>(recv);
         freshInfo = true;
         if (vmInfo->_jlrMethodInvoke == NULL)
-            return true;
+            return TR_yes;
     }
     if (vmInfo->_jlrMethodInvoke == ((J9Method *)method)) {
-        return true;
+        return TR_yes;
     }
     if (!clazz) {
-        return false;
+        return TR_no;
     }
 #if defined(J9VM_OPT_SIDECAR)
+    /*
+     * We assume here that no methods:
+     *  - defined in interfaces (default or static methods)
+     *  - where the interface is not implemented by '_srMethodAccessorClass'
+     *  - appear as frames in a reflective call path
+     */
+    bool callerTypeIsFixed = isInterfaceClass(clazz);
+
     if (vmInfo->_srMethodAccessorClass == NULL && !freshInfo) {
         // Cached information could be outdated. Ask the client again.
         stream->write(JITServer::MessageType::VM_stackWalkerMaySkipFrames, JITServer::Void());
@@ -927,9 +965,12 @@ bool TR_J9ServerVM::stackWalkerMaySkipFrames(TR_OpaqueMethodBlock *method, TR_Op
         vmInfo->_srConstructorAccessorClass = std::get<2>(recv);
         freshInfo = true;
     }
-    if (vmInfo->_srMethodAccessorClass != NULL
-        && TR_J9ServerVM::isInstanceOf(clazz, vmInfo->_srMethodAccessorClass, false)) {
-        return true;
+    if (vmInfo->_srMethodAccessorClass != NULL) {
+        TR_YesNoMaybe isMethodAccessor
+            = TR_J9ServerVM::isInstanceOf(clazz, vmInfo->_srMethodAccessorClass, callerTypeIsFixed);
+        if (isMethodAccessor != TR_no) {
+            return isMethodAccessor;
+        }
     }
     if (vmInfo->_srConstructorAccessorClass == NULL && !freshInfo) {
         // Cached information could be outdated. Ask the client again.
@@ -940,13 +981,16 @@ bool TR_J9ServerVM::stackWalkerMaySkipFrames(TR_OpaqueMethodBlock *method, TR_Op
         vmInfo->_srConstructorAccessorClass = std::get<2>(recv);
         freshInfo = true;
     }
-    if (vmInfo->_srConstructorAccessorClass != NULL
-        && TR_J9ServerVM::isInstanceOf(clazz, vmInfo->_srConstructorAccessorClass, false)) {
-        return true;
+    if (vmInfo->_srConstructorAccessorClass != NULL) {
+        TR_YesNoMaybe isConstructorAccessor
+            = TR_J9ServerVM::isInstanceOf(clazz, vmInfo->_srConstructorAccessorClass, callerTypeIsFixed);
+        if (isConstructorAccessor != TR_no) {
+            return isConstructorAccessor;
+        }
     }
 #endif // J9VM_OPT_SIDECAR
 
-    return false;
+    return TR_no;
 }
 
 bool TR_J9ServerVM::hasFinalFieldsInClass(TR_OpaqueClassBlock *clazz)
@@ -1917,11 +1961,11 @@ bool TR_J9ServerVM::instanceOfOrCheckCastNoCacheUpdate(J9Class *instanceClass, J
     return instanceOfOrCheckCastHelper(instanceClass, castClass, false);
 }
 
-bool TR_J9ServerVM::transformJlrMethodInvoke(J9Method *callerMethod, J9Class *callerClass)
+TR_YesNoMaybe TR_J9ServerVM::transformJlrMethodInvoke(J9Method *callerMethod, J9Class *callerClass)
 {
     JITServer::ServerStream *stream = _compInfoPT->getMethodBeingCompiled()->_stream;
     stream->write(JITServer::MessageType::VM_transformJlrMethodInvoke, callerMethod, callerClass);
-    return std::get<0>(stream->read<bool>());
+    return std::get<0>(stream->read<TR_YesNoMaybe>());
 }
 
 bool TR_J9ServerVM::isAnonymousClass(TR_OpaqueClassBlock *j9clazz)
@@ -2373,6 +2417,39 @@ TR::KnownObjectTable::Index TR_J9ServerVM::getMethodAccessorIndex(TR::Compilatio
 
 #endif /* defined(J9VM_OPT_OPENJDK_METHODHANDLE) */
 
+TR::KnownObjectTable::Index TR_J9ServerVM::getFieldAccessorIndex(TR::Compilation *comp,
+    TR::KnownObjectTable::Index fieldIndex)
+{
+    TR::KnownObjectTable *knot = comp->getKnownObjectTable();
+    if (!knot)
+        return TR::KnownObjectTable::UNKNOWN;
+
+    JITServer::ServerStream *stream = _compInfoPT->getMethodBeingCompiled()->_stream;
+    stream->write(JITServer::MessageType::VM_getFieldAccessorIndex, fieldIndex);
+    auto recv = stream->read<TR::KnownObjectTable::Index, uintptr_t *>();
+
+    TR::KnownObjectTable::Index faIndex = std::get<0>(recv);
+    knot->updateKnownObjectTableAtServer(faIndex, std::get<1>(recv));
+    return faIndex;
+}
+
+TR_J9VMBase::LayoutByteOrder TR_J9ServerVM::getLayoutByteOrder(TR::Compilation *comp,
+    TR::KnownObjectTable::Index layoutIndex)
+{
+    JITServer::ServerStream *stream = _compInfoPT->getMethodBeingCompiled()->_stream;
+    stream->write(JITServer::MessageType::VM_getLayoutByteOrder, layoutIndex);
+    auto recv = stream->read<int32_t>();
+    return (LayoutByteOrder)std::get<0>(recv);
+}
+
+int64_t TR_J9ServerVM::getLayoutByteAlignment(TR::Compilation *comp, TR::KnownObjectTable::Index layoutIndex)
+{
+    JITServer::ServerStream *stream = _compInfoPT->getMethodBeingCompiled()->_stream;
+    stream->write(JITServer::MessageType::VM_getLayoutByteAlignment, layoutIndex);
+    auto recv = stream->read<int64_t>();
+    return std::get<0>(recv);
+}
+
 TR::KnownObjectTable::Index TR_J9ServerVM::getMemberNameFieldKnotIndexFromMethodHandleKnotIndex(TR::Compilation *comp,
     TR::KnownObjectTable::Index mhIndex, const char *fieldName)
 {
@@ -2399,6 +2476,21 @@ bool TR_J9ServerVM::isMethodHandleExpectedType(TR::Compilation *comp, TR::KnownO
     knot->updateKnownObjectTableAtServer(mhIndex, std::get<1>(recv));
     knot->updateKnownObjectTableAtServer(expectedTypeIndex, std::get<2>(recv));
     return std::get<0>(recv);
+}
+
+OMR::KnownObjectTable::Index TR_J9ServerVM::getConvertedMethodHandle(TR::Compilation *comp,
+    TR::KnownObjectTable::Index mhIndex, TR::KnownObjectTable::Index desiredTypeIndex)
+{
+    TR::KnownObjectTable *knot = comp->getKnownObjectTable();
+    if (!knot)
+        return TR::KnownObjectTable::UNKNOWN;
+    JITServer::ServerStream *stream = _compInfoPT->getMethodBeingCompiled()->_stream;
+    stream->write(JITServer::MessageType::VM_getConvertedMethodHandle, mhIndex, desiredTypeIndex);
+    auto recv = stream->read<TR::KnownObjectTable::Index, uintptr_t *>();
+
+    TR::KnownObjectTable::Index convertedMHIndex = std::get<0>(recv);
+    knot->updateKnownObjectTableAtServer(convertedMHIndex, std::get<1>(recv));
+    return convertedMHIndex;
 }
 
 bool TR_J9ServerVM::isLambdaFormGeneratedMethod(TR_OpaqueMethodBlock *method)
@@ -2821,9 +2913,10 @@ bool TR_J9SharedCacheServerVM::isPrimitiveClass(TR_OpaqueClassBlock *classPointe
     return validated ? isPrimClass : false;
 }
 
-bool TR_J9SharedCacheServerVM::stackWalkerMaySkipFrames(TR_OpaqueMethodBlock *method, TR_OpaqueClassBlock *methodClass)
+TR_YesNoMaybe TR_J9SharedCacheServerVM::stackWalkerMaySkipFrames(TR_OpaqueMethodBlock *method,
+    TR_OpaqueClassBlock *methodClass)
 {
-    bool skipFrames = false;
+    TR_YesNoMaybe skipFrames = TR_no;
     TR::Compilation *comp = _compInfoPT->getCompilation();
     // For AOT with SVM do not optimize the messages by calling TR_J9ServerVM::stackWalkerMaySkipFrames
     // because this will call isInstanceOf() and then isSuperClass() which will fail the
@@ -2831,7 +2924,7 @@ bool TR_J9SharedCacheServerVM::stackWalkerMaySkipFrames(TR_OpaqueMethodBlock *me
     if (comp && comp->getOption(TR_UseSymbolValidationManager)) {
         JITServer::ServerStream *stream = _compInfoPT->getMethodBeingCompiled()->_stream;
         stream->write(JITServer::MessageType::VM_stackWalkerMaySkipFramesSVM, method, methodClass);
-        skipFrames = std::get<0>(stream->read<bool>());
+        skipFrames = std::get<0>(stream->read<TR_YesNoMaybe>());
         bool recordCreated
             = comp->getSymbolValidationManager()->addStackWalkerMaySkipFramesRecord(method, methodClass, skipFrames);
         SVM_ASSERT(recordCreated, "Failed to validate addStackWalkerMaySkipFramesRecord");
@@ -2930,7 +3023,7 @@ TR_OpaqueClassBlock *TR_J9SharedCacheServerVM::getSuperClass(TR_OpaqueClassBlock
 }
 
 void TR_J9SharedCacheServerVM::getResolvedMethods(TR_Memory *trMemory, TR_OpaqueClassBlock *classPointer,
-    List<TR_ResolvedMethod> *resolvedMethodsInClass)
+    List<TR_ResolvedMethod> *resolvedMethodsInClass, const char *methodName)
 {
     TR::Compilation *comp = _compInfoPT->getCompilation();
     TR_ASSERT(comp, "Should be called only within a compilation");
@@ -2946,25 +3039,47 @@ void TR_J9SharedCacheServerVM::getResolvedMethods(TR_Memory *trMemory, TR_Opaque
     }
 
     if (validated) {
-        J9Method *resolvedMethods;
-        uint32_t numMethods;
+        if (methodName) {
+            // getResolvedMethodsAndMethodsForName will create resolved
+            // methods; for AOT compilations, the constructor will check if the
+            // method and its defining class has already be validated; however,
+            // the validations are added below, after returning. Thus, wrap
+            // this query in a heuristic region to prevent the potential SVM
+            // assert.
+            comp->enterHeuristicRegion();
+            TR_J9ServerVM::getResolvedMethodsAndMethodsForName(trMemory, classPointer, resolvedMethodsInClass,
+                methodName, true /* relocatable */);
+            comp->exitHeuristicRegion();
 
-        // getResolvedMethodsAndMethods will create resolved methods; for AOT
-        // compilations, the constructor will check if the method and its
-        // defining class has already be validated; however, the validations
-        // are added below, after returning. Thus, wrap this query in a
-        // heuristic region to prevent the potential SVM assert.
-        comp->enterHeuristicRegion();
-        TR_J9ServerVM::getResolvedMethodsAndMethods(trMemory, classPointer, resolvedMethodsInClass, &resolvedMethods,
-            &numMethods, true /* relocatable */);
-        comp->exitHeuristicRegion();
+            // Add the necessary validation records
+            if (comp->getOption(TR_UseSymbolValidationManager)) {
+                ListIterator<TR_ResolvedMethod> it(resolvedMethodsInClass);
+                for (TR_ResolvedMethod *m = it.getCurrent(); m; m = it.getNext()) {
+                    comp->getSymbolValidationManager()->addMethodFromClassRecord(m->getNonPersistentIdentifier(),
+                        classPointer, -1);
+                }
+            }
+        } else {
+            J9Method *resolvedMethods;
+            uint32_t numMethods;
 
-        // Add the necessary validation records
-        if (comp->getOption(TR_UseSymbolValidationManager)) {
-            uint32_t indexIntoArray;
-            for (indexIntoArray = 0; indexIntoArray < numMethods; indexIntoArray++) {
-                comp->getSymbolValidationManager()->addMethodFromClassRecord(
-                    (TR_OpaqueMethodBlock *)&(resolvedMethods[indexIntoArray]), classPointer, indexIntoArray);
+            // getResolvedMethodsAndMethods will create resolved methods; for
+            // AOT compilations, the constructor will check if the method and
+            // its defining class has already be validated; however, the
+            // validations are added below, after returning. Thus, wrap this
+            // query in a heuristic region to prevent the potential SVM assert.
+            comp->enterHeuristicRegion();
+            TR_J9ServerVM::getResolvedMethodsAndMethods(trMemory, classPointer, resolvedMethodsInClass,
+                &resolvedMethods, &numMethods, true /* relocatable */);
+            comp->exitHeuristicRegion();
+
+            // Add the necessary validation records
+            if (comp->getOption(TR_UseSymbolValidationManager)) {
+                uint32_t indexIntoArray;
+                for (indexIntoArray = 0; indexIntoArray < numMethods; indexIntoArray++) {
+                    comp->getSymbolValidationManager()->addMethodFromClassRecord(
+                        (TR_OpaqueMethodBlock *)&(resolvedMethods[indexIntoArray]), classPointer, indexIntoArray);
+                }
             }
         }
     }

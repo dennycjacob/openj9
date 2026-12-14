@@ -857,6 +857,89 @@ j9gc_get_maximum_heap_size(J9JavaVM *javaVM)
 }
 
 /**
+ * API to return the maximum tenuring threshold (OBJECT_HEADER_AGE_MAX).
+ */
+UDATA
+j9gc_get_max_tenuring_threshold(J9JavaVM *javaVM)
+{
+	return OBJECT_HEADER_AGE_MAX;
+}
+
+/**
+ * API to return the initial tenuring threshold for the scavenger.
+ */
+UDATA
+j9gc_get_initial_tenuring_threshold(J9JavaVM *javaVM)
+{
+	UDATA result = OMR_OBJECT_HEADER_AGE_DEFAULT;
+	MM_GCExtensions *extensions = MM_GCExtensions::getExtensions(javaVM);
+
+	if (extensions->scvTenureStrategyFixed && !extensions->scvTenureStrategyAdaptive) {
+		/* Fixed-only mode: use the explicitly configured fixed tenure age. */
+		result = extensions->scvTenureFixedTenureAge;
+	} else if (0 != extensions->scvTenureAdaptiveTenureAge) {
+		/* Adaptive strategy is on (default). scvTenureAdaptiveTenureAge starts at 0 and is
+		 * initialized to OMR_OBJECT_HEADER_AGE_DEFAULT on the first GC cycle. */
+		result = extensions->scvTenureAdaptiveTenureAge;
+	}
+	/* else: neither fixed-only nor initialized adaptive — default already set above. */
+
+	return result;
+}
+
+/**
+ * API to return the minimum TLH (Thread Local Heap) size.
+ */
+UDATA
+j9gc_get_tlh_minimum_size(J9JavaVM *javaVM)
+{
+	return MM_GCExtensions::getExtensions(javaVM)->tlhMinimumSize;
+}
+
+/**
+ * API to return the TLH refill waste limit.
+ * Returns tlhMaxAbandonSize, which is maintained by TLHAllocationSupport::restart()
+ * as a cycle-average estimate of abandonSize (= max(tlhMinimumSize, refreshSize / 2))
+ * across all threads. Falls back to tlhMaximumSize / 2 if no GC cycle has occurred yet.
+ */
+UDATA
+j9gc_get_tlh_refill_waste_limit(J9JavaVM *javaVM)
+{
+	return MM_GCExtensions::getExtensions(javaVM)->tlhMaxAbandonSize;
+}
+
+/**
+ * API to return whether TLH allocation is enabled.
+ */
+BOOLEAN
+j9gc_is_tlab_enabled(J9JavaVM *javaVM)
+{
+	uintptr_t allocType = 0;
+	UDATA found = javaVM->memoryManagerFunctions->j9gc_modron_getConfigurationValueForKey(javaVM, j9gc_modron_configuration_allocationType, &allocType);
+	return (found && (j9gc_modron_allocation_type_tlh == allocType)) ? TRUE : FALSE;
+}
+
+/**
+ * API to return the heap base address
+ */
+void *
+j9gc_get_heap_base(J9JavaVM *javaVM)
+{
+	MM_GCExtensions *extensions = MM_GCExtensions::getExtensions(javaVM);
+	return extensions->heap->getHeapBase();
+}
+
+/**
+ * API to return the heap top address
+ */
+void *
+j9gc_get_heap_top(J9JavaVM *javaVM)
+{
+	MM_GCExtensions *extensions = MM_GCExtensions::getExtensions(javaVM);
+	return extensions->heap->getHeapTop();
+}
+
+/**
  * API to return the minimum young generation memory size
  * for all GC policies that apply:
  * - Nursery minimum size for Gencon
@@ -1197,6 +1280,36 @@ j9gc_set_allocation_sampling_interval(J9JavaVM *vm, UDATA samplingInterval)
 		J9VMThread *currentThread = vm->internalVMFunctions->currentVMThread(vm);
 		j9gc_allocation_threshold_changed(currentThread);
 	}
+}
+
+/**
+ * Sets the byte interval between Internal ObjectAllocationSample events per thread,
+ * mirroring j9gc_set_allocation_sampling_interval.
+ * Pass UDATA_MAX to disable Internal allocation sampling.
+ *
+ * @param[in] vm The J9JavaVM
+ * @param[in] samplingInterval The allocation byte interval; UDATA_MAX = disabled
+ */
+void
+j9gc_set_internal_allocation_sampling_interval(J9JavaVM *vm, UDATA samplingInterval)
+{
+	MM_GCExtensions *extensions = MM_GCExtensions::getExtensions(vm);
+	if (0 == samplingInterval) {
+		/* avoid (env->_recorderTraceAllocationBytes) % 0 which could be undefined. */
+		samplingInterval = 1;
+	}
+
+	if (samplingInterval != extensions->recorderObjectSamplingBytesGranularity) {
+		extensions->recorderObjectSamplingBytesGranularity = samplingInterval;
+		J9VMThread *currentThread = vm->internalVMFunctions->currentVMThread(vm);
+		j9gc_allocation_threshold_changed(currentThread);
+	}
+}
+
+UDATA
+j9gc_get_internal_allocation_sampling_interval(J9JavaVM *vm)
+{
+	return  MM_GCExtensions::getExtensions(vm)->recorderObjectSamplingBytesGranularity;
 }
 
 /**

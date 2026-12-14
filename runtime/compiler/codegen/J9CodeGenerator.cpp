@@ -3611,6 +3611,48 @@ bool J9::CodeGenerator::willGenerateNOPForVirtualGuard(TR::Node *node)
     return true;
 }
 
+void J9::CodeGenerator::insertRecompDueToPhaseChangeCode()
+{
+    TR::Compilation *comp = self()->comp();
+
+    if (!comp->getOption(TR_EnableRecompDueToPatchedNopableGuards) || comp->getMethodHotness() < hot
+        || comp->getOptimizationPlan()->getDoNotInsertPhaseChangeRecomp() || comp->isProfilingCompilation()
+        || comp->getRecompilationInfo() == NULL)
+        return;
+
+    OMR::Logger *log = comp->log();
+    TR::NodeChecklist checklist(comp);
+    TR::CFG *cfg = comp->getFlowGraph();
+    bool callToRecompDueToPhaseChangeAdded = false;
+    for (TR::AllBlockIterator iter(cfg, comp); iter.currentBlock() != NULL; ++iter) {
+        TR::Block *block = iter.currentBlock();
+        TR::TreeTop *treeTop = block->getLastRealTreeTop();
+        TR::Node *node = treeTop->getNode();
+        if (node->getOpCode().isIf() && node->isTheVirtualGuardForAGuardedInlinedCall()
+            && node->isNopableInlineGuard()) {
+            TR::Node *callNode = node->getVirtualCallNodeForGuard();
+            // If we have a callNode for this nopable virtual guard and have not yet
+            // inserted a recompilation trigger for it, insert a call to trigger
+            // recompilation due to phase change before the virtual call tree.
+            // The checklist prevents inserting duplicate triggers for the same callNode
+            // shared by multiple guards.
+            if (callNode != NULL && !checklist.contains(callNode)) {
+                TR::TreeTop *cursor = node->getVirtualCallTreeForGuard();
+                TR::TreeTop *recompCallTT = TR::TransformUtil::generateRetranslateCallerWithPrepTrees(callNode,
+                    TR_PersistentMethodInfo::RecompDueToPhaseChange, comp);
+                logprintf(comp->getOption(TR_TraceCG), log,
+                    "Inserting call to recompile method before call node n%dn\n", callNode->getGlobalIndex());
+                cursor->insertBefore(recompCallTT);
+                checklist.add(callNode);
+                if (!callToRecompDueToPhaseChangeAdded) {
+                    comp->getRecompilationInfo()->getJittedBodyInfo()->setCanRecompileDueToPhaseChange();
+                    callToRecompDueToPhaseChangeAdded = true;
+                }
+            }
+        }
+    }
+}
+
 /** \brief
  *       Following codegen phase walks the blocks in the CFG and checks for the virtual guard performing TR_MethodTest
  *       and guarding an inlined interface call.
@@ -5056,6 +5098,26 @@ void CPGSearchState::enqueue(Place p, TR_OpaqueClassBlock *owningClass)
     }
 }
 
+struct OwningClassCmp {
+    const TR::vector<TR_OpaqueClassBlock *, TR::Region &> &_owningClasses;
+
+    OwningClassCmp(const TR::vector<TR_OpaqueClassBlock *, TR::Region &> &owningClasses)
+        : _owningClasses(owningClasses)
+    {
+        // empty
+    }
+
+    bool operator()(TR::KnownObjectTable::Index i, TR::KnownObjectTable::Index j) const
+    {
+        // Use known object index as a tiebreaker, just because it will read
+        // better in log output.
+        std::less<TR_OpaqueClassBlock *> lt;
+        TR_OpaqueClassBlock *classI = _owningClasses[i];
+        TR_OpaqueClassBlock *classJ = _owningClasses[j];
+        return classI == classJ ? i < j : lt(classI, classJ);
+    }
+};
+
 } // anonymous namespace
 
 void J9::CodeGenerator::sortConstRefs()
@@ -5305,38 +5367,15 @@ void J9::CodeGenerator::sortConstRefs()
         log->println();
     }
 
-// Temporarily disable the sorting step on z/OS due to lack of support of the
-// variant of std::sort used here in the version of XLC used for z/OS builds,
-// resulting in a build error. This temporary measure is meant to allow other
-// platforms to benefit from const refs sorting while an alternative
-// implementation is worked on for z/OS.
-#if !defined(J9ZOS390)
     // Now that owning classes are assigned, sort the const refs by owning class.
     // The important thing is really just grouping by owning class, which ensures
     // that we'll create no more than one const ref array per class.
-    struct OwningClassCmp {
-        const TR::vector<TR_OpaqueClassBlock *, TR::Region &> &_owningClasses;
-
-        OwningClassCmp(const TR::vector<TR_OpaqueClassBlock *, TR::Region &> &owningClasses)
-            : _owningClasses(owningClasses)
-        {
-            // empty
-        }
-
-        bool operator()(TR::KnownObjectTable::Index i, TR::KnownObjectTable::Index j) const
-        {
-            // Use known object index as a tiebreaker, just because it will read
-            // better in log output.
-            std::less<TR_OpaqueClassBlock *> lt;
-            TR_OpaqueClassBlock *classI = _owningClasses[i];
-            TR_OpaqueClassBlock *classJ = _owningClasses[j];
-            return classI == classJ ? i < j : lt(classI, classJ);
-        }
-    };
-
     OwningClassCmp cmp(_constRefOwningClasses);
+#if defined(J9ZOS390)
+    std::stable_sort(_constRefSortOrder.begin(), _constRefSortOrder.end(), cmp);
+#else
     std::sort(_constRefSortOrder.begin(), _constRefSortOrder.end(), cmp);
-#endif // !defined(J9ZOS390)
+#endif
 
     if (trace) {
         log->prints("const ref sort order (with owning class):\n");
